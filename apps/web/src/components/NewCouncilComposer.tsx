@@ -442,14 +442,16 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) { setErrorMsg('Voice input is not supported in this browser.'); return; }
     if (voiceStartingRef.current) return;
     voiceStartingRef.current = true;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (unmountedRef.current || voiceBlocked() || presetRef.current !== 'hosted_cloud') { stream.getTracks().forEach((t) => t.stop()); return; }
+      const activeStream = stream;
       const mimeType = ['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/wav'].find((m) => MediaRecorder.isTypeSupported(m)) ?? 'audio/webm';
-      const recorder = new MediaRecorder(stream, MediaRecorder.isTypeSupported(mimeType) ? { mimeType } : undefined), chunks: Blob[] = [];
+      const recorder = new MediaRecorder(activeStream, MediaRecorder.isTypeSupported(mimeType) ? { mimeType } : undefined), chunks: Blob[] = [];
       recorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop()); voiceStopRef.current = null;
+        activeStream.getTracks().forEach((t) => t.stop()); voiceStopRef.current = null;
         if (unmountedRef.current) return;
         if (voiceBlocked() || presetRef.current !== 'hosted_cloud') { setVoiceState('idle'); setErrorMsg('Cloud voice transcription is disabled for confidential or non-cloud councils.'); return; }
         const blob = new Blob(chunks, { type: (recorder.mimeType || mimeType).split(';')[0] });
@@ -464,8 +466,8 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
         finally { if (!unmountedRef.current) setVoiceState('idle'); }
       };
       voiceStopRef.current = () => { if (recorder.state !== 'inactive') recorder.stop(); };
-      setVoiceState('listening'); recorder.start();
-    } catch { setVoiceState('idle'); setErrorMsg('Microphone permission denied or unavailable.'); }
+      setVoiceState('listening'); recorder.start(); stream = null;
+    } catch { stream?.getTracks().forEach((t) => t.stop()); voiceStopRef.current = null; setVoiceState('idle'); setErrorMsg('Microphone permission denied or unavailable.'); }
     finally { voiceStartingRef.current = false; }
   };
 

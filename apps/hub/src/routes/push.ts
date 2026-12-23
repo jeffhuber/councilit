@@ -11,8 +11,8 @@ export interface PushAndVoiceRouteDeps {
   openaiApiKey?: string; fetchImpl?: typeof fetch;
 }
 
-const AUDIO_EXT: Record<string, string> = { 'audio/webm': 'webm', 'audio/mp4': 'mp4', 'audio/ogg': 'ogg', 'audio/wav': 'wav' };
-const MAX_AUDIO_BYTES = 6 * 1024 * 1024, MAX_TRANSCRIPT_CHARS = 12_000, WHISPER_TIMEOUT_MS = 25_000, VOICE_WINDOW_MS = 60_000, MAX_VOICE_PER_MIN = 10;
+const AUDIO_EXT = new Map<string, string>([['audio/webm', 'webm'], ['audio/mp4', 'mp4'], ['audio/ogg', 'ogg'], ['audio/wav', 'wav']]);
+const MAX_AUDIO_BYTES = 6 * 1024 * 1024, MAX_TRANSCRIPT_CHARS = 12_000, WHISPER_TIMEOUT_MS = 25_000, VOICE_WINDOW_MS = 60_000, MAX_VOICE_PER_MIN = 10, MAX_SUBS_PER_USER_WS = 10;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/, B64URL_KEY_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 function resolvePushOwner(req: Request, user: WarRoomUser): string {
@@ -68,6 +68,8 @@ export function mountPushAndVoiceRoutes(app: Express, deps: PushAndVoiceRouteDep
     if (!isValidP256Point(p256dhBuf) || authBuf.length !== 16) { res.status(400).json({ error: 'Valid P-256 keys.p256dh (65 bytes) and keys.auth (16 bytes) are required.' }); return; }
     if (!(await deps.webPush.validateEndpoint(endpoint))) { res.status(400).json({ error: 'Push subscription endpoint must be a public https:// URL.' }); return; }
     const id = `push-${randomUUID()}`, subOwner = resolvePushOwner(req, user);
+    const existingMine = (await deps.store.listPushSubscriptionsForWorkspace(ws.data)).filter((s) => s.userEmail === subOwner);
+    if (!existingMine.some((s) => s.endpoint === endpoint) && existingMine.length >= MAX_SUBS_PER_USER_WS) { res.status(429).json({ error: 'Maximum push subscriptions reached for this workspace.' }); return; }
     if (!(await deps.store.savePushSubscription({ id, userEmail: subOwner, workspaceId: ws.data, endpoint, p256dh, authSecret, createdAt: new Date().toISOString() }))) { res.status(409).json({ error: 'Push endpoint is already registered to another user.' }); return; }
     res.status(201).json({ ok: true, id, workspaceId: ws.data, configured: true });
   });
@@ -89,7 +91,7 @@ export function mountPushAndVoiceRoutes(app: Express, deps: PushAndVoiceRouteDep
     const parsedClass = DataClassSchema.safeParse(body.dataClass === undefined || body.dataClass === null || body.dataClass === '' ? 'personal_nonsensitive' : body.dataClass);
     if (!parsedClass.success) { res.status(400).json({ error: 'Invalid dataClass value.' }); return; }
     if (parsedClass.data === 'confidential') { res.status(400).json({ error: 'Cloud voice transcription is disabled for confidential councils.' }); return; }
-    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '', ext = AUDIO_EXT[mimeType];
+    const mimeType = typeof body.mimeType === 'string' ? body.mimeType.split(';')[0].trim().toLowerCase() : '', ext = AUDIO_EXT.get(mimeType);
     if (!ext) { res.status(400).json({ error: 'Unsupported audio mimeType; use audio/webm, audio/mp4, audio/ogg, or audio/wav.' }); return; }
     const rawB64 = typeof body.contentBase64 === 'string' ? body.contentBase64.replace(/\s+/g, '') : '';
     if (!rawB64 || rawB64.length % 4 !== 0 || !BASE64_RE.test(rawB64)) { res.status(400).json({ error: 'Valid contentBase64 is required.' }); return; }

@@ -225,11 +225,12 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     },
   };
 
+  const allOwnerAdminKeys = [...new Set([...secrets.ownerAdminKeys, ...(options.googleAuth?.ownerAdminKeys ?? [])].filter(Boolean))];
   const auth = new HubAuthService(store, publicBaseUrl, ownerAdminKey, {
     ...options.googleAuth,
     sessionSecret: secrets.sessionSecret,
     sessionVerifySecrets: [...secrets.sessionVerifySecrets, ...(options.googleAuth?.sessionVerifySecrets ?? [])],
-    ownerAdminKeys: [...secrets.ownerAdminKeys, ...(options.googleAuth?.ownerAdminKeys ?? [])],
+    ownerAdminKeys: allOwnerAdminKeys,
     onSessionRevoked: (sessionId) => {
       events.emit(`session:revoked:${sessionId}`);
       options.googleAuth?.onSessionRevoked?.(sessionId);
@@ -266,7 +267,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   let emailIntake: EmailIntakeService | null = null;
   let slackBridge: { onCouncilUpdated: (council: Council) => Promise<void> } | null = null;
   const tagKey = (k: string) => `owner-key:${createHash('sha256').update(k).digest('hex').slice(0, 16)}`;
-  const activeOwnerKeyTags = new Set(secrets.ownerAdminKeys.map(tagKey));
+  const activeOwnerKeyTags = new Set(allOwnerAdminKeys.map(tagKey));
   const webPush = new WebPushService(store, {
     canUserAccessWorkspace: async (email, ws) =>
       activeOwnerKeyTags.has(email) || (isLocalDev && process.env.COUNCIL_DEV_OPEN_UI === 'true' && email === 'dev@localhost') || Boolean((await auth.resolveUserAccess(email))?.allowedWorkspaces.includes(ws)),
@@ -284,8 +285,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     if (webPush.isConfigured() && lastPushStatus.get(council.id) !== council.status) {
       if (lastPushStatus.size >= 500) lastPushStatus.delete(lastPushStatus.keys().next().value!);
       lastPushStatus.set(council.id, council.status);
-      const body = council.dataClass === 'confidential' ? `${pushLabel} (confidential council)` : `${pushLabel}: ${council.title}`;
-      void webPush.notifyWorkspace(council.workspaceId, { title: 'Council It', body, url: `/?council=${encodeURIComponent(council.id)}` })
+      // Never embed council titles in push payloads (shown on lock screens and independent of browser session state).
+      void webPush.notifyWorkspace(council.workspaceId, { title: 'Council It', body: `${pushLabel} — open War Room to review.`, url: `/?council=${encodeURIComponent(council.id)}` })
         .catch((err) => console.error(`[councilit-hub] web push error on ${council.id}:`, err));
     }
   };
