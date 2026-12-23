@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import type {
   AllowedAttachmentMime,
   DataClass,
+  DecisionMemoryMatch,
   DeliberationDepth,
   ProblemCategory,
   Project,
@@ -410,6 +411,8 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [includeDecisionMemory, setIncludeDecisionMemory] = useState(false);
+  const [memoryMatches, setMemoryMatches] = useState<DecisionMemoryMatch[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing'>('idle');
@@ -592,6 +595,30 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     setDepth(t.depth);
   };
 
+  useEffect(() => {
+    if (!includeDecisionMemory || attachments.length >= MAX_ATTACHMENTS_PER_COUNCIL) { setMemoryMatches([]); return; }
+    const q = [title, problem, constraintsText, selectedProject?.defaultContext ?? '', selectedProject?.defaultConstraints.join(' ') ?? ''].join(' ').trim();
+    if (q.length < 3 || scanSensitiveData(q).length > 0) { setMemoryMatches([]); return; }
+    const ac = new AbortController();
+    const timer = setTimeout(() => {
+      void fetch('/api/memory/recall', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {}) },
+        credentials: 'include',
+        body: JSON.stringify({ workspaceId: workspace, projectId: projectId || undefined, q, limit: 3, dataClass }),
+        signal: ac.signal,
+      })
+        .then(async (res) => {
+          if (ac.signal.aborted) return;
+          if (!res.ok) { setMemoryMatches([]); return; }
+          const json = (await res.json()) as { matches?: DecisionMemoryMatch[] };
+          if (!ac.signal.aborted) setMemoryMatches(Array.isArray(json.matches) ? json.matches : []);
+        })
+        .catch(() => { if (!ac.signal.aborted) setMemoryMatches([]); });
+    }, 350);
+    return () => { clearTimeout(timer); ac.abort(); };
+  }, [includeDecisionMemory, title, problem, constraintsText, selectedProject, workspace, projectId, dataClass, ownerKey, attachments.length]);
+
   const submitCouncil = async (
     t: string,
     p: string,
@@ -656,6 +683,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
         dataClass,
         deliberationDepth: depth,
         enableWebGrounding: preset === 'hosted_cloud' && dataClass !== 'confidential' && enableWebGrounding,
+        ...(includeDecisionMemory ? { includeDecisionMemory: true } : {}),
         constraints,
         ...(options.acknowledgmentHash ? { acknowledgmentHash: options.acknowledgmentHash } : {}),
         ...(attachments.length > 0
@@ -893,6 +921,18 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
                 Live Web Grounding
               </label>
             )}
+            <label
+              className="btn btn-ghost btn-sm"
+              style={{ gap: 6, cursor: 'pointer' }}
+              title="Attach up to 3 relevant prior accepted decisions from this workspace as read-only memory context"
+            >
+              <input
+                type="checkbox"
+                checked={includeDecisionMemory}
+                onChange={(e) => { setIncludeDecisionMemory(e.target.checked); invalidateScan(); }}
+              />
+              Decision Memory{includeDecisionMemory && memoryMatches.length > 0 ? ` (${memoryMatches.length})` : ''}
+            </label>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowAdvanced((v) => !v)}>
               Chair &amp; Options
               {showAdvanced ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
@@ -918,6 +958,26 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
             </button>
           </div>
         </div>
+
+        {includeDecisionMemory && memoryMatches.length > 0 && attachments.length < MAX_ATTACHMENTS_PER_COUNCIL && (
+          <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
+            <div style={{ fontWeight: 600, color: 'var(--muted)', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              Recalled Workspace Decisions (attached as read-only context)
+            </div>
+            {memoryMatches.map((m) => (
+              <div key={m.councilId} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <strong>{m.title}</strong> · <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>{m.councilId}</code>
+                </span>
+                {m.retroRating && (
+                  <span className={`pill ${m.retroRating === 'held_up' ? 'pill-ok' : 'pill-warn'}`} style={{ fontSize: 10.5, flexShrink: 0 }}>
+                    {m.retroRating === 'held_up' ? 'Held Up' : m.retroRating === 'mixed' ? 'Mixed' : 'Reversed'}
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
 
         {preset === 'offline_ollama' && (
           <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
