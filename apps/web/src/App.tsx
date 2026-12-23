@@ -6,6 +6,7 @@ import { AdminAccessModal } from './components/AdminAccessModal';
 import { BootstrapWizard } from './components/BootstrapWizard';
 import { CommandPalette } from './components/CommandPalette';
 import { AnalyticsView, DecisionCanvas, type CouncilSubTab } from './components/DecisionCanvas';
+import { DemoShowcaseView } from './components/DemoShowcaseView';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { NewCouncilComposer, type CapabilitiesInfo } from './components/NewCouncilComposer';
 import { SettingsView } from './components/SettingsView';
@@ -53,6 +54,9 @@ export function App() {
     let token = match ? match[1] : '';
     try { token = decodeURIComponent(token); } catch { token = ''; }
     return <SharedBriefView token={token} />;
+  }
+  if (window.location.pathname === '/demo' || window.location.pathname.startsWith('/demo/')) {
+    return <DemoShowcaseView />;
   }
   return <StudioApp />;
 }
@@ -762,6 +766,13 @@ function StudioApp() {
           <p style={{ margin: '0 0 22px', fontSize: 14, color: 'var(--ink-secondary)' }}>
             Blind multi-model deliberation with anti-whitewashing peer critique and versioned executive briefs.
           </p>
+          <a
+            href="/demo"
+            className="btn btn-secondary"
+            style={{ width: '100%', justifyContent: 'center', marginBottom: 14, textDecoration: 'none' }}
+          >
+            Explore Interactive Demo →
+          </a>
           {capabilities?.googleSignInEnabled && (
             <a href="/auth/google/start" className="btn btn-primary" style={{ width: '100%', padding: '10px 14px', marginBottom: 10 }}>
               Continue with Google
