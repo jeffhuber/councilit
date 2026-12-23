@@ -16,12 +16,16 @@ import {
   computeDecisionRoiSummary,
   createCouncil,
   DESIGN_SANDBOX_CSP,
+  formatDecisionMemoryContext,
   isAssignmentCurrentlyActive,
   isSeatVendorVerified,
+  MAX_ATTACHMENTS_PER_COUNCIL,
+  MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
   OutcomeRetroRatingSchema,
   ProtocolError,
+  recallDecisionMemory,
   recordBlindVote,
   recordOutcomeRetro,
   retireExpiredAssignments,
@@ -48,6 +52,7 @@ import { mountBootstrapRoutes } from './routes/bootstrap.js';
 import { mountEmailIntakeRoutes } from './routes/email-intake.js';
 import { mountGoogleDocsRoutes } from './routes/google-docs.js';
 import { mountMagicAuthRoutes, type MagicAuthOptions } from './routes/magic-auth.js';
+import { mountMemoryRoutes } from './routes/memory.js';
 import { mountProjectRoutes } from './routes/projects.js';
 import { mountRunnerRoutes } from './routes/runner.js';
 import { mountSettingsRoutes } from './routes/settings.js';
@@ -550,6 +555,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     ...gdocsOpts, fetchImpl: options.googleDocsFetchImpl ?? options.googleAuth?.fetchImpl, requireWarRoomUser, resolveAllowedWorkspace, mutateAuthorizedCouncilCas,
   });
   mountProjectRoutes(app, { store, requireWarRoomUser, resolveAllowedWorkspace });
+  mountMemoryRoutes(app, { store, requireWarRoomUser });
   mountRunnerRoutes(app, { auth, store, publicBaseUrl, requireWarRoomUser, onRunnerTokenRevoked });
   mountSettingsRoutes(app, {
     auth,
@@ -653,6 +659,34 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         for (const derived of prepared.derivedAttachments ?? []) {
           totalAttachmentBytes += derived.file.sizeBytes;
           preparedAttachments.push(derived);
+        }
+      }
+      if (rawBody.includeDecisionMemory === true && preparedAttachments.length < MAX_ATTACHMENTS_PER_COUNCIL) {
+        const wsCouncils = await store.listCouncils(council.workspaceId);
+        const recallPool = council.dataClass === 'public' ? wsCouncils.filter((c) => c.dataClass === 'public') : wsCouncils;
+        const memoryMatches = recallDecisionMemory(recallPool, {
+          workspaceId: council.workspaceId,
+          projectId: council.projectId ?? undefined,
+          text: [council.title, council.problem, ...council.constraints].join('\n'),
+          includeConfidential: council.dataClass === 'confidential',
+        });
+        const memoryContext = formatDecisionMemoryContext(memoryMatches);
+        if (memoryContext && totalAttachmentBytes + Buffer.byteLength(memoryContext, 'utf8') <= MAX_COUNCIL_ATTACHMENTS_BYTES) {
+          const preparedMemory = await prepareAttachmentUpload({
+            rawInput: {
+              filename: 'decision-memory.txt',
+              mimeType: 'text/plain',
+              contentBase64: Buffer.from(memoryContext, 'utf8').toString('base64'),
+            },
+            councilId: council.id,
+            workspaceId: council.workspaceId,
+            dataClass: council.dataClass,
+            allowedSeatIds,
+            existingCount: preparedAttachments.length,
+            existingTotalBytes: totalAttachmentBytes,
+          });
+          totalAttachmentBytes += preparedMemory.file.sizeBytes;
+          preparedAttachments.push({ meta: preparedMemory.meta, file: preparedMemory.file });
         }
       }
       council.attachments = preparedAttachments.map((item) => item.meta);
