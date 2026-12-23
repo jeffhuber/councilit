@@ -6,3 +6,4 @@ export * from './readout.js';
 export * from './design.js';
 export * from './pii.js';
 export * from './models.js';
+export * from './memory.js';
