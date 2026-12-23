@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
@@ -55,6 +55,7 @@ import { mountGoogleDocsRoutes } from './routes/google-docs.js';
 import { mountMagicAuthRoutes, type MagicAuthOptions } from './routes/magic-auth.js';
 import { mountMemoryRoutes } from './routes/memory.js';
 import { mountProjectRoutes } from './routes/projects.js';
+import { mountPushAndVoiceRoutes } from './routes/push.js';
 import { mountRunnerRoutes } from './routes/runner.js';
 import { mountSettingsRoutes } from './routes/settings.js';
 import { mountShareRoutes } from './routes/share.js';
@@ -63,6 +64,7 @@ import { mountVideoIntakeRoutes } from './routes/video.js';
 import { resolveHubSecrets } from './secrets.js';
 import { applyProjectDefaults, MemoryCouncilStore, PostgresCouncilStore, type CouncilStore } from './store.js';
 import { WakeDispatcher, type RunnerBroker, type RunnerCapabilities, type RunnerJobPayload, type RunnerStatus } from './wakes.js';
+import { WebPushService, type WebPushOptions } from './web-push.js';
 
 export interface HubOptions {
   store?: CouncilStore;
@@ -80,6 +82,7 @@ export interface HubOptions {
   emailIntake?: EmailIntakeConfig;
   magicAuth?: MagicAuthOptions;
   slack?: SlackIntegrationConfig;
+  webPush?: WebPushOptions;
 }
 
 export interface HubInstance {
@@ -148,7 +151,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       });
     });
   app.use((req, res, next) => {
-    if (req.method === 'POST' && (/^\/api\/councils\/?$/.test(req.path) || /^\/api\/webhooks\/email\/inbound\/?$/.test(req.path) || /^\/api\/attachments\/extract-video\/?$/.test(req.path) || /^\/api\/integrations\/slack\/(commands|interactions)\/?$/.test(req.path))) { next(); return; }
+    if (req.method === 'POST' && (/^\/api\/councils\/?$/.test(req.path) || /^\/api\/webhooks\/email\/inbound\/?$/.test(req.path) || /^\/api\/attachments\/(?:extract-video|transcribe-audio)\/?$/.test(req.path) || /^\/api\/integrations\/slack\/(commands|interactions)\/?$/.test(req.path))) { next(); return; }
     defaultJsonParser(req, res, next);
   });
   const defaultUrlencodedParser = express.urlencoded({ extended: false });
@@ -262,11 +265,28 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
 
   let emailIntake: EmailIntakeService | null = null;
   let slackBridge: { onCouncilUpdated: (council: Council) => Promise<void> } | null = null;
+  const ownerKeyTag = `owner-key:${createHash('sha256').update(ownerAdminKey).digest('hex').slice(0, 16)}`;
+  const webPush = new WebPushService(store, {
+    canUserAccessWorkspace: async (email, ws) =>
+      email === ownerKeyTag || (isLocalDev && process.env.COUNCIL_DEV_OPEN_UI === 'true' && email === 'dev@localhost') || Boolean((await auth.resolveUserAccess(email))?.allowedWorkspaces.includes(ws)),
+    ...options.webPush,
+  });
+  const lastPushStatus = new Map<string, string>();
+  const PUSH_LABELS: Record<string, string> = { ready_to_accept: 'Draft ready to accept', needs_evidence: 'Needs more evidence', needs_preference: 'Needs your preference' };
   const emitCouncilUpdate = (council: Council) => {
     events.emit(`council:${council.id}`, council);
     events.emit('council:any', council);
     if (emailIntake) void emailIntake.onCouncilUpdated(council).catch((err) => console.error(`[councilit-hub] email intake reply error on ${council.id}:`, err));
     if (slackBridge) void slackBridge.onCouncilUpdated(council).catch((err) => console.error(`[councilit-hub] slack update error on ${council.id}:`, err));
+    const pushLabel = PUSH_LABELS[council.status];
+    if (!pushLabel) { lastPushStatus.delete(council.id); return; }
+    if (webPush.isConfigured() && lastPushStatus.get(council.id) !== council.status) {
+      if (lastPushStatus.size >= 500) lastPushStatus.delete(lastPushStatus.keys().next().value!);
+      lastPushStatus.set(council.id, council.status);
+      const body = council.dataClass === 'confidential' ? `${pushLabel} (confidential council)` : `${pushLabel}: ${council.title}`;
+      void webPush.notifyWorkspace(council.workspaceId, { title: 'Council It', body, url: `/?council=${encodeURIComponent(council.id)}` })
+        .catch((err) => console.error(`[councilit-hub] web push error on ${council.id}:`, err));
+    }
   };
 
   const waitForUpdate = (councilId: string, timeoutMs: number): Promise<void> =>
@@ -591,6 +611,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   const spaIndexPath = existsSync(join(webDist, 'index.html')) ? join(webDist, 'index.html') : undefined;
   mountShareRoutes(app, { auth, store, requireWarRoomUser, spaIndexPath });
   mountVideoIntakeRoutes(app, { requireWarRoomUser, openaiApiKey: options.cloudProviders?.openaiApiKey ?? process.env.OPENAI_API_KEY, fetchImpl: options.cloudProviders?.fetchImpl });
+  mountPushAndVoiceRoutes(app, { store, webPush, requireWarRoomUser, ownerKeyTag, openaiApiKey: options.cloudProviders?.openaiApiKey ?? process.env.OPENAI_API_KEY, fetchImpl: options.cloudProviders?.fetchImpl });
 
   // REST API for War Room Web UI
   app.get('/api/councils', async (req: Request, res: Response) => {
