@@ -57,6 +57,7 @@ import { mountProjectRoutes } from './routes/projects.js';
 import { mountRunnerRoutes } from './routes/runner.js';
 import { mountSettingsRoutes } from './routes/settings.js';
 import { mountShareRoutes } from './routes/share.js';
+import { mountSlackRoutes, type SlackIntegrationConfig } from './routes/slack.js';
 import { mountVideoIntakeRoutes } from './routes/video.js';
 import { resolveHubSecrets } from './secrets.js';
 import { applyProjectDefaults, MemoryCouncilStore, PostgresCouncilStore, type CouncilStore } from './store.js';
@@ -77,6 +78,7 @@ export interface HubOptions {
   googleDocsFetchImpl?: typeof fetch;
   emailIntake?: EmailIntakeConfig;
   magicAuth?: MagicAuthOptions;
+  slack?: SlackIntegrationConfig;
 }
 
 export interface HubInstance {
@@ -145,10 +147,14 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       });
     });
   app.use((req, res, next) => {
-    if (req.method === 'POST' && (/^\/api\/councils\/?$/.test(req.path) || /^\/api\/webhooks\/email\/inbound\/?$/.test(req.path) || /^\/api\/attachments\/extract-video\/?$/.test(req.path))) { next(); return; }
+    if (req.method === 'POST' && (/^\/api\/councils\/?$/.test(req.path) || /^\/api\/webhooks\/email\/inbound\/?$/.test(req.path) || /^\/api\/attachments\/extract-video\/?$/.test(req.path) || /^\/api\/integrations\/slack\/(commands|interactions)\/?$/.test(req.path))) { next(); return; }
     defaultJsonParser(req, res, next);
   });
-  app.use(express.urlencoded({ extended: false }));
+  const defaultUrlencodedParser = express.urlencoded({ extended: false });
+  app.use((req, res, next) => {
+    if (req.method === 'POST' && /^\/api\/integrations\/slack\/(commands|interactions)\/?$/.test(req.path)) { next(); return; }
+    defaultUrlencodedParser(req, res, next);
+  });
 
   const store = options.store ?? new MemoryCouncilStore();
   const publicBaseUrl = options.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? 'http://localhost:8787';
@@ -254,10 +260,12 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   });
 
   let emailIntake: EmailIntakeService | null = null;
+  let slackBridge: { onCouncilUpdated: (council: Council) => Promise<void> } | null = null;
   const emitCouncilUpdate = (council: Council) => {
     events.emit(`council:${council.id}`, council);
     events.emit('council:any', council);
     if (emailIntake) void emailIntake.onCouncilUpdated(council).catch((err) => console.error(`[councilit-hub] email intake reply error on ${council.id}:`, err));
+    if (slackBridge) void slackBridge.onCouncilUpdated(council).catch((err) => console.error(`[councilit-hub] slack update error on ${council.id}:`, err));
   };
 
   const waitForUpdate = (councilId: string, timeoutMs: number): Promise<void> =>
@@ -404,16 +412,21 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     });
   };
 
-  emailIntake = new EmailIntakeService({
-    store, auth, cloudSeats, publicBaseUrl, scanFields: scanFieldsForSensitiveData,
-    onCouncilCreated: async (council) => {
-      emitCouncilUpdate(council);
-      const targets = [...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))];
-      await wakes.dispatch({ eventType: 'council.round_opened', council, targetSeats: targets, detail: `Round 1 blind brief locked: ${council.title}` }).catch(() => undefined);
-      triggerHostedCloudAsync(council);
-    },
-  }, { pdfExtractImpl: options.pdfExtractImpl, pdfRenderPagesImpl: options.pdfRenderPagesImpl, ...options.emailIntake });
+  const onExternalCouncilCreated = async (council: Council) => {
+    emitCouncilUpdate(council);
+    const targets = [...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))];
+    await wakes.dispatch({ eventType: 'council.round_opened', council, targetSeats: targets, detail: `Round 1 blind brief locked: ${council.title}` }).catch(() => undefined);
+    triggerHostedCloudAsync(council);
+  };
+  emailIntake = new EmailIntakeService(
+    { store, auth, cloudSeats, publicBaseUrl, scanFields: scanFieldsForSensitiveData, onCouncilCreated: onExternalCouncilCreated },
+    { pdfExtractImpl: options.pdfExtractImpl, pdfRenderPagesImpl: options.pdfRenderPagesImpl, ...options.emailIntake },
+  );
   mountEmailIntakeRoutes(app, emailIntake);
+  slackBridge = mountSlackRoutes(app, {
+    store, cloudSeats, publicBaseUrl, scanFields: scanFieldsForSensitiveData,
+    onCouncilCreated: onExternalCouncilCreated, mutateCouncilCas, onAcceptedRubricTrigger: triggerRubricJudgeAsync, config: options.slack,
+  });
 
   mountMcpEndpoint(app, {
     store,
