@@ -8,7 +8,18 @@ Read [docs/architecture.md](docs/architecture.md) for the architecture, protocol
 
 ## Live Demo & Architecture Overview
 
-* **Public Reference Deployment:** [https://councilit.ai](https://councilit.ai) (War Room PWA, REST/SSE API, `GET /health`, `GET /api/capabilities`, `/settings` diagnostics)
+* **Public Reference & Interactive Demo:** [Try the Interactive Read-Only Demo →](https://councilit.ai/demo) · [https://councilit.ai](https://councilit.ai) (War Room PWA, REST/SSE API, `GET /health`, `GET /api/capabilities`, `/settings` diagnostics)
+
+### Editorial War Room & Cross-Vendor Rubric
+
+![Council It War Room showing Accepted Draft v2, P0/P1 Dispositions, and Cross-Vendor Rubric Inspector](docs/screenshots/war-room-rubric.png)
+
+### Interactive UI/UX Design Councils & Analytics Leaderboard
+
+| Sandboxed UI/UX Prototype Preview | Participant & Model Leaderboard + Rubric Breakdown |
+| :---: | :---: |
+| ![UI/UX Design Council with sandboxed HTML prototype](docs/screenshots/design-council.png) | ![Analytics Leaderboard with Decision ROI KPIs and Cross-Vendor Rubric scores](docs/screenshots/analytics-rubric.png) |
+
 * **Four Separated Planes:**
   * **State Plane:** Postgres (`schema_migrations`) holds the append-only event log, transactional state, attachments, and analytics, with Markdown/PDF/HTML and single-writer Google Docs exports.
   * **Protocol Plane (Protocol Keeper):** Deterministic TypeScript state machine (`packages/shared` + `apps/hub`) enforcing Blind Round 1 sealing, `brief_revision` stale-result rejection, `Quorate` P0/P1 anti-whitewashing checks, fail-closed PII guardrails, and CAS-backed spend caps.

@@ -49,6 +49,7 @@ import { renderReadoutPdf } from './pdf.js';
 import { mountAdminRoutes } from './routes/admin.js';
 import { mountLegalRoutes } from './routes/legal.js';
 import { mountBootstrapRoutes } from './routes/bootstrap.js';
+import { mountDemoRoutes } from './routes/demo.js';
 import { mountEmailIntakeRoutes } from './routes/email-intake.js';
 import { mountGoogleDocsRoutes } from './routes/google-docs.js';
 import { mountMagicAuthRoutes, type MagicAuthOptions } from './routes/magic-auth.js';
@@ -1565,6 +1566,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   });
 
   mountLegalRoutes(app);
+  mountDemoRoutes(app);
 
   // Serve built War Room PWA in production
   if (existsSync(webDist)) {
