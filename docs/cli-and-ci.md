@@ -1,0 +1,47 @@
+# CLI Front-Door (`councilit`) & GitHub PR Review Action
+
+## CLI Usage
+
+```bash
+export COUNCIL_HUB_URL="https://councilit.ai"
+export COUNCIL_API_TOKEN="<your-token>" # or COUNCIL_OWNER_KEY with explicit --hub/COUNCIL_HUB_URL
+npm run cli -- --help                   # or `councilit --help` after build
+```
+
+- Refuses insecure `http://` for non-loopback hosts unless `--allow-insecure-http` is passed, and refuses sending `COUNCIL_OWNER_KEY` to the default public hub without an explicit hub URL.
+- Zero silent paid spillover: `start` defaults to `allowPaidCloudSeats: false` (`push_runner`); opt in with `--paid` (capped at `$20.00`).
+- HTTP 422 `sensitive_data_detected` fails closed (exit `2`) without auto-bypassing; `accept` requires explicit `--hash <draftHash>`.
+
+```bash
+councilit start "Compare Postgres vs ClickHouse for 10M events/day" --title "Analytics" --workspace personal --depth thorough --web --wait
+councilit start "Audit OAuth token rotation" --paid --budget 5 --wait
+councilit status CI-123456 [--json]
+councilit steer CI-123456 "Require EU residency and < $500/mo."
+councilit accept CI-123456 --hash sha256:abcdef123456
+councilit export CI-123456 --format md|pdf|html [--mode executive|dossier] [--out ./brief.pdf]
+```
+
+## Reusable GitHub PR Review Action
+
+```yaml
+name: Council It PR Review
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+permissions: { contents: read, pull-requests: write }
+jobs:
+  council-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: jeffhuber/councilit/.github/actions/council-review@<pinned-sha-or-tag>
+        with:
+          hub-url: https://councilit.ai
+          api-token: ${{ secrets.COUNCIL_API_TOKEN }}
+          workspace: personal
+          depth: quick
+          allow-paid: 'false'
+          budget-cap: '5'
+          max-diff-chars: '24000'
+```
+
+Inputs are passed via `env:` only (no inline `${{ inputs.* }}` shell interpolation), PR diffs are attached as `text/plain` in `<untrusted_pr_diff>` framing bound to `pull_request.head.sha`, and `hub-url` enforces `https://`.
