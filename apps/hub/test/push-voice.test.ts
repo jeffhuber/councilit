@@ -47,9 +47,10 @@ describe('Milestone 8A: Web Push Notifications & Voice-to-Council Intake', () =>
     }
     expect(await validatePushEndpoint('https://10.1.2.3/push', lookupImpl)).toBeNull();
 
-    expect((await fetch(`${base}/api/push/subscriptions`, { method: 'POST', headers: angelH, body: JSON.stringify({ workspaceId: 'angel', endpoint: 'https://push.example.com/1', keys: { p256dh: 'shortkey1234567890', auth: 'shortauth1234567890' } }) })).status).toBe(400);
+    expect((await fetch(`${base}/api/push/subscriptions`, { method: 'POST', headers: angelH, body: JSON.stringify({ workspaceId: 'angel', endpoint: 'https://push.example.com/1', keys: { p256dh: Buffer.concat([Buffer.from([0x04]), Buffer.alloc(64, 0xff)]).toString('base64url'), auth: clientKeys.auth } }) })).status).toBe(400);
     const endpoint = 'https://fcm.googleapis.com/fcm/send/sub-1';
     expect((await fetch(`${base}/api/push/subscriptions`, { method: 'POST', headers: angelH, body: JSON.stringify({ workspaceId: 'angel', endpoint, keys: clientKeys }) })).status).toBe(201);
+    expect((await (await fetch(`${base}/api/push/config?workspaceId=angel`, { headers: angelH })).json()).subscribedEndpoints).toEqual([endpoint]);
     expect((await fetch(`${base}/api/push/subscriptions`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-secret' }, body: JSON.stringify({ workspaceId: 'angel', endpoint, keys: clientKeys }) })).status).toBe(409);
     expect(await hub.store.listPushSubscriptionsForWorkspace('angel')).toHaveLength(1);
     expect(await (await fetch(`${base}/api/push/subscriptions`, { method: 'DELETE', headers: { 'Content-Type': 'application/json', Authorization: 'Bearer owner-secret' }, body: JSON.stringify({ endpoint }) })).json()).toEqual({ ok: true, deleted: false });

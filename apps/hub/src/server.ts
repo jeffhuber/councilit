@@ -265,10 +265,11 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
 
   let emailIntake: EmailIntakeService | null = null;
   let slackBridge: { onCouncilUpdated: (council: Council) => Promise<void> } | null = null;
-  const ownerKeyTag = `owner-key:${createHash('sha256').update(ownerAdminKey).digest('hex').slice(0, 16)}`;
+  const tagKey = (k: string) => `owner-key:${createHash('sha256').update(k).digest('hex').slice(0, 16)}`;
+  const activeOwnerKeyTags = new Set(secrets.ownerAdminKeys.map(tagKey));
   const webPush = new WebPushService(store, {
     canUserAccessWorkspace: async (email, ws) =>
-      email === ownerKeyTag || (isLocalDev && process.env.COUNCIL_DEV_OPEN_UI === 'true' && email === 'dev@localhost') || Boolean((await auth.resolveUserAccess(email))?.allowedWorkspaces.includes(ws)),
+      activeOwnerKeyTags.has(email) || (isLocalDev && process.env.COUNCIL_DEV_OPEN_UI === 'true' && email === 'dev@localhost') || Boolean((await auth.resolveUserAccess(email))?.allowedWorkspaces.includes(ws)),
     ...options.webPush,
   });
   const lastPushStatus = new Map<string, string>();
@@ -611,7 +612,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   const spaIndexPath = existsSync(join(webDist, 'index.html')) ? join(webDist, 'index.html') : undefined;
   mountShareRoutes(app, { auth, store, requireWarRoomUser, spaIndexPath });
   mountVideoIntakeRoutes(app, { requireWarRoomUser, openaiApiKey: options.cloudProviders?.openaiApiKey ?? process.env.OPENAI_API_KEY, fetchImpl: options.cloudProviders?.fetchImpl });
-  mountPushAndVoiceRoutes(app, { store, webPush, requireWarRoomUser, ownerKeyTag, openaiApiKey: options.cloudProviders?.openaiApiKey ?? process.env.OPENAI_API_KEY, fetchImpl: options.cloudProviders?.fetchImpl });
+  mountPushAndVoiceRoutes(app, { store, webPush, requireWarRoomUser, openaiApiKey: options.cloudProviders?.openaiApiKey ?? process.env.OPENAI_API_KEY, fetchImpl: options.cloudProviders?.fetchImpl });
 
   // REST API for War Room Web UI
   app.get('/api/councils', async (req: Request, res: Response) => {

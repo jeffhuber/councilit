@@ -413,7 +413,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing'>('idle');
-  const voiceStopRef = useRef<(() => void) | null>(null), unmountedRef = useRef(false), dataClassRef = useRef<DataClass>(dataClass), presetRef = useRef<SeatPreset>(preset);
+  const voiceStopRef = useRef<(() => void) | null>(null), voiceStartingRef = useRef(false), unmountedRef = useRef(false), dataClassRef = useRef<DataClass>(dataClass), presetRef = useRef<SeatPreset>(preset);
   dataClassRef.current = dataClass; presetRef.current = preset;
   const voiceBlocked = () => dataClassRef.current === 'confidential' || presetRef.current === 'offline_ollama';
   useEffect(() => { unmountedRef.current = false; return () => { unmountedRef.current = true; voiceStopRef.current?.(); }; }, []);
@@ -440,6 +440,8 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     }
     if (presetRef.current !== 'hosted_cloud') { setErrorMsg('Cloud Whisper fallback requires Fast Cloud API preset (or a browser with SpeechRecognition).'); return; }
     if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) { setErrorMsg('Voice input is not supported in this browser.'); return; }
+    if (voiceStartingRef.current) return;
+    voiceStartingRef.current = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (unmountedRef.current || voiceBlocked() || presetRef.current !== 'hosted_cloud') { stream.getTracks().forEach((t) => t.stop()); return; }
@@ -464,6 +466,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
       voiceStopRef.current = () => { if (recorder.state !== 'inactive') recorder.stop(); };
       setVoiceState('listening'); recorder.start();
     } catch { setVoiceState('idle'); setErrorMsg('Microphone permission denied or unavailable.'); }
+    finally { voiceStartingRef.current = false; }
   };
 
   const appendAttachments = (items: PendingAttachment[]): string | null => {
@@ -593,7 +596,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     cText: string,
     options: { skipClientScan?: boolean; acknowledgmentHash?: string | null; overrideProjectId?: string | null } = {},
   ) => {
-    if (submitting || fetchingUrlRef.current || fetchingUrl || preparingFiles > 0) return;
+    if (submitting || fetchingUrlRef.current || fetchingUrl || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle' || voiceStartingRef.current) return;
     if (!t.trim() || p.trim().length < 5) {
       setErrorMsg('Add a short title and at least a sentence describing the decision.');
       return;

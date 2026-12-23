@@ -93,8 +93,9 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
     setData(null); setSmokeResults(null); setSmokeErr(null); setModelsNote(null); setPairCode(null); setPairErr(null); setCopied(false); setCopiedAlias(null); setIntErr(null); setPushErr(null); setBusy({});
     const ac = new AbortController(); void loadSettings(ac.signal);
     void (async () => {
-      try { const r = await fetch('/api/push/config', { headers: headersRef.current, credentials: 'include', signal: ac.signal }); if (r.ok && !ac.signal.aborted) setPushCfg((await r.json()) as { configured: boolean; vapidPublicKey: string | null }); } catch { /* ignore */ }
-      if (pushSupported) { const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined); const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null; if (!ac.signal.aborted) setPushEnabled(Boolean(sub)); }
+      let cfg: { configured: boolean; vapidPublicKey: string | null; subscribedEndpoints?: string[] } | null = null;
+      try { const r = await fetch(`/api/push/config?workspaceId=${encodeURIComponent(workspace)}`, { headers: headersRef.current, credentials: 'include', signal: ac.signal }); if (r.ok && !ac.signal.aborted) { cfg = (await r.json()) as { configured: boolean; vapidPublicKey: string | null; subscribedEndpoints?: string[] }; setPushCfg(cfg); } } catch { /* ignore */ }
+      if (pushSupported) { const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined); const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null; if (!ac.signal.aborted) setPushEnabled(Boolean(sub && cfg?.subscribedEndpoints?.includes(sub.endpoint))); }
     })();
     return () => ac.abort();
   }, [loadSettings, pushSupported]);

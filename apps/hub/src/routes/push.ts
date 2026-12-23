@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createECDH, createHash, randomUUID } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import { DataClassSchema, WorkspaceIdSchema } from '@councilit/shared';
 import type { WarRoomUser } from '../auth.js';
@@ -6,7 +6,7 @@ import type { CouncilStore } from '../store.js';
 import type { WebPushService } from '../web-push.js';
 
 export interface PushAndVoiceRouteDeps {
-  store: CouncilStore; webPush: WebPushService; ownerKeyTag?: string;
+  store: CouncilStore; webPush: WebPushService;
   requireWarRoomUser: (req: Request, res: Response, isMutation?: boolean) => Promise<WarRoomUser | null>;
   openaiApiKey?: string; fetchImpl?: typeof fetch;
 }
@@ -14,6 +14,19 @@ export interface PushAndVoiceRouteDeps {
 const AUDIO_EXT: Record<string, string> = { 'audio/webm': 'webm', 'audio/mp4': 'mp4', 'audio/ogg': 'ogg', 'audio/wav': 'wav' };
 const MAX_AUDIO_BYTES = 6 * 1024 * 1024, MAX_TRANSCRIPT_CHARS = 12_000, WHISPER_TIMEOUT_MS = 25_000, VOICE_WINDOW_MS = 60_000, MAX_VOICE_PER_MIN = 10;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/, B64URL_KEY_RE = /^[A-Za-z0-9_-]{16,128}$/;
+
+function resolvePushOwner(req: Request, user: WarRoomUser): string {
+  if (user.authMethod === 'owner_key') {
+    const raw = (req.headers.authorization ?? '').replace(/^Bearer\s+/i, '').trim();
+    return `owner-key:${createHash('sha256').update(raw).digest('hex').slice(0, 16)}`;
+  }
+  return user.email;
+}
+
+function isValidP256Point(buf: Buffer): boolean {
+  if (buf.length !== 65 || buf[0] !== 0x04) return false;
+  try { const e = createECDH('prime256v1'); e.generateKeys(); e.computeSecret(buf); return true; } catch { return false; }
+}
 
 const runJsonParser = (parser: express.RequestHandler, req: Request, res: Response): Promise<boolean> =>
   new Promise((resolve) => parser(req, res, (err) => {
@@ -33,8 +46,14 @@ export function mountPushAndVoiceRoutes(app: Express, deps: PushAndVoiceRouteDep
 
   app.get('/api/push/config', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
-    if (!(await deps.requireWarRoomUser(req, res))) return;
-    res.json({ configured: deps.webPush.isConfigured(), vapidPublicKey: deps.webPush.getPublicKey() });
+    const user = await deps.requireWarRoomUser(req, res); if (!user) return;
+    const ws = WorkspaceIdSchema.safeParse(req.query.workspaceId);
+    let subscribedEndpoints: string[] | undefined;
+    if (ws.success && user.allowedWorkspaces.includes(ws.data)) {
+      const owner = resolvePushOwner(req, user);
+      subscribedEndpoints = (await deps.store.listPushSubscriptionsForWorkspace(ws.data)).filter((s) => s.userEmail === owner).map((s) => s.endpoint);
+    }
+    res.json({ configured: deps.webPush.isConfigured(), vapidPublicKey: deps.webPush.getPublicKey(), ...(subscribedEndpoints ? { subscribedEndpoints } : {}) });
   });
   app.post('/api/push/subscriptions', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -46,9 +65,9 @@ export function mountPushAndVoiceRoutes(app: Express, deps: PushAndVoiceRouteDep
     const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : '', keys = body.keys && typeof body.keys === 'object' ? (body.keys as Record<string, unknown>) : null;
     const p256dh = typeof keys?.p256dh === 'string' ? keys.p256dh.trim() : '', authSecret = typeof keys?.auth === 'string' ? keys.auth.trim() : '';
     const p256dhBuf = B64URL_KEY_RE.test(p256dh) ? Buffer.from(p256dh, 'base64url') : Buffer.alloc(0), authBuf = B64URL_KEY_RE.test(authSecret) ? Buffer.from(authSecret, 'base64url') : Buffer.alloc(0);
-    if (p256dhBuf.length !== 65 || p256dhBuf[0] !== 0x04 || authBuf.length !== 16) { res.status(400).json({ error: 'Valid P-256 keys.p256dh (65 bytes) and keys.auth (16 bytes) are required.' }); return; }
+    if (!isValidP256Point(p256dhBuf) || authBuf.length !== 16) { res.status(400).json({ error: 'Valid P-256 keys.p256dh (65 bytes) and keys.auth (16 bytes) are required.' }); return; }
     if (!(await deps.webPush.validateEndpoint(endpoint))) { res.status(400).json({ error: 'Push subscription endpoint must be a public https:// URL.' }); return; }
-    const id = `push-${randomUUID()}`, subOwner = user.authMethod === 'owner_key' && deps.ownerKeyTag ? deps.ownerKeyTag : user.email;
+    const id = `push-${randomUUID()}`, subOwner = resolvePushOwner(req, user);
     if (!(await deps.store.savePushSubscription({ id, userEmail: subOwner, workspaceId: ws.data, endpoint, p256dh, authSecret, createdAt: new Date().toISOString() }))) { res.status(409).json({ error: 'Push endpoint is already registered to another user.' }); return; }
     res.status(201).json({ ok: true, id, workspaceId: ws.data, configured: true });
   });
@@ -58,7 +77,7 @@ export function mountPushAndVoiceRoutes(app: Express, deps: PushAndVoiceRouteDep
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : typeof req.query.endpoint === 'string' ? req.query.endpoint.trim() : '';
     if (!endpoint || endpoint.length > 2048) { res.status(400).json({ error: 'endpoint is required.' }); return; }
-    const subOwner = user.authMethod === 'owner_key' && deps.ownerKeyTag ? deps.ownerKeyTag : user.email;
+    const subOwner = resolvePushOwner(req, user);
     res.json({ ok: true, deleted: await deps.store.deletePushSubscription(endpoint, subOwner) });
   });
   app.post('/api/attachments/transcribe-audio', async (req: Request, res: Response) => {
