@@ -1,0 +1,13 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+.env.*.local
+*.log
+.DS_Store
+coverage/
+.turbo/
+data/
+*.tsbuildinfo
+docs/LOCAL_PRODUCTION_NOTES.md

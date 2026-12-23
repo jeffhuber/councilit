@@ -1,0 +1,29 @@
+{
+  "name": "councilit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/shared",
+    "apps/hub",
+    "apps/web",
+    "apps/runner"
+  ],
+  "scripts": {
+    "build": "npm run build -w @councilit/shared && npm run build -w @councilit/hub && npm run build -w @councilit/runner && npm run build -w @councilit/web",
+    "typecheck": "npm run typecheck -w @councilit/shared && npm run typecheck -w @councilit/hub && npm run typecheck -w @councilit/runner && npm run typecheck -w @councilit/web",
+    "test": "npm run test -w @councilit/shared && npm run test -w @councilit/hub",
+    "dev:hub": "npm run dev -w @councilit/hub",
+    "dev:web": "npm run dev -w @councilit/web",
+    "dev:runner": "npm run dev -w @councilit/runner",
+    "smoke:providers": "tsx scripts/smoke-providers.ts"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

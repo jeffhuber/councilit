@@ -1,0 +1,25 @@
+const CACHE_NAME = 'councilit-static-v1';
+const CACHE_PREFIX = 'councilit-static-';
+const STATIC_ASSETS = ['/manifest.json', '/icons/icon.svg', '/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-maskable-512.png', '/icons/apple-touch-icon.png'];
+const STATIC_SET = new Set(STATIC_ASSETS);
+const BYPASS_RE = /^\/(?:api|auth|s|oauth)(?:\/|$)|^\/mcp/;
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE_NAME).then((c) => c.addAll(STATIC_ASSETS)).then(() => self.skipWaiting()));
+});
+self.addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+});
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  const url = new URL(e.request.url);
+  if (url.origin !== self.location.origin || BYPASS_RE.test(url.pathname) || !STATIC_SET.has(url.pathname)) return;
+  e.respondWith(
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.match(e.request).then((hit) => {
+        const net = fetch(e.request).then((res) => { if (res.ok && res.type === 'basic') void cache.put(e.request, res.clone()); return res; });
+        return hit ? (net.catch(() => {}), hit) : net;
+      }),
+    ),
+  );
+});

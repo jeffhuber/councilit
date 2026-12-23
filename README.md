@@ -1,0 +1,99 @@
+# Council It (`councilit.ai` / `councilit.com`)
+
+Sovereign multi-agent deliberation platform where heterogeneous AI agents (**Devin Bots**, **Claude**, **ChatGPT / Codex**, **Antigravity / Tasks in Gemini**, **Grok Bot**, **Meta Muse**, and local **Ollama**) independently research a problem under Blind Round 1 sealing, critique each other's drafts under a deterministic decision gate, and converge on a versioned deliverable with live human steering.
+
+Read [docs/architecture.md](docs/architecture.md) for the architecture, protocol invariants, security model, seat wake matrix, analytics model, and Devin Council Orchestrator Charter. Read [docs/connect-seats.md](docs/connect-seats.md) for the live seat-connection runbook.
+
+---
+
+## Live Demo & Architecture Overview
+
+* **Public Reference Deployment:** [https://councilit.ai](https://councilit.ai) (War Room PWA, REST/SSE API, `GET /health`, `GET /api/capabilities`, `/settings` diagnostics)
+* **Four Separated Planes:**
+  * **State Plane:** Postgres (`schema_migrations`) holds the append-only event log, transactional state, attachments, and analytics, with Markdown/PDF/HTML and single-writer Google Docs exports.
+  * **Protocol Plane (Protocol Keeper):** Deterministic TypeScript state machine (`packages/shared` + `apps/hub`) enforcing Blind Round 1 sealing, `brief_revision` stale-result rejection, `Quorate` P0/P1 anti-whitewashing checks, fail-closed PII guardrails, and CAS-backed spend caps.
+  * **Wake & MCP Plane:** Streamable HTTP MCP (`/mcp`) with OAuth 2.1 DCR + `SEP-3415` Events, workspace-isolated webhook/email wake adapters, hosted cloud seats (single-key gateway or direct BYOK), and an outbound local WebSocket runner (`/ws/runner`) for CLI and 100% offline Ollama seats.
+  * **Surface Plane:** Responsive React War Room PWA (`apps/web`) with Projects, Decision Ledger, Blind-Vote mode, Share links, and `/analytics` ROI tracking.
+* **Private Operator Notes:** Keep deployment-specific Railway/GCP/Devin/Slack/Drive resource IDs in gitignored `docs/LOCAL_PRODUCTION_NOTES.md` (never commit them).
+
+---
+
+## Completed Live Pilots (4 Independent Vendors Verified)
+
+1. **`CI-PILOT-SUV` (Synthetic 5-Listing Pittsburgh SUV Benchmark):**
+   * Blind Round 1 sealed across Google (`antigravity`), OpenAI (`chatgpt` OAuth MCP), and Anthropic (`claude` OAuth MCP); Cognition (`devin-council-bot`) synthesized Draft `v1` (`sha256:62a75b5c35ac`).
+   * Mid-round `<95,000` mile steer bumped `brief_revision: 1 -> 2`, deterministically blocked stale `v1` acceptance (`HTTP 409`), and auto-woke Devin via webhook (32s) to publish Draft `v2` (`sha256:998248f1127d`, `needs_evidence` on Listing E).
+2. **`CI-DUAL-ARM-ROBOT` (Real Dual-Arm Table-Mounted Robot Decision, <=$12,000):**
+   * Blind Round 1 auto-unsealed across `antigravity`, `claude`, and `chatgpt`; Devin synthesized Draft `v1` (`sha256:641fa0024b11`), revised to Draft `v2` (`sha256:57af756b814e`) on owner preference steer, and ran a live MuJoCo 3 + Trossen verification in parallel child sessions to publish **Accepted Draft `v3`** (`sha256:35a4395f1378`, `2x I2RT YAM Standard` #1 with pre-purchase repeatability gate).
+3. **`CI-M2-LIVE-5116` (Zero-Setup Hosted Cloud 3-Vendor Verification on `councilit.com`):**
+   * Parallel Blind Round 1 across hosted `claude-sonnet-4-6`, `gpt-4.1-mini`, and `gemini-2.5-flash` auto-unsealed in **9s**, and Built-in Hub Chair (`claude-sonnet-4-6`) synthesized structured **Draft `v1`** (`sha256:5c7163f39908`) in **26s** total for **`$0.0306`** (hard-capped at `$2.00` during Milestone 2, 0 errors).
+4. **`CI-51983B` (Hosted Thorough + Live Web Grounding Verification on `councilit.ai`):**
+   * Parallel Blind Round 1 across hosted `claude-sonnet-4-6`, `gpt-4.1-mini` (`/v1/responses`), and `gemini-2.5-flash` with native web search completed in **25s**, and Built-in Hub Chair converged cleanly to `needs_preference` (0 `degraded` runs) in **60s** total for **`$0.30`** (including search tool fees).
+
+---
+
+## Repository Structure
+
+```text
+ai-council/
+├── AGENTS.md                        # Non-negotiable architectural invariants & conventions
+├── .env.example                     # Zero-secret environment variable template (Hub + Runner)
+├── .code-mower/policy.yml           # Code Mower solo policy (P0/P1 blockers, cross-vendor audits)
+├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
+├── railway.json                     # Railway build & healthcheck config
+├── docs/
+│   ├── architecture.md              # Locked-in Council It specification & Milestone plan
+│   ├── connect-seats.md             # Live seat connection, runner & offline Ollama runbook
+│   ├── operating_prompt.md          # Shared agent rules mirror
+│   ├── pilot_001_rubiks_robot.md    # Original AC-001 pilot brief
+│   ├── railway-template.json        # 1-Click Railway Template blueprint (Postgres + Hub)
+│   └── self-hosting.md              # Turnkey open-source & multi-tenant self-hosting guide
+├── packages/
+│   └── shared/                      # Protocol engine, Zod schemas, models registry, Quorate merge rules, readouts, design sandbox, PII guard, analytics/ROI
+├── apps/
+│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (011), MCP, OAuth 2.1, Google Sign-In, Magic Link & Bootstrap API, single-key gateway providers, async Cross-Vendor Rubric Judge, routes/, scanned-PDF/video/URL evidence, Google Docs export, Share links, Email intake, WS broker
+│   ├── web/                         # React/TS Editorial Studio War Room PWA (Projects, Design previews, Decision Ledger, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin modal, /analytics ROI & Rubric breakdown, /settings diagnostics, Add to Home Screen)
+│   └── runner/                      # Mac Studio / local outbound WS runner (6-digit `councilit-runner pair`, ephemeral proposer & Chair turn tokens, claude -p, agy -p, codex exec, loopback Ollama + local Chair synthesis)
+├── scripts/
+│   ├── install-runner-launchd.sh    # Installs persistent ai.councilit.runner launchd agent
+│   ├── smoke-providers.ts           # Live hosted provider structured-JSON & grounding smoke check (`npm run smoke:providers`)
+│   └── start-runner.sh              # Mac Studio runner launcher (reads gitignored .env.local)
+└── package.json
+```
+
+---
+
+## Self-Hosting & 1-Click Railway Deploy
+
+Want to run your own sovereign Council It instance? Follow [docs/self-hosting.md](docs/self-hosting.md) and the Railway blueprint in [docs/railway-template.json](docs/railway-template.json):
+
+* **1-Click Railway Deploy:** Provisions Postgres + `councilit-hub` (Node 22 + `poppler-utils` + `ffmpeg`) with an auto-generated `COUNCIL_MASTER_SECRET`; claim Hub ownership in your browser via the first-run **Owner Bootstrap Wizard** (`https://<your-domain>/`) with zero CLI steps.
+* **Multimodal Evidence & Quality Scoring:** Drop screenshots, text/scanned PDFs (`pdftotext` + automatic `pdftoppm` vision fallback), HTTPS URLs, or `.mp4`/`.webm`/`.mov` videos (`ffprobe` + `ffmpeg` keyframes + opt-in transcript) into any council, and evaluate participating seats post-`Accept` with the async **Cross-Vendor Rubric Judge** (never self-judging).
+* **Single-Key Cloud Mode:** Configure one `AI_GATEWAY_API_KEY` (Vercel AI Gateway) or `OPENROUTER_API_KEY` (OpenRouter) to power Claude, OpenAI, and Gemini hosted seats (`direct > vercel_ai_gateway > openrouter` precedence).
+* **Flexible Auth & 100% Offline Option:** Sign in via scanner-safe **Email Magic Link** (`RESEND_API_KEY`), **Google Sign-In**, or **Owner Token**, or pair a local runner to run 100% offline multi-family Ollama councils with local Chair synthesis at `$0` cloud spend.
+
+---
+
+## Quick Start (Local Development)
+
+```bash
+npm install
+npm run build
+npm run typecheck
+npm test
+npm run smoke:providers  # optional: verify live direct Anthropic/OpenAI/Gemini keys (add -- --grounding to test live web search; use /settings to smoke-test gateway keys too)
+npm run dev:hub
+npm run dev:web
+# Pair a Mac Studio / local runner using a 6-digit code from /settings:
+npx -w @councilit/runner councilit-runner pair <6-digit-code> --hub https://<your-hub-domain>
+```
+
+All secrets (see `.env.example` — single HKDF root `COUNCIL_MASTER_SECRET` or legacy `COUNCIL_OWNER_KEY`/`COUNCIL_RUNNER_SECRET`, `GOOGLE_OAUTH_CLIENT_ID`/`SECRET`, single-key `AI_GATEWAY_API_KEY`/`OPENROUTER_API_KEY` or direct `ANTHROPIC_API_KEY`/`OPENAI_API_KEY`/`GEMINI_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `DEVIN_WEBHOOK_URL`/`SECRET`, optional `RESEND_API_KEY`/`MAGIC_LINK_FROM_ADDRESS`/`RESEND_WEBHOOK_SECRET`, and optional per-workspace `GOOGLE_DOCS_REFRESH_TOKEN_*`) live strictly in gitignored `.env.local` (`chmod 600`) and Railway production environment variables. Never commit secrets to git.
+
+---
+
+## Contributing, Security & License
+
+* **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) and [AGENTS.md](AGENTS.md).
+* **Security:** See [SECURITY.md](SECURITY.md) for vulnerability reporting and security invariants.
+* **License:** Released under the [MIT License](LICENSE).

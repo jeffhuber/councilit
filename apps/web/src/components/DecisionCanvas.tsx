@@ -1,0 +1,425 @@
+import React, { useEffect, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import type { Council, DecisionRoiSummary, LeaderboardRow, OutcomeRetroRating, ProblemCategory } from '@councilit/shared';
+import { CheckCircle2, Compass, Globe, ShieldAlert } from 'lucide-react';
+import { BlindChoreography, BlindProposalsView } from './BlindChoreography';
+import { AttachmentsStrip, DesignArtifactFrame, useCouncilImageBindings } from './DesignArtifactFrame';
+import { DecisionLedger } from './DecisionLedger';
+import { PhaseStepper } from './PhaseStepper';
+
+export type CouncilSubTab = 'canvas' | 'proposals' | 'dispositions' | 'ledger';
+
+interface CanvasProps {
+  council: Council;
+  ownerKey: string;
+  currentUserId?: string;
+  subTab: CouncilSubTab;
+  selectedDraftIdx: number | null;
+  onSelectDraftIdx: (idx: number | null) => void;
+  onChangeSubTab: (t: CouncilSubTab) => void;
+  onUnseal: () => Promise<void>;
+  onBlindVote: (seatId: string) => Promise<void>;
+  onVerifyCrux: () => Promise<void>;
+  onRecordRetro: (rating: OutcomeRetroRating, notes: string) => Promise<void>;
+}
+
+const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
+  held_up: 'Held Up',
+  mixed: 'Mixed',
+  reversed: 'Reversed',
+};
+
+export function DecisionCanvas({ council, ownerKey, currentUserId, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro }: CanvasProps) {
+  const [verifyingCrux, setVerifyingCrux] = useState(false);
+  const [retroRating, setRetroRating] = useState<OutcomeRetroRating | null>(council.outcomeRetro?.rating ?? null);
+  const [retroNotes, setRetroNotes] = useState(council.outcomeRetro?.notes ?? '');
+  const [savingRetro, setSavingRetro] = useState(false);
+  useEffect(() => {
+    setRetroRating(council.outcomeRetro?.rating ?? null);
+    setRetroNotes(council.outcomeRetro?.notes ?? '');
+  }, [council.id, council.outcomeRetro?.rating, council.outcomeRetro?.notes]);
+  const imageUris = useCouncilImageBindings(council, ownerKey);
+  const latestIdx = council.drafts.length - 1;
+  const activeDraft =
+    latestIdx >= 0
+      ? council.drafts[selectedDraftIdx !== null && selectedDraftIdx <= latestIdx ? selectedDraftIdx : latestIdx]
+      : null;
+
+  const isInFlight =
+    council.status === 'round1_blind' || council.status === 'synthesizing' || council.status === 'critiquing';
+  const blockingCount = council.findings.filter((f) => f.severity === 'P0' || f.severity === 'P1').length;
+
+  return (
+    <div className="editorial-measure">
+      <PhaseStepper council={council} />
+
+      <div className="no-print" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 18 }}>
+        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+          <button type="button" className={`btn btn-sm ${subTab === 'canvas' ? 'btn-primary' : ''}`} onClick={() => onChangeSubTab('canvas')}>
+            Decision Brief {activeDraft ? `(v${activeDraft.version})` : ''}
+          </button>
+          <button type="button" className={`btn btn-sm ${subTab === 'proposals' ? 'btn-primary' : ''}`} onClick={() => onChangeSubTab('proposals')}>
+            Blind Proposals ({council.contributions.filter((c) => c.kind === 'proposal' && !c.stale).length})
+          </button>
+          <button type="button" className={`btn btn-sm ${subTab === 'dispositions' ? 'btn-primary' : ''}`} onClick={() => onChangeSubTab('dispositions')}>
+            Dispositions ({council.findings.length})
+            {blockingCount > 0 && (
+              <span
+                className={`pill ${subTab === 'dispositions' ? '' : 'pill-accent'}`}
+                style={{
+                  padding: '0 6px',
+                  fontSize: 10.5,
+                  ...(subTab === 'dispositions'
+                    ? { background: 'rgba(255, 255, 255, 0.22)', color: 'var(--accent-fg)', borderColor: 'transparent' }
+                    : {}),
+                }}
+              >
+                {blockingCount} P0/P1
+              </span>
+            )}
+          </button>
+          <button type="button" className={`btn btn-sm ${subTab === 'ledger' ? 'btn-primary' : ''}`} onClick={() => onChangeSubTab('ledger')}>
+            Decision Ledger
+          </button>
+        </div>
+
+        {subTab === 'canvas' && council.drafts.length > 1 && (
+          <div style={{ display: 'flex', gap: 4 }}>
+            {council.drafts.map((d, idx) => (
+              <button
+                key={d.draftHash}
+                type="button"
+                className={`btn btn-sm ${activeDraft?.version === d.version ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => onSelectDraftIdx(idx)}
+              >
+                v{d.version}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {subTab === 'canvas' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {isInFlight && <BlindChoreography council={council} onUnseal={onUnseal} />}
+
+          <AttachmentsStrip council={council} imageUris={imageUris} ownerKey={ownerKey} />
+
+          {council.constraints.length > 0 && (
+            <div className="card-subtle">
+              <div style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted)', marginBottom: 8 }}>
+                Locked Constraints · Brief Rev {council.briefRevision}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {council.constraints.map((c, idx) => (
+                  <span key={idx} className="pill" style={{ background: 'var(--surface)', color: 'var(--ink)' }}>
+                    {c}
+                  </span>
+                ))}
+              </div>
+              {council.contributions.some((c) => c.kind === 'owner_steer' && c.actorName) && (
+                <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {council.contributions.filter((c) => c.kind === 'owner_steer' && c.actorName).slice(-4).map((s) => (
+                    <div key={s.id} style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                      <strong>{s.actorName}:</strong> {s.body}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeDraft ? (
+            <>
+              <article className="card" style={{ padding: '26px 28px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 16, paddingBottom: 12, borderBottom: '1px solid var(--border)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <span className="pill pill-accent">Draft v{activeDraft.version}</span>
+                    {council.accepted?.draftHash === activeDraft.draftHash && (
+                      <span className="pill pill-ok">
+                        <CheckCircle2 size={12} /> Accepted{council.accepted.ownerName ? ` by ${council.accepted.ownerName}` : ''} (Text Only)
+                      </span>
+                    )}
+                    <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>{activeDraft.versionNote}</span>
+                  </div>
+                  <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5, color: 'var(--muted)' }}>
+                    {activeDraft.draftHash}
+                  </code>
+                </div>
+                <div className="prose">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeDraft.markdown}</ReactMarkdown>
+                </div>
+                {activeDraft.artifactHtml && (
+                  <div style={{ marginTop: 20 }}>
+                    <DesignArtifactFrame
+                      council={council}
+                      artifactHtml={activeDraft.artifactHtml}
+                      label={`Draft v${activeDraft.version}`}
+                      seatId={activeDraft.chairSeatId}
+                      exportQuery={`?draftVersion=${activeDraft.version}`}
+                      imageUris={imageUris}
+                      ownerKey={ownerKey}
+                    />
+                  </div>
+                )}
+              </article>
+
+              <div className="card-subtle" style={{ borderLeft: '3px solid var(--accent)', padding: '14px 18px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--accent)', marginBottom: 6 }}>
+                  <Compass size={13} />
+                  What Could Change the Decision
+                </div>
+                <div style={{ fontSize: 14, color: 'var(--ink)' }}>{activeDraft.whatCouldChange}</div>
+                {council.status === 'needs_evidence' &&
+                  council.dataClass !== 'confidential' &&
+                  activeDraft.version === council.drafts[latestIdx]?.version && (
+                  <div className="no-print" style={{ marginTop: 12 }}>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={verifyingCrux || council.paused}
+                      onClick={async () => {
+                        setVerifyingCrux(true);
+                        try {
+                          await onVerifyCrux();
+                        } finally {
+                          setVerifyingCrux(false);
+                        }
+                      }}
+                    >
+                      <Globe size={13} />
+                      {verifyingCrux ? 'Launching Web Verification...' : 'Verify Crux with Live Web Search'}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {council.status === 'accepted' && (!council.accepted || activeDraft.draftHash === council.accepted.draftHash) && (
+                <div className="card-subtle no-print" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ink-secondary)' }}>
+                      Did this decision hold up?
+                    </span>
+                    {council.outcomeRetro && (
+                      <span className={`pill ${council.outcomeRetro.rating === 'held_up' ? 'pill-ok' : council.outcomeRetro.rating === 'reversed' ? 'pill-danger' : 'pill-warn'}`}>
+                        Tagged as {RETRO_LABELS[council.outcomeRetro.rating]} by {council.outcomeRetro.ratedByName || council.outcomeRetro.ratedBy} on{' '}
+                        {new Date(council.outcomeRetro.ratedAt).toLocaleDateString()}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {(['held_up', 'mixed', 'reversed'] as const).map((r) => (
+                      <button key={r} type="button" className={`btn btn-sm ${retroRating === r ? 'btn-primary' : ''}`} onClick={() => setRetroRating(r)}>
+                        {RETRO_LABELS[r]}
+                      </button>
+                    ))}
+                    <input
+                      className="input"
+                      style={{ flex: '1 1 220px', minWidth: 180, padding: '5px 9px', fontSize: 12.5 }}
+                      maxLength={500}
+                      value={retroNotes}
+                      onChange={(e) => setRetroNotes(e.target.value)}
+                      placeholder="Optional 30/90-day outcome note..."
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={!retroRating || savingRetro}
+                      onClick={async () => {
+                        if (!retroRating) return;
+                        setSavingRetro(true);
+                        try { await onRecordRetro(retroRating, retroNotes); } finally { setSavingRetro(false); }
+                      }}
+                    >
+                      {savingRetro ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
+          ) : !isInFlight ? (
+            <div className="card" style={{ color: 'var(--muted)' }}>
+              Awaiting Chair synthesis draft.
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {subTab === 'proposals' && (
+        <BlindProposalsView council={council} imageUris={imageUris} ownerKey={ownerKey} currentUserId={currentUserId} onBlindVote={onBlindVote} />
+      )}
+
+      {subTab === 'dispositions' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div>
+            <div style={{ fontFamily: 'var(--font-serif)', fontSize: 19, fontWeight: 600 }}>Dispositions Ledger</div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+              Every P0/P1 peer critique must be explicitly accepted or rejected with rationale before convergence (anti-whitewashing).
+            </div>
+          </div>
+          {council.findings.length === 0 ? (
+            <div className="card" style={{ color: 'var(--muted)' }}>
+              No P0–P2 peer critique findings logged yet. Use Thorough Critique mode for automatic Round-2 peer review.
+            </div>
+          ) : (
+            council.findings.map((f) => {
+              const sevClass = f.severity === 'P0' ? 'pill-danger' : f.severity === 'P1' ? 'pill-warn' : '';
+              const stClass = f.status === 'accepted' ? 'pill-ok' : f.status === 'rejected' ? 'pill-danger' : 'pill-warn';
+              return (
+                <div key={f.id} className="card">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span className={`pill ${sevClass}`}>
+                        <ShieldAlert size={11} /> {f.severity}
+                      </span>
+                      <strong style={{ fontSize: 13.5 }}>{f.seatId}</strong>
+                      <span style={{ fontSize: 12, color: 'var(--muted)', fontFamily: 'var(--font-mono)' }}>{f.modelId}</span>
+                    </div>
+                    <span className={`pill ${stClass}`}>{f.status}</span>
+                  </div>
+                  <div style={{ fontWeight: 600, fontSize: 14 }}>{f.summary}</div>
+                  <div style={{ fontSize: 13, color: 'var(--ink-secondary)', marginTop: 4 }}>{f.evidence}</div>
+                  {f.dispositionReason && (
+                    <div className="card-subtle" style={{ marginTop: 10, fontSize: 12.5 }}>
+                      <strong>Chair Disposition:</strong> {f.dispositionReason}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {subTab === 'ledger' && <DecisionLedger council={council} />}
+    </div>
+  );
+}
+
+export function AnalyticsView({
+  leaderboard,
+  roiSummary,
+  categoryFilter,
+  onChangeCategory,
+}: {
+  leaderboard: LeaderboardRow[];
+  roiSummary?: DecisionRoiSummary | null;
+  categoryFilter: ProblemCategory | '';
+  onChangeCategory: (c: ProblemCategory | '') => void;
+}) {
+  const kpis = [
+    { label: 'P0/P1 Revision Lift', value: roiSummary?.p0p1RevisionLiftRate != null ? `${roiSummary.p0p1RevisionLiftRate}%` : '—', sub: roiSummary ? `${roiSummary.p0p1RevisionLiftCount}/${roiSummary.critiquedCouncils} critiqued` : '' },
+    { label: 'Unique Catches', value: roiSummary ? String(roiSummary.uniqueCatchCount) : '—', sub: 'solo peer findings' },
+    { label: 'Attention Compression', value: roiSummary?.attentionCompressionRatio != null ? `${roiSummary.attentionCompressionRatio}x` : '—', sub: 'AI units / human touch' },
+    { label: 'Avg Cost / Decision', value: roiSummary?.avgCostPerVerifiedDecisionUsd != null ? `$${roiSummary.avgCostPerVerifiedDecisionUsd.toFixed(3)}` : '—', sub: roiSummary ? `$${roiSummary.totalSpendUsd.toFixed(2)} total spend` : '' },
+    { label: 'Held-Up Rate', value: roiSummary?.retro.heldUpRate != null ? `${roiSummary.retro.heldUpRate}%` : '—', sub: roiSummary ? `${roiSummary.retro.heldUp}/${roiSummary.retro.totalRated} retro tagged` : '' },
+  ];
+
+  const fmtDim = (v: number | null | undefined) => (typeof v === 'number' ? v.toFixed(1) : '—');
+
+  return (
+    <div className="editorial-measure" style={{ maxWidth: 1080 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-end', flexWrap: 'wrap', gap: 12, marginBottom: 18 }}>
+        <div>
+          <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: 26, fontWeight: 500, margin: '0 0 4px' }}>
+            Participant &amp; Model Leaderboard
+          </h1>
+          <div style={{ fontSize: 13.5, color: 'var(--muted)' }}>
+            Unbiased blind win rates, P0/P1 critique acceptance, solo catches, cross-vendor rubric scores, and spend per seat.
+          </div>
+        </div>
+        <select
+          className="select"
+          style={{ width: 190 }}
+          value={categoryFilter}
+          onChange={(e) => onChangeCategory(e.target.value as ProblemCategory | '')}
+        >
+          <option value="">All Categories</option>
+          <option value="ui_design">UI / UX Design</option>
+          <option value="consumer">Consumer</option>
+          <option value="code_review">Code Review</option>
+          <option value="hardware">Hardware</option>
+          <option value="strategy">Strategy</option>
+          <option value="general">General</option>
+        </select>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: 10, marginBottom: 18 }}>
+        {kpis.map((k) => (
+          <div key={k.label} className="card" style={{ padding: '12px 14px' }}>
+            <div style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--muted)' }}>{k.label}</div>
+            <div style={{ fontFamily: 'var(--font-serif)', fontSize: 22, fontWeight: 600, marginTop: 4 }}>{k.value}</div>
+            {k.sub && <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 2 }}>{k.sub}</div>}
+          </div>
+        ))}
+      </div>
+      <div className="card" style={{ padding: 0, overflowX: 'auto' }}>
+        <table className="studio-table">
+          <thead>
+            <tr>
+              <th>Seat</th>
+              <th>Vendor / Model</th>
+              <th>Councils</th>
+              <th>Blind Win</th>
+              <th>P0/P1 Accept</th>
+              <th>Solo Catches</th>
+              <th>Citation Pass</th>
+              <th>On-Time</th>
+              <th>Median Latency</th>
+              <th>Spend</th>
+              <th>Rubric (1–10)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {leaderboard.length === 0 ? (
+              <tr>
+                <td colSpan={11} style={{ color: 'var(--muted)', padding: 20 }}>No completed council runs recorded yet.</td>
+              </tr>
+            ) : (
+              leaderboard.map((row) => {
+                const hasRubricDims =
+                  row.avgRubricAccuracy != null ||
+                  row.avgRubricAlpha != null ||
+                  row.avgRubricCritique != null ||
+                  row.avgRubricDiscipline != null;
+                return (
+                  <tr key={`${row.seatId}-${row.modelId}`}>
+                    <td style={{ fontWeight: 600 }}>{row.seatId}</td>
+                    <td>
+                      {row.vendor} · <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>{row.modelId}</code>
+                    </td>
+                    <td>{row.councilsParticipated}</td>
+                    <td>{row.blindWinRate}%</td>
+                    <td>{row.p0p1AcceptRate}% ({row.p0p1Accepted}/{row.p0p1Raised})</td>
+                    <td>{row.soloCatches}</td>
+                    <td>{row.citationPassRate !== null ? `${row.citationPassRate}%` : '—'}</td>
+                    <td>{row.onTimeRate}%</td>
+                    <td>{row.medianLatencyMs !== null ? `${Math.round(row.medianLatencyMs / 1000)}s` : '—'}</td>
+                    <td>${row.totalCostUsd.toFixed(3)}</td>
+                    <td>
+                      {row.avgRubricOverall != null ? (
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{row.avgRubricOverall.toFixed(1)}</div>
+                          {(hasRubricDims || (row.rubricCount ?? 0) > 0) && (
+                            <div style={{ fontSize: 11, color: 'var(--muted)', whiteSpace: 'nowrap', marginTop: 2 }}>
+                              {hasRubricDims
+                                ? `Acc ${fmtDim(row.avgRubricAccuracy)} · α ${fmtDim(row.avgRubricAlpha)} · Crit ${fmtDim(row.avgRubricCritique)} · Disc ${fmtDim(row.avgRubricDiscipline)}`
+                                : null}
+                              {row.rubricCount ? `${hasRubricDims ? ' ' : ''}(n=${row.rubricCount})` : ''}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,85 @@
+import { estimateTokenCostUsd, resolveGatewayModelSlug, type GatewayKind, type ModelVendor } from '@councilit/shared';
+import { buildOpenAiResponseFormat, type StructuredOutputMode } from './openai.js';
+import { readProviderErrorDetail, type LlmCallResult, type ProviderCallContext } from './types.js';
+
+export const VERCEL_AI_GATEWAY_URL = 'https://ai-gateway.vercel.sh/v1/chat/completions';
+export const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+const OPENROUTER_WEB_SEARCH_FEE_USD = 0.02;
+
+export async function callGatewayProvider(
+  gateway: GatewayKind,
+  vendor: ModelVendor,
+  ctx: ProviderCallContext,
+  mode: StructuredOutputMode,
+  isDesign: boolean,
+): Promise<LlmCallResult> {
+  const isOpenRouter = gateway === 'openrouter';
+  if (!ctx.apiKey) throw new Error(`${isOpenRouter ? 'OPENROUTER_API_KEY' : 'AI_GATEWAY_API_KEY'} not configured`);
+  const url = isOpenRouter ? OPENROUTER_URL : VERCEL_AI_GATEWAY_URL;
+  const label = isOpenRouter ? 'OpenRouter' : 'Vercel AI Gateway';
+  const gatewayModel = resolveGatewayModelSlug(ctx.modelId, gateway, vendor);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Authorization: `Bearer ${ctx.apiKey}`,
+    ...(isOpenRouter ? { 'HTTP-Referer': 'https://councilit.ai', 'X-Title': 'Council It' } : {}),
+  };
+  const schemaFormat = buildOpenAiResponseFormat(mode, isDesign);
+
+  const send = (withSearch: boolean, jsonObjectFallback: boolean) => {
+    const promptText = withSearch ? ctx.userPrompt : ctx.useWebSearch ? ctx.stripWebGroundingNote(ctx.userPrompt) : ctx.userPrompt;
+    const systemText = jsonObjectFallback
+      ? `${ctx.systemPrompt}\n\nRespond ONLY with a valid JSON object matching the requested schema.`
+      : ctx.systemPrompt;
+    const userContent =
+      ctx.images.length > 0
+        ? [{ type: 'text' as const, text: promptText }, ...ctx.images.map((img) => ({ type: 'image_url' as const, image_url: { url: `data:${img.mimeType};base64,${img.base64}`, detail: 'high' as const } }))]
+        : promptText;
+    return ctx.fetchImpl(url, {
+      method: 'POST',
+      headers,
+      signal: ctx.signal,
+      body: JSON.stringify({
+        model: gatewayModel,
+        max_tokens: ctx.maxOutputTokens,
+        response_format: jsonObjectFallback ? { type: 'json_object' } : schemaFormat,
+        ...(withSearch ? { plugins: [{ id: 'web', max_results: 3 }] } : {}),
+        messages: [{ role: 'system', content: systemText }, { role: 'user', content: userContent }],
+      }),
+    });
+  };
+
+  let usedSearch = isOpenRouter && ctx.useWebSearch && ctx.images.length === 0;
+  let res = await send(usedSearch, false);
+  if (usedSearch && res.status === 400) {
+    await res.body?.cancel().catch(() => undefined);
+    usedSearch = false;
+    res = await send(false, false);
+  }
+  if (res.status === 400) {
+    await res.body?.cancel().catch(() => undefined);
+    res = await send(false, true);
+  }
+  if (!res.ok) {
+    throw new Error(`${label} HTTP ${res.status}${await readProviderErrorDetail(res, [ctx.apiKey])}`);
+  }
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
+  };
+  const rawContent = json.choices?.[0]?.message?.content;
+  const text = typeof rawContent === 'string'
+    ? rawContent.trim()
+    : Array.isArray(rawContent) ? rawContent.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n').trim() : '';
+  const hasTokens =
+    typeof json.usage?.prompt_tokens === 'number' && Number.isFinite(json.usage.prompt_tokens) && json.usage.prompt_tokens >= 0 &&
+    typeof json.usage?.completion_tokens === 'number' && Number.isFinite(json.usage.completion_tokens) && json.usage.completion_tokens >= 0;
+  const inputTokens = hasTokens ? json.usage!.prompt_tokens! : ctx.fallbackInputTokens;
+  const outputTokens = hasTokens ? json.usage!.completion_tokens! : ctx.maxOutputTokens;
+  const searchFeeUsd = usedSearch ? OPENROUTER_WEB_SEARCH_FEE_USD : 0;
+  const reportedCost = json.usage?.cost;
+  const promptUsed = usedSearch ? ctx.userPrompt : ctx.useWebSearch ? ctx.stripWebGroundingNote(ctx.userPrompt) : ctx.userPrompt;
+  const costUsd = typeof reportedCost === 'number' && Number.isFinite(reportedCost) && reportedCost >= 0
+    ? reportedCost
+    : hasTokens ? estimateTokenCostUsd(ctx.modelId, inputTokens, outputTokens) + searchFeeUsd : ctx.estimateFallbackCostUsd(promptUsed, usedSearch);
+  return { text, modelId: ctx.modelId, inputTokens, outputTokens, costUsd };
+}

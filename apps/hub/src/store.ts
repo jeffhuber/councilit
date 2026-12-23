@@ -1,0 +1,1568 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Pool } from 'pg';
+import { ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
+import type { StoredAttachmentFile } from './attachments.js';
+
+export const CURRENT_SCHEMA_VERSION = '011_m6_bootstrap_magic_links';
+
+export async function applyProjectDefaults(
+  store: CouncilStore,
+  workspaceId: WorkspaceId,
+  rawProjectId: unknown,
+  rawProblem: unknown,
+  rawConstraints: unknown,
+): Promise<{ projectId: string | null; problem?: string; constraints?: string[] }> {
+  if (rawProjectId === undefined || rawProjectId === null || rawProjectId === '') return { projectId: null };
+  if (typeof rawProjectId !== 'string' || !rawProjectId.trim()) {
+    throw new ProtocolError('INVALID_PROJECT_ID', 'projectId must be a non-empty string.');
+  }
+  const project = await store.getProject(rawProjectId.trim());
+  if (!project) throw new ProtocolError('PROJECT_NOT_FOUND', `Project '${rawProjectId}' not found.`);
+  if (project.workspaceId !== workspaceId) {
+    throw new ProtocolError('PROJECT_WORKSPACE_MISMATCH', 'Project belongs to a different workspace.');
+  }
+  const problemText = typeof rawProblem === 'string' ? rawProblem.trim() : '';
+  if (problemText.length < 5) {
+    throw new ProtocolError('INVALID_PROBLEM', 'Problem description must be at least 5 characters.');
+  }
+  if (rawConstraints !== undefined && (!Array.isArray(rawConstraints) || !rawConstraints.every((c) => typeof c === 'string'))) {
+    throw new ProtocolError('INVALID_CONSTRAINTS', 'constraints must be an array of strings.');
+  }
+  const seen = new Set<string>();
+  const constraints = [...project.defaultConstraints, ...(Array.isArray(rawConstraints) ? (rawConstraints as string[]) : [])].filter((s) => {
+    const t = s.trim();
+    if (!t || seen.has(t)) return false;
+    seen.add(t);
+    return true;
+  });
+  const problem =
+    project.defaultContext && !problemText.includes(project.defaultContext)
+      ? `[Project Context: ${project.name}]\n${project.defaultContext}\n\n${problemText}`
+      : undefined;
+  return { projectId: project.id, ...(problem ? { problem } : {}), constraints };
+}
+
+export interface SeatTokenRecord {
+  id: string;
+  tokenHash: string;
+  workspaceId: WorkspaceId;
+  councilId: string | null; // null = workspace-wide (owner/chair), string = strictly room-scoped
+  seatId: string;
+  vendor: string;
+  modelId: string;
+  scopes: string[];
+  assignmentId?: string | null;
+  expiresAt?: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+function isTokenExpired(t: SeatTokenRecord): boolean {
+  if (!t.expiresAt) return false;
+  const exp = Date.parse(t.expiresAt);
+  return !Number.isFinite(exp) || exp <= Date.now();
+}
+
+export interface Sep3415Subscription {
+  id: string;
+  workspaceId: WorkspaceId;
+  councilId: string | null;
+  seatId: string;
+  tokenId?: string | null;
+  isAdmin?: boolean;
+  eventTypes: string[];
+  webhookUrl: string;
+  signingSecret: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface OAuthClientRecord {
+  clientId: string;
+  clientName: string;
+  redirectUris: string[];
+}
+
+export interface OAuthCodeRecord {
+  code: string;
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  seatId: string;
+  vendor: string;
+  workspaceId: WorkspaceId;
+  scopes: string[];
+  expiresAt: string;
+}
+
+export type CookieSessionAuthMethod = 'google' | 'magic_link' | 'bootstrap';
+export interface MagicLinkTokenRecord { tokenHash: string; email: string; purpose: 'login'; expiresAt: string; createdAt: string; }
+export interface HubBootstrapStateRecord { ownerEmail: string; ownerName: string; bootstrappedAt: string; }
+
+export interface UserSessionRecord {
+  id: string;
+  email: string;
+  name: string;
+  picture: string | null;
+  allowedWorkspaces: WorkspaceId[];
+  isAdmin: boolean;
+  authMethod?: CookieSessionAuthMethod;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface UserAccessOpts { revokeSessions?: boolean; actorAllowedWorkspaces?: WorkspaceId[]; envFallbackWorkspaces?: WorkspaceId[] }
+export interface UserAccessRecord {
+  email: string;
+  displayName: string;
+  allowedWorkspaces: WorkspaceId[];
+  isAdmin: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RunnerPairingCodeRecord { codeHash: string; workspaceId: WorkspaceId; createdBy: string; expiresAt: string; createdAt: string; }
+export interface RunnerTokenRecord { id: string; tokenHash: string; workspaceId: WorkspaceId; label: string; createdBy: string; revokedAt: string | null; lastSeenAt: string | null; createdAt: string; }
+export interface WorkspaceSettingsRecord {
+  workspaceId: WorkspaceId;
+  anthropicModel: string | null;
+  openaiModel: string | null;
+  geminiModel: string | null;
+  updatedBy: string;
+  updatedAt: string;
+}
+export interface WorkspaceGoogleDocsAuthRecord { workspaceId: WorkspaceId; accountEmail: string; encryptedRefreshToken: string; folderId: string | null; connectedBy: string; updatedAt: string; }
+
+export interface ShareLinkRecord { id: string; tokenHash: string; councilId: string; workspaceId: WorkspaceId; mode: 'executive' | 'dossier'; createdBy: string; expiresAt: string; revokedAt: string | null; createdAt: string; }
+export type EmailIntakeJobStatus = 'queued' | 'sending' | 'sent' | 'failed' | 'blocked_pii';
+export interface EmailIntakeJobRecord {
+  id: string; providerMessageId: string; councilId: string | null; workspaceId: WorkspaceId;
+  senderEmail: string; recipientAlias: string; replySubject: string; inReplyTo: string | null;
+  status: EmailIntakeJobStatus; error: string | null; createdAt: string; sentAt: string | null;
+}
+
+export interface CouncilStore {
+  init(): Promise<void>;
+  getSchemaVersion(): Promise<string>;
+  createCouncilIfAbsent(
+    council: Council,
+    eventType?: string,
+    actorSeatId?: string,
+    attachmentFiles?: StoredAttachmentFile[],
+  ): Promise<boolean>;
+  saveCouncil(council: Council, eventType?: string, actorSeatId?: string): Promise<void>;
+  saveCouncilIfUnchanged(
+    council: Council,
+    expectedUpdatedAt: string,
+    expectedNextCursor: number,
+    eventType?: string,
+    actorSeatId?: string,
+    consumeTokenId?: string,
+  ): Promise<boolean>;
+  getCouncil(id: string): Promise<Council | null>;
+  listCouncils(workspaceId?: WorkspaceId): Promise<Council[]>;
+  listActiveCouncils(): Promise<Council[]>;
+  createProject(project: Project): Promise<void>;
+  updateProject(project: Project, expectedUpdatedAt?: string): Promise<boolean>;
+  deleteProject(id: string): Promise<boolean>;
+  getProject(id: string): Promise<Project | null>;
+  listProjects(workspaceId?: WorkspaceId): Promise<Project[]>;
+  saveToken(record: SeatTokenRecord): Promise<void>;
+  findTokenByHash(tokenHash: string): Promise<SeatTokenRecord | null>;
+  findTokenById(id: string): Promise<SeatTokenRecord | null>;
+  revokeToken(id: string): Promise<void>;
+  revokeTokensByAssignment(assignmentId: string): Promise<void>;
+  saveOAuthClient(client: OAuthClientRecord): Promise<void>;
+  findOAuthClient(clientId: string): Promise<OAuthClientRecord | null>;
+  saveOAuthCode(code: OAuthCodeRecord): Promise<void>;
+  consumeOAuthCode(
+    code: string,
+    expected?: { clientId: string; redirectUri: string; codeChallenge: string },
+  ): Promise<OAuthCodeRecord | null>;
+  saveUserSession(session: UserSessionRecord): Promise<void>;
+  findUserSession(id: string): Promise<UserSessionRecord | null>;
+  deleteUserSession(id: string): Promise<void>;
+  deleteUserSessionsByEmail(email: string): Promise<string[]>;
+  listUserAccess(): Promise<UserAccessRecord[]>;
+  countUserAccess(): Promise<number>;
+  getUserAccess(email: string): Promise<UserAccessRecord | null>;
+  upsertUserAccess(record: UserAccessRecord, opts?: UserAccessOpts): Promise<string[]>;
+  deleteUserAccess(email: string, opts?: UserAccessOpts): Promise<{ deleted: boolean; revokedSessionIds: string[] }>;
+  getBootstrapState(): Promise<HubBootstrapStateRecord | null>;
+  completeBootstrapOnce(input: { ownerEmail: string; ownerName: string }): Promise<HubBootstrapStateRecord | null>;
+  saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void>;
+  consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null>;
+  saveSubscription(sub: Sep3415Subscription): Promise<void>;
+  listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]>;
+  deleteSubscription(
+    id: string,
+    scope?: { workspaceId: WorkspaceId; councilId: string | null; seatId: string; isOwner: boolean; isGlobalAdmin: boolean },
+  ): Promise<boolean>;
+  getAttachmentFile(councilId: string, attachmentId: string): Promise<StoredAttachmentFile | null>;
+  listAttachmentFiles(councilId: string): Promise<StoredAttachmentFile[]>;
+  saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean>;
+  consumeRunnerPairingCode(codeHash: string): Promise<RunnerPairingCodeRecord | null>;
+  saveRunnerToken(record: RunnerTokenRecord): Promise<void>;
+  findRunnerTokenByHash(tokenHash: string): Promise<RunnerTokenRecord | null>;
+  listRunnerTokens(workspaceId?: WorkspaceId): Promise<RunnerTokenRecord[]>;
+  touchRunnerTokenLastSeen(id: string): Promise<void>;
+  revokeRunnerToken(id: string, workspaceId?: WorkspaceId): Promise<boolean>;
+  getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null>;
+  upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void>;
+  saveShareLink(record: ShareLinkRecord): Promise<void>;
+  findActiveShareLinkByHash(tokenHash: string): Promise<ShareLinkRecord | null>;
+  listActiveShareLinks(councilId: string, workspaceId: WorkspaceId): Promise<ShareLinkRecord[]>;
+  revokeShareLink(id: string, councilId: string, workspaceId: WorkspaceId): Promise<boolean>;
+  getWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<WorkspaceGoogleDocsAuthRecord | null>;
+  upsertWorkspaceGoogleDocsAuth(record: WorkspaceGoogleDocsAuthRecord): Promise<void>;
+  deleteWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<boolean>;
+  getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null>;
+  getWorkspaceGoogleAccount(workspaceId: WorkspaceId): Promise<string | null>;
+  createEmailIntakeJobIfAbsent(job: EmailIntakeJobRecord): Promise<boolean>;
+  attachCouncilToEmailIntakeJob(jobId: string, councilId: string): Promise<void>;
+  deleteUnattachedEmailIntakeJob(jobId: string): Promise<void>;
+  claimEmailIntakeJobForCouncil(councilId: string): Promise<EmailIntakeJobRecord | null>;
+  markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error?: string | null): Promise<void>;
+}
+
+function hydrateCouncil(council: Council): Council {
+  const copy = structuredClone(council);
+  if (copy.paused && !copy.pausedAt) {
+    copy.pausedAt = copy.updatedAt;
+  }
+  copy.projectId = copy.projectId ?? null;
+  return copy;
+}
+
+export class MemoryCouncilStore implements CouncilStore {
+  private councils = new Map<string, Council>();
+  private projects = new Map<string, Project>();
+  private tokens = new Map<string, SeatTokenRecord>();
+  private oauthClients = new Map<string, OAuthClientRecord>();
+  private oauthCodes = new Map<string, OAuthCodeRecord>();
+  private userSessions = new Map<string, UserSessionRecord>();
+  private userAccess = new Map<string, UserAccessRecord>();
+  private subscriptions = new Map<string, Sep3415Subscription>();
+  private attachmentFiles = new Map<string, StoredAttachmentFile>();
+  private runnerPairingCodes = new Map<string, RunnerPairingCodeRecord>();
+  private runnerTokens = new Map<string, RunnerTokenRecord>();
+  private workspaceSettings = new Map<WorkspaceId, WorkspaceSettingsRecord>();
+  private shareLinks = new Map<string, ShareLinkRecord>();
+  private workspaceGoogleDocsAuth = new Map<WorkspaceId, WorkspaceGoogleDocsAuthRecord>();
+  private workspaceDriveFolders = new Map<WorkspaceId, string | null>();
+  private workspaceGoogleAccounts = new Map<WorkspaceId, string | null>();
+  private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
+  private magicLinkTokens = new Map<string, MagicLinkTokenRecord>();
+  private bootstrapState: HubBootstrapStateRecord | null = null;
+
+  async init(): Promise<void> {}
+  async getSchemaVersion(): Promise<string> {
+    return CURRENT_SCHEMA_VERSION;
+  }
+
+  private assertValidProjectRef(council: Council): void {
+    if (!council.projectId) return;
+    const project = this.projects.get(council.projectId);
+    if (!project) throw new ProtocolError('PROJECT_NOT_FOUND', `Project '${council.projectId}' does not exist.`);
+    if (project.workspaceId !== council.workspaceId) {
+      throw new ProtocolError('PROJECT_WORKSPACE_MISMATCH', 'Project belongs to a different workspace.');
+    }
+  }
+
+  async createCouncilIfAbsent(
+    council: Council,
+    _eventType?: string,
+    _actorSeatId?: string,
+    attachmentFiles: StoredAttachmentFile[] = [],
+  ): Promise<boolean> {
+    if (this.councils.has(council.id)) return false;
+    this.assertValidProjectRef(council);
+    this.councils.set(council.id, structuredClone(council));
+    for (const file of attachmentFiles) {
+      this.attachmentFiles.set(`${file.councilId}:${file.id}`, { ...file, dataBytes: Buffer.from(file.dataBytes) });
+    }
+    return true;
+  }
+
+  async saveCouncil(council: Council): Promise<void> {
+    this.assertValidProjectRef(council);
+    this.councils.set(council.id, structuredClone(council));
+  }
+
+  async saveCouncilIfUnchanged(
+    council: Council,
+    expectedUpdatedAt: string,
+    expectedNextCursor: number,
+    _eventType?: string,
+    _actorSeatId?: string,
+    consumeTokenId?: string,
+  ): Promise<boolean> {
+    const existing = this.councils.get(council.id);
+    if (!existing || existing.updatedAt !== expectedUpdatedAt || existing.nextCursor !== expectedNextCursor) return false;
+    this.assertValidProjectRef(council);
+    if (consumeTokenId) {
+      let target: SeatTokenRecord | undefined;
+      for (const t of this.tokens.values()) if (t.id === consumeTokenId) { target = t; break; }
+      if (!target || target.revokedAt || isTokenExpired(target)) {
+        throw new ProtocolError('TOKEN_ALREADY_USED', 'Ephemeral turn token has already been consumed or expired.');
+      }
+      target.revokedAt = new Date().toISOString();
+    }
+    this.councils.set(council.id, structuredClone(council));
+    return true;
+  }
+
+  async getCouncil(id: string): Promise<Council | null> {
+    const c = this.councils.get(id);
+    return c ? hydrateCouncil(c) : null;
+  }
+
+  async listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> {
+    return Array.from(this.councils.values())
+      .filter((c) => !workspaceId || c.workspaceId === workspaceId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((c) => hydrateCouncil(c));
+  }
+
+  async listActiveCouncils(): Promise<Council[]> {
+    const leaseStatuses = new Set(['round1_blind', 'synthesizing', 'critiquing', 'revising']);
+    return Array.from(this.councils.values())
+      .filter(
+        (c) =>
+          c.status !== 'accepted' &&
+          c.status !== 'killed' &&
+          !c.paused &&
+          (leaseStatuses.has(c.status) || c.assignments.some((a) => a.status === 'active')),
+      )
+      .map((c) => hydrateCouncil(c));
+  }
+
+  async createProject(project: Project): Promise<void> {
+    if (this.projects.has(project.id)) {
+      throw new ProtocolError('PROJECT_EXISTS', `Project '${project.id}' already exists.`);
+    }
+    this.projects.set(project.id, structuredClone(project));
+  }
+
+  async updateProject(project: Project, expectedUpdatedAt?: string): Promise<boolean> {
+    const existing = this.projects.get(project.id);
+    if (!existing) return false;
+    if (expectedUpdatedAt && existing.updatedAt !== expectedUpdatedAt) return false;
+    this.projects.set(project.id, structuredClone(project));
+    return true;
+  }
+
+  async deleteProject(id: string): Promise<boolean> {
+    if (!this.projects.delete(id)) return false;
+    const nowMs = Date.now();
+    for (const c of this.councils.values()) {
+      if (c.projectId === id) {
+        c.projectId = null;
+        const prevMs = Date.parse(c.updatedAt);
+        c.updatedAt = new Date(Number.isFinite(prevMs) ? Math.max(nowMs, prevMs + 1) : nowMs).toISOString();
+        c.nextCursor += 1;
+      }
+    }
+    return true;
+  }
+
+  async getProject(id: string): Promise<Project | null> {
+    const p = this.projects.get(id);
+    return p ? structuredClone(p) : null;
+  }
+
+  async listProjects(workspaceId?: WorkspaceId): Promise<Project[]> {
+    return Array.from(this.projects.values())
+      .filter((p) => !workspaceId || p.workspaceId === workspaceId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map((p) => structuredClone(p));
+  }
+
+  async saveToken(record: SeatTokenRecord): Promise<void> {
+    if (record.assignmentId) {
+      const now = new Date().toISOString();
+      for (const t of this.tokens.values()) {
+        if (t.assignmentId === record.assignmentId && !t.revokedAt) t.revokedAt = now;
+      }
+    }
+    this.tokens.set(record.tokenHash, { ...record, assignmentId: record.assignmentId ?? null, expiresAt: record.expiresAt ?? null });
+  }
+
+  async findTokenByHash(tokenHash: string): Promise<SeatTokenRecord | null> {
+    const t = this.tokens.get(tokenHash);
+    if (!t || t.revokedAt || isTokenExpired(t)) return null;
+    return { ...t };
+  }
+
+  async findTokenById(id: string): Promise<SeatTokenRecord | null> {
+    for (const t of this.tokens.values()) {
+      if (t.id === id && !t.revokedAt && !isTokenExpired(t)) return { ...t };
+    }
+    return null;
+  }
+
+  async revokeToken(id: string): Promise<void> {
+    for (const t of this.tokens.values()) {
+      if (t.id === id) t.revokedAt = new Date().toISOString();
+    }
+  }
+
+  async revokeTokensByAssignment(assignmentId: string): Promise<void> {
+    const now = new Date().toISOString();
+    for (const t of this.tokens.values()) {
+      if (t.assignmentId === assignmentId && !t.revokedAt) t.revokedAt = now;
+    }
+  }
+
+  async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
+    this.oauthClients.set(client.clientId, { ...client, redirectUris: [...client.redirectUris] });
+  }
+
+  async findOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const c = this.oauthClients.get(clientId);
+    return c ? { ...c, redirectUris: [...c.redirectUris] } : null;
+  }
+
+  async saveOAuthCode(code: OAuthCodeRecord): Promise<void> {
+    const now = Date.now();
+    for (const [key, existing] of this.oauthCodes.entries()) {
+      if (Date.parse(existing.expiresAt) <= now) this.oauthCodes.delete(key);
+    }
+    this.oauthCodes.set(code.code, { ...code, scopes: [...code.scopes] });
+  }
+
+  async consumeOAuthCode(
+    code: string,
+    expected?: { clientId: string; redirectUri: string; codeChallenge: string },
+  ): Promise<OAuthCodeRecord | null> {
+    const entry = this.oauthCodes.get(code);
+    if (!entry) return null;
+    if (Date.parse(entry.expiresAt) <= Date.now()) {
+      this.oauthCodes.delete(code);
+      return null;
+    }
+    if (expected) {
+      if (
+        entry.clientId !== expected.clientId ||
+        entry.redirectUri !== expected.redirectUri ||
+        (entry.codeChallenge && entry.codeChallenge !== expected.codeChallenge)
+      ) {
+        return null;
+      }
+    }
+    this.oauthCodes.delete(code);
+    return { ...entry, scopes: [...entry.scopes] };
+  }
+
+  async saveUserSession(session: UserSessionRecord): Promise<void> {
+    const now = Date.now();
+    for (const [key, existing] of this.userSessions.entries()) {
+      if (Date.parse(existing.expiresAt) <= now) this.userSessions.delete(key);
+    }
+    this.userSessions.set(session.id, { ...session, authMethod: session.authMethod ?? 'google', allowedWorkspaces: [...session.allowedWorkspaces] });
+  }
+
+  async findUserSession(id: string): Promise<UserSessionRecord | null> {
+    const s = this.userSessions.get(id);
+    if (!s) return null;
+    if (Date.parse(s.expiresAt) <= Date.now()) {
+      this.userSessions.delete(id);
+      return null;
+    }
+    return { ...s, authMethod: s.authMethod ?? 'google', allowedWorkspaces: [...s.allowedWorkspaces] };
+  }
+
+  async deleteUserSession(id: string): Promise<void> { this.userSessions.delete(id); }
+  async deleteUserSessionsByEmail(email: string): Promise<string[]> {
+    const norm = email.trim().toLowerCase();
+    const deleted: string[] = [];
+    for (const [id, s] of this.userSessions.entries()) {
+      if (s.email.trim().toLowerCase() === norm) { this.userSessions.delete(id); deleted.push(id); }
+    }
+    return deleted;
+  }
+  async listUserAccess(): Promise<UserAccessRecord[]> {
+    return [...this.userAccess.values()].sort((a, b) => a.email.localeCompare(b.email)).map((u) => ({ ...u, allowedWorkspaces: [...u.allowedWorkspaces] }));
+  }
+  async countUserAccess(): Promise<number> { return this.userAccess.size; }
+  async getUserAccess(email: string): Promise<UserAccessRecord | null> {
+    const u = this.userAccess.get(email.trim().toLowerCase());
+    return u ? { ...u, allowedWorkspaces: [...u.allowedWorkspaces] } : null;
+  }
+  async upsertUserAccess(record: UserAccessRecord, opts?: UserAccessOpts): Promise<string[]> {
+    const email = record.email.trim().toLowerCase();
+    const existing = this.userAccess.get(email);
+    const prevWs = existing ? existing.allowedWorkspaces : (opts?.envFallbackWorkspaces ?? []);
+    if (opts?.actorAllowedWorkspaces && prevWs.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
+    const narrowed = Boolean(opts?.revokeSessions || prevWs.some((w) => !record.allowedWorkspaces.includes(w)) || (existing?.isAdmin && !record.isAdmin));
+    this.userAccess.set(email, { ...record, email, allowedWorkspaces: [...record.allowedWorkspaces], createdAt: existing?.createdAt ?? record.createdAt });
+    return narrowed ? this.deleteUserSessionsByEmail(email) : [];
+  }
+  async deleteUserAccess(email: string, opts?: UserAccessOpts): Promise<{ deleted: boolean; revokedSessionIds: string[] }> {
+    const norm = email.trim().toLowerCase();
+    const existing = this.userAccess.get(norm);
+    if (existing && opts?.actorAllowedWorkspaces && existing.allowedWorkspaces.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
+    const deleted = this.userAccess.delete(norm);
+    return { deleted, revokedSessionIds: deleted && opts?.revokeSessions ? await this.deleteUserSessionsByEmail(norm) : [] };
+  }
+  async getBootstrapState(): Promise<HubBootstrapStateRecord | null> { return this.bootstrapState ? { ...this.bootstrapState } : null; }
+  async completeBootstrapOnce(input: { ownerEmail: string; ownerName: string }): Promise<HubBootstrapStateRecord | null> {
+    if (this.bootstrapState || this.userAccess.size > 0) return null;
+    const now = new Date().toISOString(), email = input.ownerEmail.trim().toLowerCase(), name = input.ownerName.trim();
+    this.bootstrapState = { ownerEmail: email, ownerName: name, bootstrappedAt: now };
+    this.userAccess.set(email, { email, displayName: name, allowedWorkspaces: ['personal', 'family', 'triatomic'], isAdmin: true, createdAt: now, updatedAt: now });
+    return { ...this.bootstrapState };
+  }
+  async saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void> {
+    const now = Date.now();
+    for (const [k, v] of this.magicLinkTokens.entries()) if (Date.parse(v.expiresAt) <= now) this.magicLinkTokens.delete(k);
+    this.magicLinkTokens.set(record.tokenHash, { ...record });
+  }
+  async consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null> {
+    const e = this.magicLinkTokens.get(tokenHash);
+    if (!e) return null;
+    this.magicLinkTokens.delete(tokenHash);
+    return Date.parse(e.expiresAt) <= Date.now() ? null : { ...e };
+  }
+
+  async saveSubscription(sub: Sep3415Subscription): Promise<void> {
+    this.subscriptions.set(sub.id, { ...sub });
+  }
+
+  async listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]> {
+    return Array.from(this.subscriptions.values()).filter(
+      (s) =>
+        s.active &&
+        (workspaceId === undefined || s.workspaceId === workspaceId) &&
+        (councilId === undefined || s.councilId === null || s.councilId === councilId),
+    );
+  }
+
+  async deleteSubscription(
+    id: string,
+    scope?: { workspaceId: WorkspaceId; councilId: string | null; seatId: string; isOwner: boolean; isGlobalAdmin: boolean },
+  ): Promise<boolean> {
+    const sub = this.subscriptions.get(id);
+    if (!sub) return false;
+    if (scope && !scope.isGlobalAdmin) {
+      if (sub.workspaceId !== scope.workspaceId) return false;
+      if (scope.councilId !== null && sub.councilId !== scope.councilId) return false;
+      if (!scope.isOwner && sub.seatId !== scope.seatId) return false;
+    }
+    return this.subscriptions.delete(id);
+  }
+
+  async getAttachmentFile(councilId: string, attachmentId: string): Promise<StoredAttachmentFile | null> {
+    const found = this.attachmentFiles.get(`${councilId}:${attachmentId}`);
+    return found ? { ...found, dataBytes: Buffer.from(found.dataBytes) } : null;
+  }
+
+  async listAttachmentFiles(councilId: string): Promise<StoredAttachmentFile[]> {
+    return Array.from(this.attachmentFiles.values())
+      .filter((f) => f.councilId === councilId)
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map((f) => ({ ...f, dataBytes: Buffer.from(f.dataBytes) }));
+  }
+
+  async saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean> {
+    const now = Date.now();
+    for (const [k, v] of this.runnerPairingCodes.entries()) if (Date.parse(v.expiresAt) <= now) this.runnerPairingCodes.delete(k);
+    if (this.runnerPairingCodes.has(record.codeHash)) return false;
+    this.runnerPairingCodes.set(record.codeHash, { ...record });
+    return true;
+  }
+  async consumeRunnerPairingCode(codeHash: string): Promise<RunnerPairingCodeRecord | null> {
+    const entry = this.runnerPairingCodes.get(codeHash);
+    if (!entry) return null;
+    this.runnerPairingCodes.delete(codeHash);
+    return Date.parse(entry.expiresAt) <= Date.now() ? null : { ...entry };
+  }
+  async saveRunnerToken(record: RunnerTokenRecord): Promise<void> { this.runnerTokens.set(record.tokenHash, { ...record }); }
+  async findRunnerTokenByHash(tokenHash: string): Promise<RunnerTokenRecord | null> {
+    const t = this.runnerTokens.get(tokenHash);
+    return t && !t.revokedAt ? { ...t } : null;
+  }
+  async listRunnerTokens(workspaceId?: WorkspaceId): Promise<RunnerTokenRecord[]> {
+    return Array.from(this.runnerTokens.values())
+      .filter((t) => !t.revokedAt && (!workspaceId || t.workspaceId === workspaceId))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((t) => ({ ...t }));
+  }
+  async touchRunnerTokenLastSeen(id: string): Promise<void> {
+    for (const t of this.runnerTokens.values()) if (t.id === id && !t.revokedAt) t.lastSeenAt = new Date().toISOString();
+  }
+  async revokeRunnerToken(id: string, workspaceId?: WorkspaceId): Promise<boolean> {
+    for (const t of this.runnerTokens.values()) {
+      if (t.id === id && !t.revokedAt && (!workspaceId || t.workspaceId === workspaceId)) { t.revokedAt = new Date().toISOString(); return true; }
+    }
+    return false;
+  }
+  async getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null> {
+    const rec = this.workspaceSettings.get(workspaceId);
+    return rec ? { ...rec } : null;
+  }
+
+  async upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void> {
+    this.workspaceSettings.set(record.workspaceId, { ...record });
+  }
+  private isShareLinkActive(rec: ShareLinkRecord, nowMs = Date.now()): boolean {
+    const exp = Date.parse(rec.expiresAt);
+    return !rec.revokedAt && Number.isFinite(exp) && exp > nowMs;
+  }
+  async saveShareLink(record: ShareLinkRecord): Promise<void> {
+    const now = Date.now();
+    for (const [k, v] of this.shareLinks.entries()) if (Date.parse(v.expiresAt) <= now) this.shareLinks.delete(k);
+    this.shareLinks.set(record.tokenHash, { ...record });
+  }
+  async findActiveShareLinkByHash(tokenHash: string): Promise<ShareLinkRecord | null> {
+    const rec = this.shareLinks.get(tokenHash);
+    return rec && this.isShareLinkActive(rec) ? { ...rec } : null;
+  }
+  async listActiveShareLinks(councilId: string, workspaceId: WorkspaceId): Promise<ShareLinkRecord[]> {
+    const now = Date.now();
+    return Array.from(this.shareLinks.values())
+      .filter((l) => l.councilId === councilId && l.workspaceId === workspaceId && this.isShareLinkActive(l, now))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .map((l) => ({ ...l }));
+  }
+  async revokeShareLink(id: string, councilId: string, workspaceId: WorkspaceId): Promise<boolean> {
+    for (const l of this.shareLinks.values()) {
+      if (l.id === id && l.councilId === councilId && l.workspaceId === workspaceId && !l.revokedAt) { l.revokedAt = new Date().toISOString(); return true; }
+    }
+    return false;
+  }
+  async getWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<WorkspaceGoogleDocsAuthRecord | null> { const r = this.workspaceGoogleDocsAuth.get(workspaceId); return r ? { ...r } : null; }
+  async upsertWorkspaceGoogleDocsAuth(record: WorkspaceGoogleDocsAuthRecord): Promise<void> { this.workspaceGoogleDocsAuth.set(record.workspaceId, { ...record }); }
+  async deleteWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<boolean> { return this.workspaceGoogleDocsAuth.delete(workspaceId); }
+  async getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null> { return this.workspaceDriveFolders.get(workspaceId) ?? null; }
+  async getWorkspaceGoogleAccount(workspaceId: WorkspaceId): Promise<string | null> { return this.workspaceGoogleAccounts.get(workspaceId) ?? null; }
+  setWorkspaceGoogleAccount(workspaceId: WorkspaceId, email: string | null): void { this.workspaceGoogleAccounts.set(workspaceId, email); }
+  async createEmailIntakeJobIfAbsent(job: EmailIntakeJobRecord): Promise<boolean> {
+    if (this.emailIntakeJobs.has(job.id) || Array.from(this.emailIntakeJobs.values()).some((j) => j.providerMessageId === job.providerMessageId)) return false;
+    this.emailIntakeJobs.set(job.id, { ...job }); return true;
+  }
+  async attachCouncilToEmailIntakeJob(jobId: string, councilId: string): Promise<void> { const j = this.emailIntakeJobs.get(jobId); if (j) j.councilId = councilId; }
+  async deleteUnattachedEmailIntakeJob(jobId: string): Promise<void> { const j = this.emailIntakeJobs.get(jobId); if (j && !j.councilId) this.emailIntakeJobs.delete(jobId); }
+  async claimEmailIntakeJobForCouncil(councilId: string): Promise<EmailIntakeJobRecord | null> {
+    const j = Array.from(this.emailIntakeJobs.values()).find((x) => x.councilId === councilId && x.status === 'queued');
+    if (!j) return null; j.status = 'sending'; return { ...j };
+  }
+  async markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error: string | null = null): Promise<void> {
+    const j = this.emailIntakeJobs.get(jobId);
+    if (j) { j.status = status; j.error = error; if (status === 'sent') j.sentAt = new Date().toISOString(); }
+  }
+}
+
+export class PostgresCouncilStore implements CouncilStore {
+  private pool: Pool;
+
+  constructor(databaseUrl: string) {
+    this.pool = new Pool({ connectionString: databaseUrl });
+  }
+
+  async init(): Promise<void> {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const sql = readFileSync(join(dir, '../db/schema.sql'), 'utf-8');
+    await this.pool.query(sql);
+  }
+
+  async getSchemaVersion(): Promise<string> {
+    const res = await this.pool.query(
+      'SELECT version FROM schema_migrations ORDER BY applied_at DESC, version DESC LIMIT 1',
+    );
+    return res.rowCount && res.rows[0]?.version ? String(res.rows[0].version) : 'unknown';
+  }
+
+  private async upsertSeatRuns(client: { query: Pool['query'] }, council: Council): Promise<void> {
+    for (const m of Object.values(council.seatMetrics)) {
+      await client.query(
+        `INSERT INTO seat_runs (
+          id, council_id, workspace_id, category, seat_id, vendor, model_id, wake_mode,
+          latency_ms, cost_usd, cost_acus, timed_out, citations_checked, citations_passed,
+          p0_raised, p0_accepted, p1_raised, p1_accepted, solo_catches, blind_winner, updated_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW())
+        ON CONFLICT (id) DO UPDATE SET
+          vendor = EXCLUDED.vendor, model_id = EXCLUDED.model_id,
+          latency_ms = EXCLUDED.latency_ms, cost_usd = EXCLUDED.cost_usd, cost_acus = EXCLUDED.cost_acus,
+          timed_out = EXCLUDED.timed_out, citations_checked = EXCLUDED.citations_checked,
+          citations_passed = EXCLUDED.citations_passed, p0_raised = EXCLUDED.p0_raised,
+          p0_accepted = EXCLUDED.p0_accepted, p1_raised = EXCLUDED.p1_raised, p1_accepted = EXCLUDED.p1_accepted,
+          solo_catches = EXCLUDED.solo_catches, blind_winner = EXCLUDED.blind_winner, updated_at = NOW()`,
+        [
+          `${council.id}:${m.seatId}`, council.id, council.workspaceId, m.category, m.seatId, m.vendor, m.modelId, m.wakeMode,
+          m.latencyMs, m.costUsd, m.costAcus, m.timedOut, m.citationsChecked, m.citationsPassed,
+          m.p0Raised, m.p0Accepted, m.p1Raised, m.p1Accepted, m.soloCatches, m.blindWinner,
+        ],
+      );
+    }
+  }
+
+  async createCouncilIfAbsent(
+    council: Council,
+    eventType = 'council.created',
+    actorSeatId = 'owner',
+    attachmentFiles: StoredAttachmentFile[] = [],
+  ): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const ins = await client.query(
+        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, brief_revision, chair_seat_id, state_json, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (id) DO NOTHING RETURNING id`,
+        [
+          council.id, council.workspaceId, council.projectId ?? null, council.title, council.category, council.dataClass, council.mode,
+          council.status, council.briefRevision, council.chairSeatId, JSON.stringify(council), council.createdAt, council.updatedAt,
+        ],
+      );
+      if (ins.rowCount === 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      for (const file of attachmentFiles) {
+        await client.query(
+          `INSERT INTO council_files (id, council_id, workspace_id, filename, mime_type, size_bytes, sha256, data_bytes, extracted_text, exif_stripped, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [file.id, file.councilId, file.workspaceId, file.filename, file.mimeType, file.sizeBytes, file.sha256, file.dataBytes, file.extractedText ?? null, file.exifStripped, file.createdAt],
+        );
+      }
+      await client.query(
+        'INSERT INTO event_log (council_id, event_type, actor_seat_id, payload_json) VALUES ($1,$2,$3,$4)',
+        [council.id, eventType, actorSeatId, JSON.stringify({ status: council.status, round: council.round, briefRevision: council.briefRevision })],
+      );
+      await this.upsertSeatRuns(client, council);
+      await this.upsertSeatEvaluations(client, council);
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async upsertSeatEvaluations(client: { query: Pool['query'] }, council: Council): Promise<void> {
+    const evals = Array.isArray(council.evaluations) ? council.evaluations : [];
+    const keepIds = evals.map((e) => e.id);
+    if (keepIds.length === 0) {
+      await client.query('DELETE FROM seat_evaluations WHERE council_id = $1', [council.id]);
+      return;
+    }
+    await client.query('DELETE FROM seat_evaluations WHERE council_id = $1 AND NOT (id = ANY($2::text[]))', [
+      council.id,
+      keepIds,
+    ]);
+    for (const ev of evals) {
+      await client.query(
+        `INSERT INTO seat_evaluations (
+          id, council_id, seat_id, vendor, model_id, category, evaluator_type,
+          judge_model_id, blind_winner, scores_json, notes, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        ON CONFLICT (id) DO UPDATE SET
+          judge_model_id = EXCLUDED.judge_model_id,
+          blind_winner = EXCLUDED.blind_winner,
+          scores_json = EXCLUDED.scores_json,
+          notes = EXCLUDED.notes
+        WHERE seat_evaluations.council_id = EXCLUDED.council_id`,
+        [
+          ev.id,
+          council.id,
+          ev.seatId,
+          ev.vendor,
+          ev.modelId,
+          ev.category,
+          ev.evaluatorType,
+          ev.judgeModelId ?? null,
+          ev.blindWinner,
+          ev.scores ? JSON.stringify(ev.scores) : null,
+          ev.notes ?? null,
+          ev.createdAt,
+        ],
+      );
+    }
+  }
+
+  async saveCouncil(council: Council, eventType = 'council.updated', actorSeatId = 'system'): Promise<void> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, brief_revision, chair_seat_id, state_json, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         ON CONFLICT (id) DO UPDATE SET
+           project_id = EXCLUDED.project_id,
+           title = EXCLUDED.title,
+           status = EXCLUDED.status,
+           brief_revision = EXCLUDED.brief_revision,
+           chair_seat_id = EXCLUDED.chair_seat_id,
+           state_json = EXCLUDED.state_json,
+           updated_at = EXCLUDED.updated_at`,
+        [
+          council.id,
+          council.workspaceId,
+          council.projectId ?? null,
+          council.title,
+          council.category,
+          council.dataClass,
+          council.mode,
+          council.status,
+          council.briefRevision,
+          council.chairSeatId,
+          JSON.stringify(council),
+          council.createdAt,
+          council.updatedAt,
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO event_log (council_id, event_type, actor_seat_id, payload_json)
+         VALUES ($1, $2, $3, $4)`,
+        [
+          council.id,
+          eventType,
+          actorSeatId,
+          JSON.stringify({ status: council.status, round: council.round, briefRevision: council.briefRevision }),
+        ],
+      );
+
+      await this.upsertSeatRuns(client, council);
+      await this.upsertSeatEvaluations(client, council);
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async saveCouncilIfUnchanged(
+    council: Council,
+    expectedUpdatedAt: string,
+    expectedNextCursor: number,
+    eventType = 'council.updated',
+    actorSeatId = 'system',
+    consumeTokenId?: string,
+  ): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (consumeTokenId) {
+        const tok = await client.query(
+          'UPDATE seat_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW()) RETURNING id',
+          [consumeTokenId],
+        );
+        if ((tok.rowCount ?? 0) === 0) {
+          await client.query('ROLLBACK');
+          throw new ProtocolError('TOKEN_ALREADY_USED', 'Ephemeral turn token has already been consumed or expired.');
+        }
+      }
+      const upd = await client.query(
+        `UPDATE councils
+         SET project_id = $2, title = $3, status = $4, brief_revision = $5, chair_seat_id = $6, state_json = $7, updated_at = $8
+         WHERE id = $1 AND state_json->>'updatedAt' = $9 AND (state_json->>'nextCursor')::int = $10`,
+        [
+          council.id,
+          council.projectId ?? null,
+          council.title,
+          council.status,
+          council.briefRevision,
+          council.chairSeatId,
+          JSON.stringify(council),
+          council.updatedAt,
+          expectedUpdatedAt,
+          expectedNextCursor,
+        ],
+      );
+      if ((upd.rowCount ?? 0) === 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      await client.query(
+        'INSERT INTO event_log (council_id, event_type, actor_seat_id, payload_json) VALUES ($1, $2, $3, $4)',
+        [
+          council.id,
+          eventType,
+          actorSeatId,
+          JSON.stringify({ status: council.status, round: council.round, briefRevision: council.briefRevision }),
+        ],
+      );
+      await this.upsertSeatRuns(client, council);
+      await this.upsertSeatEvaluations(client, council);
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getCouncil(id: string): Promise<Council | null> {
+    const res = await this.pool.query('SELECT project_id, state_json FROM councils WHERE id = $1', [id]);
+    if (res.rowCount === 0) return null;
+    const council = hydrateCouncil(res.rows[0].state_json as Council);
+    council.projectId = (res.rows[0].project_id as string | null) ?? null;
+    return council;
+  }
+
+  async listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> {
+    const res = workspaceId
+      ? await this.pool.query('SELECT project_id, state_json FROM councils WHERE workspace_id = $1 ORDER BY updated_at DESC', [
+          workspaceId,
+        ])
+      : await this.pool.query('SELECT project_id, state_json FROM councils ORDER BY updated_at DESC');
+    return res.rows.map((r) => {
+      const council = hydrateCouncil(r.state_json as Council);
+      council.projectId = (r.project_id as string | null) ?? null;
+      return council;
+    });
+  }
+
+  async listActiveCouncils(): Promise<Council[]> {
+    const res = await this.pool.query(
+      `SELECT project_id, state_json FROM councils
+       WHERE status NOT IN ('accepted', 'killed')
+         AND COALESCE((state_json->>'paused')::boolean, false) = false
+         AND (
+           status IN ('round1_blind', 'synthesizing', 'critiquing', 'revising')
+           OR EXISTS (
+             SELECT 1
+             FROM jsonb_array_elements(COALESCE(state_json->'assignments', '[]'::jsonb)) AS a
+             WHERE a->>'status' = 'active'
+           )
+         )`,
+    );
+    return res.rows.map((r) => {
+      const council = hydrateCouncil(r.state_json as Council);
+      council.projectId = (r.project_id as string | null) ?? null;
+      return council;
+    });
+  }
+
+  private mapProjectRow(r: Record<string, unknown>): Project {
+    return {
+      id: String(r.id),
+      workspaceId: r.workspace_id as WorkspaceId,
+      name: String(r.name),
+      description: String(r.description ?? ''),
+      color: (r.color as ProjectColor) ?? 'stone',
+      icon: String(r.icon ?? 'folder'),
+      defaultContext: String(r.default_context ?? ''),
+      defaultConstraints: Array.isArray(r.default_constraints) ? r.default_constraints.map(String) : [],
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+    };
+  }
+
+  async createProject(project: Project): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO projects (id, workspace_id, name, description, color, icon, default_context, default_constraints, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [project.id, project.workspaceId, project.name, project.description, project.color, project.icon, project.defaultContext, project.defaultConstraints, project.createdAt, project.updatedAt],
+    );
+  }
+
+  async updateProject(project: Project, expectedUpdatedAt?: string): Promise<boolean> {
+    const params = [project.id, project.name, project.description, project.color, project.icon, project.defaultContext, project.defaultConstraints, project.updatedAt];
+    const where = expectedUpdatedAt ? 'WHERE id = $1 AND updated_at = $9' : 'WHERE id = $1';
+    if (expectedUpdatedAt) params.push(expectedUpdatedAt);
+    const res = await this.pool.query(
+      `UPDATE projects SET name=$2, description=$3, color=$4, icon=$5, default_context=$6, default_constraints=$7, updated_at=$8 ${where}`,
+      params,
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async deleteProject(id: string): Promise<boolean> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      // Delete project FIRST so Postgres FOR KEY SHARE locks serialize against concurrent inserts/updates referencing this project.
+      const res = await client.query('DELETE FROM projects WHERE id = $1', [id]);
+      if ((res.rowCount ?? 0) === 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+      await client.query(
+        `UPDATE councils
+         SET project_id = NULL,
+             updated_at = NOW(),
+             state_json = jsonb_set(
+               jsonb_set(
+                 jsonb_set(state_json, '{projectId}', 'null'::jsonb, true),
+                 '{updatedAt}', to_jsonb(to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')), true
+               ),
+               '{nextCursor}', to_jsonb(COALESCE((state_json->>'nextCursor')::int, 1) + 1), true
+             )
+         WHERE project_id = $1 OR state_json->>'projectId' = $1`,
+        [id],
+      );
+      await client.query('COMMIT');
+      return true;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async getProject(id: string): Promise<Project | null> {
+    const res = await this.pool.query('SELECT * FROM projects WHERE id = $1', [id]);
+    if (res.rowCount === 0) return null;
+    return this.mapProjectRow(res.rows[0] as Record<string, unknown>);
+  }
+
+  async listProjects(workspaceId?: WorkspaceId): Promise<Project[]> {
+    const res = workspaceId
+      ? await this.pool.query('SELECT * FROM projects WHERE workspace_id = $1 ORDER BY updated_at DESC', [workspaceId])
+      : await this.pool.query('SELECT * FROM projects ORDER BY updated_at DESC');
+    return res.rows.map((r) => this.mapProjectRow(r as Record<string, unknown>));
+  }
+
+  async saveToken(record: SeatTokenRecord): Promise<void> {
+    const sql = `INSERT INTO seat_tokens (id, token_hash, workspace_id, council_id, seat_id, vendor, model_id, scopes, assignment_id, expires_at, revoked_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`;
+    const params = [
+      record.id,
+      record.tokenHash,
+      record.workspaceId,
+      record.councilId,
+      record.seatId,
+      record.vendor,
+      record.modelId,
+      record.scopes,
+      record.assignmentId ?? null,
+      record.expiresAt ?? null,
+      record.revokedAt,
+      record.createdAt,
+    ];
+    if (!record.assignmentId) { await this.pool.query(sql, params); return; }
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [record.assignmentId]);
+      await client.query('UPDATE seat_tokens SET revoked_at = NOW() WHERE assignment_id = $1 AND revoked_at IS NULL', [record.assignmentId]);
+      await client.query(sql, params);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally { client.release(); }
+  }
+
+  async findTokenByHash(tokenHash: string): Promise<SeatTokenRecord | null> {
+    const res = await this.pool.query(
+      'SELECT * FROM seat_tokens WHERE token_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())',
+      [tokenHash],
+    );
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      tokenHash: r.token_hash,
+      workspaceId: r.workspace_id,
+      councilId: r.council_id,
+      seatId: r.seat_id,
+      vendor: r.vendor,
+      modelId: r.model_id,
+      scopes: r.scopes,
+      assignmentId: r.assignment_id ?? null,
+      expiresAt: r.expires_at ? (r.expires_at instanceof Date ? r.expires_at.toISOString() : String(r.expires_at)) : null,
+      revokedAt: r.revoked_at,
+      createdAt: r.created_at,
+    };
+  }
+
+  async findTokenById(id: string): Promise<SeatTokenRecord | null> {
+    const res = await this.pool.query(
+      'SELECT * FROM seat_tokens WHERE id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())',
+      [id],
+    );
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      tokenHash: r.token_hash,
+      workspaceId: r.workspace_id,
+      councilId: r.council_id,
+      seatId: r.seat_id,
+      vendor: r.vendor,
+      modelId: r.model_id,
+      scopes: r.scopes,
+      assignmentId: r.assignment_id ?? null,
+      expiresAt: r.expires_at ? (r.expires_at instanceof Date ? r.expires_at.toISOString() : String(r.expires_at)) : null,
+      revokedAt: r.revoked_at,
+      createdAt: r.created_at,
+    };
+  }
+
+  async revokeToken(id: string): Promise<void> {
+    await this.pool.query('UPDATE seat_tokens SET revoked_at = NOW() WHERE id = $1', [id]);
+  }
+
+  async revokeTokensByAssignment(assignmentId: string): Promise<void> {
+    await this.pool.query('UPDATE seat_tokens SET revoked_at = NOW() WHERE assignment_id = $1 AND revoked_at IS NULL', [assignmentId]);
+  }
+
+  async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO oauth_clients (client_id, client_name, redirect_uris)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (client_id) DO UPDATE SET
+         client_name = EXCLUDED.client_name,
+         redirect_uris = EXCLUDED.redirect_uris`,
+      [client.clientId, client.clientName, client.redirectUris],
+    );
+  }
+
+  async findOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
+    const res = await this.pool.query('SELECT client_id, client_name, redirect_uris FROM oauth_clients WHERE client_id = $1', [
+      clientId,
+    ]);
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return {
+      clientId: r.client_id,
+      clientName: r.client_name,
+      redirectUris: r.redirect_uris,
+    };
+  }
+
+  async saveOAuthCode(code: OAuthCodeRecord): Promise<void> {
+    await this.pool.query('DELETE FROM oauth_codes WHERE expires_at <= NOW()');
+    await this.pool.query(
+      `INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, subject_seat_id, vendor, workspace_id, scopes, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [
+        code.code,
+        code.clientId,
+        code.redirectUri,
+        code.codeChallenge,
+        code.seatId,
+        code.vendor,
+        code.workspaceId,
+        code.scopes,
+        code.expiresAt,
+      ],
+    );
+  }
+
+  async consumeOAuthCode(
+    code: string,
+    expected?: { clientId: string; redirectUri: string; codeChallenge: string },
+  ): Promise<OAuthCodeRecord | null> {
+    const res = expected
+      ? await this.pool.query(
+          `DELETE FROM oauth_codes
+           WHERE code = $1
+             AND client_id = $2
+             AND redirect_uri = $3
+             AND (code_challenge = '' OR code_challenge = $4)
+             AND expires_at > NOW()
+           RETURNING code, client_id, redirect_uri, code_challenge, subject_seat_id, vendor, workspace_id, scopes, expires_at`,
+          [code, expected.clientId, expected.redirectUri, expected.codeChallenge],
+        )
+      : await this.pool.query(
+          `DELETE FROM oauth_codes
+           WHERE code = $1 AND expires_at > NOW()
+           RETURNING code, client_id, redirect_uri, code_challenge, subject_seat_id, vendor, workspace_id, scopes, expires_at`,
+          [code],
+        );
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return {
+      code: r.code,
+      clientId: r.client_id,
+      redirectUri: r.redirect_uri,
+      codeChallenge: r.code_challenge,
+      seatId: r.subject_seat_id,
+      vendor: r.vendor ?? 'custom',
+      workspaceId: r.workspace_id as WorkspaceId,
+      scopes: r.scopes,
+      expiresAt: r.expires_at instanceof Date ? r.expires_at.toISOString() : String(r.expires_at),
+    };
+  }
+
+  async saveUserSession(session: UserSessionRecord): Promise<void> {
+    await this.pool.query('DELETE FROM user_sessions WHERE expires_at <= NOW()');
+    await this.pool.query(
+      `INSERT INTO user_sessions (id, email, name, picture, allowed_workspaces, is_admin, auth_method, expires_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       ON CONFLICT (id) DO UPDATE SET
+         email = EXCLUDED.email,
+         name = EXCLUDED.name,
+         picture = EXCLUDED.picture,
+         allowed_workspaces = EXCLUDED.allowed_workspaces,
+         is_admin = EXCLUDED.is_admin,
+         auth_method = EXCLUDED.auth_method,
+         expires_at = EXCLUDED.expires_at,
+         created_at = EXCLUDED.created_at`,
+      [
+        session.id,
+        session.email,
+        session.name,
+        session.picture,
+        session.allowedWorkspaces,
+        session.isAdmin,
+        session.authMethod ?? 'google',
+        session.expiresAt,
+        session.createdAt,
+      ],
+    );
+  }
+
+  async findUserSession(id: string): Promise<UserSessionRecord | null> {
+    const res = await this.pool.query(
+      `SELECT id, email, name, picture, allowed_workspaces, is_admin, auth_method, expires_at, created_at
+       FROM user_sessions
+       WHERE id = $1 AND expires_at > NOW()`,
+      [id],
+    );
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0];
+    return {
+      id: r.id,
+      email: r.email,
+      name: r.name,
+      picture: r.picture ?? null,
+      allowedWorkspaces: r.allowed_workspaces as WorkspaceId[],
+      isAdmin: Boolean(r.is_admin),
+      authMethod: r.auth_method === 'magic_link' || r.auth_method === 'bootstrap' ? r.auth_method : 'google',
+      expiresAt: r.expires_at instanceof Date ? r.expires_at.toISOString() : String(r.expires_at),
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+    };
+  }
+
+  async deleteUserSession(id: string): Promise<void> { await this.pool.query('DELETE FROM user_sessions WHERE id = $1', [id]); }
+  async deleteUserSessionsByEmail(email: string): Promise<string[]> {
+    const res = await this.pool.query('DELETE FROM user_sessions WHERE LOWER(email) = $1 RETURNING id', [email.trim().toLowerCase()]);
+    return res.rows.map((r) => String(r.id));
+  }
+  private mapUserAccessRow(r: Record<string, unknown>): UserAccessRecord {
+    return {
+      email: String(r.email), displayName: String(r.display_name ?? ''),
+      allowedWorkspaces: Array.isArray(r.allowed_workspaces) ? (r.allowed_workspaces as WorkspaceId[]) : [],
+      isAdmin: Boolean(r.is_admin),
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+    };
+  }
+  async listUserAccess(): Promise<UserAccessRecord[]> {
+    const res = await this.pool.query('SELECT email, display_name, allowed_workspaces, is_admin, created_at, updated_at FROM user_workspace_access ORDER BY email ASC');
+    return res.rows.map((r) => this.mapUserAccessRow(r as Record<string, unknown>));
+  }
+  async countUserAccess(): Promise<number> { return Number((await this.pool.query('SELECT COUNT(*)::int AS cnt FROM user_workspace_access')).rows[0]?.cnt ?? 0); }
+  async getUserAccess(email: string): Promise<UserAccessRecord | null> {
+    const res = await this.pool.query('SELECT email, display_name, allowed_workspaces, is_admin, created_at, updated_at FROM user_workspace_access WHERE email = $1', [email.trim().toLowerCase()]);
+    return res.rowCount ? this.mapUserAccessRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  private async runAccessTx<T>(fn: (client: { query: Pool['query'] }) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const out = await fn(client);
+      await client.query('COMMIT');
+      return out;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally { client.release(); }
+  }
+  async upsertUserAccess(record: UserAccessRecord, opts?: UserAccessOpts): Promise<string[]> {
+    const norm = record.email.trim().toLowerCase();
+    return this.runAccessTx(async (c) => {
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [norm]);
+      const cur = await c.query('SELECT allowed_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
+      const prevWs: WorkspaceId[] = cur.rowCount ? ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []) : (opts?.envFallbackWorkspaces ?? []);
+      const prevAdmin = cur.rowCount ? Boolean(cur.rows[0].is_admin) : prevWs.includes('personal');
+      if (opts?.actorAllowedWorkspaces && prevWs.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
+      await c.query(
+        `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6)
+         ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, is_admin = EXCLUDED.is_admin, updated_at = EXCLUDED.updated_at`,
+        [norm, record.displayName, record.allowedWorkspaces, record.isAdmin, record.createdAt, record.updatedAt],
+      );
+      const narrowed = Boolean(opts?.revokeSessions || prevWs.some((w) => !record.allowedWorkspaces.includes(w)) || (prevAdmin && !record.isAdmin));
+      return narrowed ? (await c.query('DELETE FROM user_sessions WHERE LOWER(email) = $1 RETURNING id', [norm])).rows.map((r) => String(r.id)) : [];
+    });
+  }
+  async deleteUserAccess(email: string, opts?: UserAccessOpts): Promise<{ deleted: boolean; revokedSessionIds: string[] }> {
+    const norm = email.trim().toLowerCase();
+    return this.runAccessTx(async (c) => {
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [norm]);
+      const cur = await c.query('SELECT allowed_workspaces FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
+      if (cur.rowCount && opts?.actorAllowedWorkspaces && ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []).some((w) => !opts.actorAllowedWorkspaces!.includes(w))) {
+        throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
+      }
+      const deleted = ((await c.query('DELETE FROM user_workspace_access WHERE email = $1', [norm])).rowCount ?? 0) > 0;
+      const revokedSessionIds = deleted && opts?.revokeSessions ? (await c.query('DELETE FROM user_sessions WHERE LOWER(email) = $1 RETURNING id', [norm])).rows.map((r) => String(r.id)) : [];
+      return { deleted, revokedSessionIds };
+    });
+  }
+  private mapBootRow(r: Record<string, unknown>): HubBootstrapStateRecord {
+    return { ownerEmail: String(r.owner_email), ownerName: String(r.owner_name ?? ''), bootstrappedAt: r.bootstrapped_at instanceof Date ? r.bootstrapped_at.toISOString() : String(r.bootstrapped_at) };
+  }
+  async getBootstrapState(): Promise<HubBootstrapStateRecord | null> {
+    const res = await this.pool.query('SELECT owner_email, owner_name, bootstrapped_at FROM hub_bootstrap_state WHERE id = 1');
+    return res.rowCount ? this.mapBootRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async completeBootstrapOnce(input: { ownerEmail: string; ownerName: string }): Promise<HubBootstrapStateRecord | null> {
+    const email = input.ownerEmail.trim().toLowerCase(), name = input.ownerName.trim();
+    return this.runAccessTx(async (c) => {
+      await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
+      const ins = await c.query(`INSERT INTO hub_bootstrap_state (id, owner_email, owner_name) SELECT 1, $1, $2 WHERE NOT EXISTS (SELECT 1 FROM user_workspace_access) ON CONFLICT (id) DO NOTHING RETURNING owner_email, owner_name, bootstrapped_at`, [email, name]);
+      if ((ins.rowCount ?? 0) === 0) return null;
+      await c.query(`INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,TRUE,NOW(),NOW()) ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, is_admin = TRUE, updated_at = NOW()`, [email, name, ['personal', 'family', 'triatomic']]);
+      return this.mapBootRow(ins.rows[0] as Record<string, unknown>);
+    });
+  }
+  async saveMagicLinkToken(r: MagicLinkTokenRecord): Promise<void> {
+    await this.pool.query('DELETE FROM magic_link_tokens WHERE expires_at <= NOW()');
+    await this.pool.query('INSERT INTO magic_link_tokens (token_hash, email, purpose, expires_at, created_at) VALUES ($1,$2,$3,$4,$5)', [r.tokenHash, r.email, r.purpose, r.expiresAt, r.createdAt]);
+  }
+  async consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null> {
+    const res = await this.pool.query('DELETE FROM magic_link_tokens WHERE token_hash = $1 AND expires_at > NOW() RETURNING token_hash, email, purpose, expires_at, created_at', [tokenHash]);
+    if (!res.rowCount) return null;
+    const r = res.rows[0] as Record<string, unknown>, iso = (v: unknown) => (v instanceof Date ? v.toISOString() : String(v));
+    return { tokenHash: String(r.token_hash), email: String(r.email), purpose: 'login', expiresAt: iso(r.expires_at), createdAt: iso(r.created_at) };
+  }
+
+  async saveSubscription(sub: Sep3415Subscription): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO sep3415_subscriptions (id, workspace_id, council_id, seat_id, token_id, is_admin, event_types, webhook_url, signing_secret, active, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+       ON CONFLICT (id) DO UPDATE SET active = EXCLUDED.active, event_types = EXCLUDED.event_types`,
+      [
+        sub.id,
+        sub.workspaceId,
+        sub.councilId,
+        sub.seatId,
+        sub.tokenId ?? null,
+        Boolean(sub.isAdmin),
+        sub.eventTypes,
+        sub.webhookUrl,
+        sub.signingSecret,
+        sub.active,
+        sub.createdAt,
+      ],
+    );
+  }
+
+  async listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]> {
+    const clauses = ['active = TRUE'];
+    const params: unknown[] = [];
+    if (workspaceId !== undefined) {
+      params.push(workspaceId);
+      clauses.push(`workspace_id = $${params.length}`);
+    }
+    if (councilId !== undefined) {
+      params.push(councilId);
+      clauses.push(`(council_id IS NULL OR council_id = $${params.length})`);
+    }
+    const res = await this.pool.query(`SELECT * FROM sep3415_subscriptions WHERE ${clauses.join(' AND ')}`, params);
+    return res.rows.map((r) => ({
+      id: r.id,
+      workspaceId: r.workspace_id,
+      councilId: r.council_id,
+      seatId: r.seat_id,
+      tokenId: r.token_id ?? null,
+      isAdmin: Boolean(r.is_admin),
+      eventTypes: r.event_types,
+      webhookUrl: r.webhook_url,
+      signingSecret: r.signing_secret,
+      active: r.active,
+      createdAt: r.created_at,
+    }));
+  }
+
+  async deleteSubscription(
+    id: string,
+    scope?: { workspaceId: WorkspaceId; councilId: string | null; seatId: string; isOwner: boolean; isGlobalAdmin: boolean },
+  ): Promise<boolean> {
+    if (!scope || scope.isGlobalAdmin) {
+      const res = await this.pool.query('DELETE FROM sep3415_subscriptions WHERE id = $1', [id]);
+      return (res.rowCount ?? 0) > 0;
+    }
+    const clauses = ['id = $1', 'workspace_id = $2'];
+    const params: unknown[] = [id, scope.workspaceId];
+    if (scope.councilId !== null) {
+      params.push(scope.councilId);
+      clauses.push(`council_id = $${params.length}`);
+    }
+    if (!scope.isOwner) {
+      params.push(scope.seatId);
+      clauses.push(`seat_id = $${params.length}`);
+    }
+    const res = await this.pool.query(`DELETE FROM sep3415_subscriptions WHERE ${clauses.join(' AND ')}`, params);
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  private mapAttachmentRow(r: Record<string, unknown>): StoredAttachmentFile {
+    return {
+      id: String(r.id),
+      councilId: String(r.council_id),
+      workspaceId: r.workspace_id as WorkspaceId,
+      filename: String(r.filename),
+      mimeType: String(r.mime_type) as AllowedAttachmentMime,
+      sizeBytes: Number(r.size_bytes),
+      sha256: String(r.sha256),
+      dataBytes: Buffer.isBuffer(r.data_bytes) ? Buffer.from(r.data_bytes) : Buffer.from(r.data_bytes as Uint8Array),
+      ...(typeof r.extracted_text === 'string' ? { extractedText: r.extracted_text } : {}),
+      exifStripped: Boolean(r.exif_stripped),
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+    };
+  }
+
+  async getAttachmentFile(councilId: string, attachmentId: string): Promise<StoredAttachmentFile | null> {
+    const res = await this.pool.query('SELECT * FROM council_files WHERE council_id = $1 AND id = $2', [councilId, attachmentId]);
+    return res.rowCount ? this.mapAttachmentRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+
+  async listAttachmentFiles(councilId: string): Promise<StoredAttachmentFile[]> {
+    const res = await this.pool.query('SELECT * FROM council_files WHERE council_id = $1 ORDER BY created_at ASC', [councilId]);
+    return res.rows.map((r) => this.mapAttachmentRow(r as Record<string, unknown>));
+  }
+
+  private mapRunnerTokenRow(r: Record<string, unknown>): RunnerTokenRecord {
+    const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
+    return {
+      id: String(r.id), tokenHash: String(r.token_hash), workspaceId: r.workspace_id as WorkspaceId,
+      label: String(r.label ?? ''), createdBy: String(r.created_by),
+      revokedAt: iso(r.revoked_at), lastSeenAt: iso(r.last_seen_at), createdAt: iso(r.created_at) ?? new Date().toISOString(),
+    };
+  }
+  async saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean> {
+    await this.pool.query('DELETE FROM runner_pairing_codes WHERE expires_at <= NOW()');
+    const res = await this.pool.query('INSERT INTO runner_pairing_codes (code_hash, workspace_id, created_by, expires_at, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (code_hash) DO NOTHING RETURNING code_hash',
+      [record.codeHash, record.workspaceId, record.createdBy, record.expiresAt, record.createdAt]);
+    return (res.rowCount ?? 0) > 0;
+  }
+  async consumeRunnerPairingCode(codeHash: string): Promise<RunnerPairingCodeRecord | null> {
+    const res = await this.pool.query('DELETE FROM runner_pairing_codes WHERE code_hash = $1 AND expires_at > NOW() RETURNING code_hash, workspace_id, created_by, expires_at, created_at', [codeHash]);
+    if (!res.rowCount) return null;
+    const r = res.rows[0] as Record<string, unknown>, iso = (v: unknown) => (v instanceof Date ? v.toISOString() : String(v));
+    return { codeHash: String(r.code_hash), workspaceId: r.workspace_id as WorkspaceId, createdBy: String(r.created_by), expiresAt: iso(r.expires_at), createdAt: iso(r.created_at) };
+  }
+  async saveRunnerToken(record: RunnerTokenRecord): Promise<void> {
+    await this.pool.query('INSERT INTO runner_tokens (id, token_hash, workspace_id, label, created_by, revoked_at, last_seen_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
+      [record.id, record.tokenHash, record.workspaceId, record.label, record.createdBy, record.revokedAt, record.lastSeenAt, record.createdAt]);
+  }
+  async findRunnerTokenByHash(tokenHash: string): Promise<RunnerTokenRecord | null> {
+    const res = await this.pool.query('SELECT * FROM runner_tokens WHERE token_hash = $1 AND revoked_at IS NULL', [tokenHash]);
+    return res.rowCount ? this.mapRunnerTokenRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async listRunnerTokens(workspaceId?: WorkspaceId): Promise<RunnerTokenRecord[]> {
+    const res = await this.pool.query(
+      workspaceId ? 'SELECT * FROM runner_tokens WHERE revoked_at IS NULL AND workspace_id = $1 ORDER BY created_at DESC' : 'SELECT * FROM runner_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC',
+      workspaceId ? [workspaceId] : [],
+    );
+    return res.rows.map((r) => this.mapRunnerTokenRow(r as Record<string, unknown>));
+  }
+  async touchRunnerTokenLastSeen(id: string): Promise<void> {
+    await this.pool.query('UPDATE runner_tokens SET last_seen_at = NOW() WHERE id = $1 AND revoked_at IS NULL', [id]);
+  }
+  async revokeRunnerToken(id: string, workspaceId?: WorkspaceId): Promise<boolean> {
+    const res = await this.pool.query(
+      workspaceId ? 'UPDATE runner_tokens SET revoked_at = NOW() WHERE id = $1 AND workspace_id = $2 AND revoked_at IS NULL' : 'UPDATE runner_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL',
+      workspaceId ? [id, workspaceId] : [id],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+  async getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null> {
+    const res = await this.pool.query(
+      'SELECT workspace_id, anthropic_model, openai_model, gemini_model, updated_by, updated_at FROM workspace_settings WHERE workspace_id = $1',
+      [workspaceId],
+    );
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0] as Record<string, unknown>;
+    return {
+      workspaceId: r.workspace_id as WorkspaceId,
+      anthropicModel: typeof r.anthropic_model === 'string' && r.anthropic_model ? r.anthropic_model : null,
+      openaiModel: typeof r.openai_model === 'string' && r.openai_model ? r.openai_model : null,
+      geminiModel: typeof r.gemini_model === 'string' && r.gemini_model ? r.gemini_model : null,
+      updatedBy: String(r.updated_by ?? ''),
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+    };
+  }
+
+  async upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO workspace_settings (workspace_id, anthropic_model, openai_model, gemini_model, updated_by, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (workspace_id) DO UPDATE SET
+         anthropic_model = EXCLUDED.anthropic_model,
+         openai_model = EXCLUDED.openai_model,
+         gemini_model = EXCLUDED.gemini_model,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = EXCLUDED.updated_at`,
+      [record.workspaceId, record.anthropicModel, record.openaiModel, record.geminiModel, record.updatedBy, record.updatedAt],
+    );
+  }
+  private mapShareLinkRow(r: Record<string, unknown>): ShareLinkRecord {
+    const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
+    return {
+      id: String(r.id), tokenHash: String(r.token_hash), councilId: String(r.council_id), workspaceId: r.workspace_id as WorkspaceId,
+      mode: r.mode === 'dossier' ? 'dossier' : 'executive', createdBy: String(r.created_by),
+      expiresAt: iso(r.expires_at) ?? '', revokedAt: iso(r.revoked_at), createdAt: iso(r.created_at) ?? new Date().toISOString(),
+    };
+  }
+  async saveShareLink(record: ShareLinkRecord): Promise<void> {
+    await this.pool.query(
+      'INSERT INTO share_links (id, token_hash, council_id, workspace_id, mode, created_by, expires_at, revoked_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)',
+      [record.id, record.tokenHash, record.councilId, record.workspaceId, record.mode, record.createdBy, record.expiresAt, record.revokedAt, record.createdAt],
+    );
+  }
+  async findActiveShareLinkByHash(tokenHash: string): Promise<ShareLinkRecord | null> {
+    const res = await this.pool.query('SELECT * FROM share_links WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()', [tokenHash]);
+    return res.rowCount ? this.mapShareLinkRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async listActiveShareLinks(councilId: string, workspaceId: WorkspaceId): Promise<ShareLinkRecord[]> {
+    const res = await this.pool.query('SELECT * FROM share_links WHERE council_id = $1 AND workspace_id = $2 AND revoked_at IS NULL AND expires_at > NOW() ORDER BY created_at DESC', [councilId, workspaceId]);
+    return res.rows.map((r) => this.mapShareLinkRow(r as Record<string, unknown>));
+  }
+  async revokeShareLink(id: string, councilId: string, workspaceId: WorkspaceId): Promise<boolean> {
+    const res = await this.pool.query('UPDATE share_links SET revoked_at = NOW() WHERE id = $1 AND council_id = $2 AND workspace_id = $3 AND revoked_at IS NULL', [id, councilId, workspaceId]);
+    return (res.rowCount ?? 0) > 0;
+  }
+  async getWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<WorkspaceGoogleDocsAuthRecord | null> {
+    const res = await this.pool.query('SELECT workspace_id, account_email, encrypted_refresh_token, folder_id, connected_by, updated_at FROM workspace_google_docs_auth WHERE workspace_id = $1', [workspaceId]);
+    if (res.rowCount === 0) return null;
+    const r = res.rows[0] as Record<string, unknown>;
+    return { workspaceId: r.workspace_id as WorkspaceId, accountEmail: String(r.account_email ?? ''), encryptedRefreshToken: String(r.encrypted_refresh_token), folderId: typeof r.folder_id === 'string' && r.folder_id.trim() ? r.folder_id.trim() : null, connectedBy: String(r.connected_by ?? ''), updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at) };
+  }
+  async upsertWorkspaceGoogleDocsAuth(r: WorkspaceGoogleDocsAuthRecord): Promise<void> {
+    await this.pool.query(`INSERT INTO workspace_google_docs_auth (workspace_id, account_email, encrypted_refresh_token, folder_id, connected_by, updated_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (workspace_id) DO UPDATE SET account_email=EXCLUDED.account_email, encrypted_refresh_token=EXCLUDED.encrypted_refresh_token, folder_id=EXCLUDED.folder_id, connected_by=EXCLUDED.connected_by, updated_at=EXCLUDED.updated_at`, [r.workspaceId, r.accountEmail, r.encryptedRefreshToken, r.folderId, r.connectedBy, r.updatedAt]);
+  }
+  async deleteWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<boolean> { return ((await this.pool.query('DELETE FROM workspace_google_docs_auth WHERE workspace_id = $1', [workspaceId])).rowCount ?? 0) > 0; }
+  async getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null> {
+    const res = await this.pool.query('SELECT drive_folder_id FROM workspaces WHERE id = $1', [workspaceId]);
+    const v = res.rowCount ? res.rows[0]?.drive_folder_id : null; return typeof v === 'string' && v.trim() ? v.trim() : null;
+  }
+  async getWorkspaceGoogleAccount(workspaceId: WorkspaceId): Promise<string | null> {
+    const res = await this.pool.query('SELECT google_account FROM workspaces WHERE id = $1', [workspaceId]);
+    const v = res.rowCount ? res.rows[0]?.google_account : null; return typeof v === 'string' && v.trim() ? v.trim().toLowerCase() : null;
+  }
+  private mapEmailIntakeRow(r: Record<string, unknown>): EmailIntakeJobRecord {
+    const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
+    return { id: String(r.id), providerMessageId: String(r.provider_message_id), councilId: typeof r.council_id === 'string' ? r.council_id : null, workspaceId: r.workspace_id as WorkspaceId, senderEmail: String(r.sender_email), recipientAlias: String(r.recipient_alias), replySubject: String(r.reply_subject), inReplyTo: typeof r.in_reply_to === 'string' ? r.in_reply_to : null, status: r.status as EmailIntakeJobStatus, error: typeof r.error === 'string' ? r.error : null, createdAt: iso(r.created_at) ?? new Date().toISOString(), sentAt: iso(r.sent_at) };
+  }
+  async createEmailIntakeJobIfAbsent(j: EmailIntakeJobRecord): Promise<boolean> {
+    const res = await this.pool.query('INSERT INTO email_intake_jobs (id, provider_message_id, council_id, workspace_id, sender_email, recipient_alias, reply_subject, in_reply_to, status, error, created_at, sent_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (provider_message_id) DO NOTHING RETURNING id', [j.id, j.providerMessageId, j.councilId, j.workspaceId, j.senderEmail, j.recipientAlias, j.replySubject, j.inReplyTo, j.status, j.error, j.createdAt, j.sentAt]);
+    return (res.rowCount ?? 0) > 0;
+  }
+  async attachCouncilToEmailIntakeJob(jobId: string, councilId: string): Promise<void> { await this.pool.query('UPDATE email_intake_jobs SET council_id = $2 WHERE id = $1', [jobId, councilId]); }
+  async deleteUnattachedEmailIntakeJob(jobId: string): Promise<void> { await this.pool.query('DELETE FROM email_intake_jobs WHERE id = $1 AND council_id IS NULL', [jobId]); }
+  async claimEmailIntakeJobForCouncil(councilId: string): Promise<EmailIntakeJobRecord | null> {
+    const res = await this.pool.query(`UPDATE email_intake_jobs SET status = 'sending' WHERE council_id = $1 AND status = 'queued' RETURNING *`, [councilId]);
+    return res.rowCount ? this.mapEmailIntakeRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error: string | null = null): Promise<void> {
+    await this.pool.query(`UPDATE email_intake_jobs SET status = $2, error = $3, sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END WHERE id = $1`, [jobId, status, error]);
+  }
+}

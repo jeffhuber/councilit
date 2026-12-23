@@ -1,0 +1,1192 @@
+import React, { useEffect, useRef, useState } from 'react';
+import type { Council, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
+import { redactSensitiveData } from '@councilit/shared/pii';
+import { Check, Copy, Download, ExternalLink, FileText, Link2, Mail, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
+import { AdminAccessModal } from './components/AdminAccessModal';
+import { BootstrapWizard } from './components/BootstrapWizard';
+import { CommandPalette } from './components/CommandPalette';
+import { AnalyticsView, DecisionCanvas, type CouncilSubTab } from './components/DecisionCanvas';
+import { InspectorDrawer } from './components/InspectorDrawer';
+import { NewCouncilComposer, type CapabilitiesInfo } from './components/NewCouncilComposer';
+import { SettingsView } from './components/SettingsView';
+import { ShareExportModal, safeHttpsUrl, type GoogleDocConflict } from './components/ShareExportModal';
+import { SharedBriefView } from './components/SharedBriefView';
+import { Sidebar } from './components/Sidebar';
+
+type StudioCapabilities = CapabilitiesInfo & {
+  magicLinkEnabled?: boolean;
+  needsBootstrap?: boolean;
+  hostedProviderSources?: Record<ModelVendor, HostedProviderSource>;
+};
+
+type ActiveView = 'composer' | 'council' | 'analytics' | 'settings';
+const viewFromPath = (p: string): ActiveView => (p === '/settings' ? 'settings' : p === '/analytics' ? 'analytics' : 'composer');
+
+interface SessionUser {
+  email: string;
+  name: string;
+  picture: string | null;
+  allowedWorkspaces: WorkspaceId[];
+  isAdmin: boolean;
+  authMethod: 'google' | 'magic_link' | 'bootstrap' | 'owner_key' | 'dev_open';
+}
+
+const isCookieAuth = (m: SessionUser['authMethod']) => m === 'google' || m === 'magic_link' || m === 'bootstrap';
+
+const STATUS_BADGE: Record<Council['status'], { label: string; cls: string }> = {
+  briefed: { label: 'Briefed', cls: '' },
+  round1_blind: { label: 'Blind Round 1', cls: 'pill-accent' },
+  synthesizing: { label: 'Synthesizing', cls: 'pill-accent' },
+  critiquing: { label: 'Peer Critique', cls: 'pill-accent' },
+  revising: { label: 'Revising', cls: 'pill-accent' },
+  ready_to_accept: { label: 'Ready to Accept', cls: 'pill-ok' },
+  needs_evidence: { label: 'Needs Evidence', cls: 'pill-warn' },
+  needs_preference: { label: 'Needs Preference', cls: 'pill-warn' },
+  degraded: { label: 'Degraded', cls: 'pill-warn' },
+  accepted: { label: 'Accepted', cls: 'pill-ok' },
+  killed: { label: 'Closed', cls: '' },
+};
+
+export function App() {
+  if (window.location.pathname.startsWith('/s/')) {
+    const match = window.location.pathname.match(/^\/s\/([^/]+)\/?$/);
+    let token = match ? match[1] : '';
+    try { token = decodeURIComponent(token); } catch { token = ''; }
+    return <SharedBriefView token={token} />;
+  }
+  return <StudioApp />;
+}
+
+function StudioApp() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() =>
+    localStorage.getItem('councilit_theme') === 'dark' ? 'dark' : 'light',
+  );
+  const [ownerKey, setOwnerKey] = useState<string>(() => localStorage.getItem('councilit_owner_key') ?? '');
+  const [showKeyLogin, setShowKeyLogin] = useState(false);
+  const [bypassBootstrap, setBypassBootstrap] = useState(false);
+  const [magicEmail, setMagicEmail] = useState('');
+  const [magicBusy, setMagicBusy] = useState(false);
+  const [magicNotice, setMagicNotice] = useState<{ text: string; ok: boolean } | null>(null);
+  const [user, setUser] = useState<SessionUser | null>(null);
+  const [authLoaded, setAuthLoaded] = useState(false);
+  const [capabilities, setCapabilities] = useState<StudioCapabilities | null>(null);
+  const [workspace, setWorkspace] = useState<WorkspaceId>('personal');
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [councils, setCouncils] = useState<Council[]>([]);
+  const [runnerOnline, setRunnerOnline] = useState(false);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedDraftIdx, setSelectedDraftIdx] = useState<number | null>(null);
+  const [activeView, setActiveView] = useState<ActiveView>(() => viewFromPath(window.location.pathname));
+  const [subTab, setSubTab] = useState<CouncilSubTab>('canvas');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.innerWidth <= 820);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [accessOpen, setAccessOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [shareModal, setShareModal] = useState<{ mode: 'share' | 'conflict'; councilId: string; conflict?: GoogleDocConflict } | null>(null);
+  const [gdocBusy, setGdocBusy] = useState(false);
+  const [runningRubricIds, setRunningRubricIds] = useState<Record<string, boolean>>({});
+  const runningRubricRef = useRef<Set<string>>(new Set());
+  const pendingDeepLinkRef = useRef<string | null>(
+    (() => {
+      const q = new URLSearchParams(window.location.search).get('council')?.trim() || null;
+      if (q) { try { sessionStorage.setItem('councilit_pending_council', q); } catch { /* ignore */ } return q; }
+      try { return sessionStorage.getItem('councilit_pending_council'); } catch { return null; }
+    })(),
+  );
+  const [steerText, setSteerText] = useState('');
+  const [steerPiiState, setSteerPiiState] = useState<{
+    councilId: string;
+    message: string;
+    matches: Array<{ field: string; kind: SensitiveMatch['kind']; label: string; preview: string }>;
+  } | null>(null);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
+  const [roiSummary, setRoiSummary] = useState<DecisionRoiSummary | null>(null);
+  const [categoryFilter, setCategoryFilter] = useState<ProblemCategory | ''>('');
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const authHeaders: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {}),
+  };
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('councilit_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+      } else if (e.key === 'Escape') {
+        setExportOpen(false);
+      }
+    };
+    const onResize = () => {
+      if (window.innerWidth <= 820) setSidebarCollapsed(true);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+    };
+  }, []);
+
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
+  useEffect(() => {
+    const onPop = (e: PopStateEvent) => {
+      const p = window.location.pathname;
+      if (p === '/settings') setActiveView('settings');
+      else if (p === '/analytics') setActiveView('analytics');
+      else if ((e.state as { view?: string } | null)?.view === 'council' && selectedIdRef.current) setActiveView('council');
+      else setActiveView('composer');
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+  useEffect(() => {
+    const target = activeView === 'settings' ? '/settings' : activeView === 'analytics' ? '/analytics' : '/';
+    const cur = window.location.pathname;
+    const qs = target === '/' && pendingDeepLinkRef.current ? window.location.search : '';
+    if (cur !== target && (target !== '/' || cur === '/settings' || cur === '/analytics')) {
+      window.history.pushState({ view: activeView }, '', `${target}${qs}`);
+    } else if (cur === target && (window.history.state as { view?: string } | null)?.view !== activeView) {
+      window.history.replaceState({ view: activeView }, '', `${target}${qs}`);
+    }
+  }, [activeView]);
+
+  const loadSession = async () => {
+    try {
+      const [meRes, capRes] = await Promise.all([
+        fetch('/auth/me', { headers: authHeaders, credentials: 'include' }),
+        fetch(`/api/capabilities?workspace=${encodeURIComponent(workspace)}`, { headers: authHeaders, credentials: 'include' }),
+      ]);
+      if (capRes.ok && capRes.headers.get('content-type')?.includes('application/json')) {
+        const cap = (await capRes.json()) as StudioCapabilities;
+        setCapabilities(cap);
+        setRunnerOnline(cap.runnerOnline);
+      }
+      if (meRes.ok && meRes.headers.get('content-type')?.includes('application/json')) {
+        const me = (await meRes.json()) as { authenticated: boolean; user: SessionUser | null };
+        setUser(me.user);
+        if (me.user && !me.user.allowedWorkspaces.includes(workspace)) {
+          setWorkspace(me.user.allowedWorkspaces[0]);
+        }
+        return;
+      }
+      setUser(null);
+    } catch {
+      setUser(null);
+    } finally {
+      setAuthLoaded(true);
+    }
+  };
+
+  const loadSeqRef = useRef(0);
+  const loadData = async () => {
+    if (!user) return;
+    const seq = ++loadSeqRef.current;
+    try {
+      const [cRes, pRes, aRes, capRes] = await Promise.all([
+        fetch(`/api/councils?workspace=${workspace}`, { headers: authHeaders, credentials: 'include' }),
+        fetch(`/api/projects?workspace=${workspace}`, { headers: authHeaders, credentials: 'include' }),
+        fetch(`/api/analytics?workspace=${workspace}${categoryFilter ? `&category=${categoryFilter}` : ''}`, {
+          headers: authHeaders,
+          credentials: 'include',
+        }),
+        fetch(`/api/capabilities?workspace=${encodeURIComponent(workspace)}`, { headers: authHeaders, credentials: 'include' }),
+      ]);
+      if (seq !== loadSeqRef.current) return;
+      if (capRes.ok && capRes.headers.get('content-type')?.includes('application/json')) {
+        const cap = (await capRes.json()) as StudioCapabilities;
+        if (seq !== loadSeqRef.current) return;
+        setCapabilities(cap);
+      }
+      if (pRes.ok) {
+        const pData = (await pRes.json()) as { projects: Project[] };
+        if (seq !== loadSeqRef.current) return;
+        setProjects(pData.projects);
+      }
+      if (cRes.ok) {
+        const data = (await cRes.json()) as { councils: Council[]; runnerOnline: boolean };
+        if (seq !== loadSeqRef.current) return;
+        setCouncils(data.councils);
+        setRunnerOnline(data.runnerOnline);
+        if (data.councils.length > 0 && !selectedId && activeView === 'council') {
+          setSelectedId(data.councils[0].id);
+        } else if (selectedId && !data.councils.some((c) => c.id === selectedId)) {
+          setSelectedId(data.councils[0]?.id ?? null);
+        }
+      }
+      if (aRes.ok) {
+        const data = (await aRes.json()) as { leaderboard: LeaderboardRow[]; roiSummary?: DecisionRoiSummary };
+        if (seq !== loadSeqRef.current) return;
+        setLeaderboard(data.leaderboard);
+        setRoiSummary(data.roiSummary ?? null);
+      }
+    } catch {
+      if (seq === loadSeqRef.current) setNotice('Unable to reach Council It Hub API.');
+    }
+  };
+
+  useEffect(() => {
+    if (ownerKey) localStorage.setItem('councilit_owner_key', ownerKey);
+    else localStorage.removeItem('councilit_owner_key');
+    void loadSession();
+  }, [ownerKey]);
+
+  useEffect(() => {
+    if (user) void loadData();
+  }, [user, workspace, categoryFilter]);
+
+  const loadDataRef = useRef(loadData);
+  loadDataRef.current = loadData;
+  const workspaceRef = useRef(workspace);
+  workspaceRef.current = workspace;
+  const councilsRef = useRef(councils); councilsRef.current = councils;
+  const authHeadersRef = useRef(authHeaders); authHeadersRef.current = authHeaders;
+
+  useEffect(() => {
+    const targetId = pendingDeepLinkRef.current;
+    if (!user || !targetId) return;
+    pendingDeepLinkRef.current = null;
+    try { sessionStorage.removeItem('councilit_pending_council'); } catch { /* ignore */ }
+    const cleanUrl = (v: ActiveView) => window.history.replaceState({ view: v }, '', v === 'settings' ? '/settings' : v === 'analytics' ? '/analytics' : '/');
+    const selectLinked = (c: Council) => {
+      if (c.workspaceId !== workspaceRef.current) {
+        loadSeqRef.current += 1; setWorkspace(c.workspaceId); setActiveProjectId(null); setProjects([]); setLeaderboard([]); setRoiSummary(null); setSteerText(''); setSteerPiiState(null); setCouncils([c]);
+      } else {
+        setCouncils((prev) => (prev.some((x) => x.id === c.id) ? prev : [c, ...prev]));
+      }
+      setSelectedId(c.id); setSelectedDraftIdx(null); setActiveView('council'); setSubTab('canvas'); cleanUrl('council');
+    };
+    const existing = councilsRef.current.find((c) => c.id === targetId);
+    if (existing) { selectLinked(existing); return; }
+    let cancelled = false;
+    void fetch(`/api/councils/${encodeURIComponent(targetId)}`, { headers: authHeadersRef.current, credentials: 'include' })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) { cleanUrl(activeView); setNotice(res.status === 403 ? 'No access to linked council workspace.' : 'Linked council not found.'); return; }
+        const { council } = (await res.json()) as { council: Council };
+        if (cancelled) return;
+        if (!user.allowedWorkspaces.includes(council.workspaceId)) { cleanUrl(activeView); setNotice('No access to linked council workspace.'); return; }
+        selectLinked(council);
+      })
+      .catch(() => { if (!cancelled) { cleanUrl(activeView); setNotice('Unable to open linked council.'); } });
+    return () => { cancelled = true; };
+  }, [user]);
+
+  useEffect(() => {
+    if (!user || !isCookieAuth(user.authMethod)) return;
+    const es = new EventSource('/api/events/stream');
+    es.addEventListener('council_update', () => void loadDataRef.current());
+    return () => es.close();
+  }, [user?.email, user?.authMethod]);
+
+  const activeCouncil = councils.find((c) => c.id === selectedId) ?? null;
+  const latestDraft = activeCouncil ? activeCouncil.drafts[activeCouncil.drafts.length - 1] ?? null : null;
+  const displayedDraft = activeCouncil && activeCouncil.drafts.length > 0
+    ? activeCouncil.drafts[
+        selectedDraftIdx !== null && selectedDraftIdx < activeCouncil.drafts.length
+          ? selectedDraftIdx
+          : activeCouncil.drafts.length - 1
+      ]
+    : null;
+  const viewingLatestDraft = Boolean(
+    displayedDraft &&
+      latestDraft &&
+      activeCouncil &&
+      displayedDraft.draftHash === latestDraft.draftHash &&
+      displayedDraft.briefRevision === activeCouncil.briefRevision,
+  );
+  const isActivelyRunning = Boolean(
+    activeCouncil &&
+      !activeCouncil.paused &&
+      (activeCouncil.status === 'round1_blind' ||
+        activeCouncil.status === 'synthesizing' ||
+        activeCouncil.status === 'critiquing' ||
+        activeCouncil.status === 'revising'),
+  );
+
+  useEffect(() => {
+    if (!user || !isActivelyRunning || isCookieAuth(user.authMethod)) return;
+    const timer = setInterval(() => void loadDataRef.current(), 4000);
+    return () => clearInterval(timer);
+  }, [user, isActivelyRunning]);
+
+  const handleCreateCouncil = async (payload: Record<string, unknown>) => {
+    const reqWorkspace = workspace;
+    const res = await fetch('/api/councils', {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+        acknowledgmentHash?: string;
+        matches?: Array<{ field: string; kind: string; label: string; preview: string }>;
+      };
+      const thrown = new Error(err.message ?? err.error ?? 'Failed to convene council.') as Error & {
+        code?: string;
+        acknowledgmentHash?: string;
+        matches?: Array<{ field: string; kind: string; label: string; preview: string }>;
+      };
+      if (err.error) thrown.code = err.error;
+      if (typeof err.acknowledgmentHash === 'string') thrown.acknowledgmentHash = err.acknowledgmentHash;
+      if (Array.isArray(err.matches)) thrown.matches = err.matches;
+      throw thrown;
+    }
+    const data = (await res.json()) as { council: Council };
+    if (workspaceRef.current !== reqWorkspace) return;
+    setSelectedId(data.council.id);
+    setSelectedDraftIdx(null);
+    setActiveView('council');
+    setSubTab('canvas');
+    setNotice(`Council ${data.council.id} convened in Blind Round 1.`);
+    await loadData();
+  };
+
+  const handleCreateProject = async (input: { name: string; color: ProjectColor; defaultConstraints: string[] }) => {
+    const reqWorkspace = workspace;
+    const res = await fetch('/api/projects', {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify({ workspaceId: reqWorkspace, ...input }),
+    });
+    if (!res.ok) {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      const msg = err.error ?? 'Failed to create project.';
+      if (workspaceRef.current === reqWorkspace) setNotice(msg);
+      throw new Error(msg);
+    }
+    const { project } = (await res.json()) as { project: Project };
+    if (workspaceRef.current !== reqWorkspace) return;
+    setActiveProjectId(project.id);
+    await loadData();
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    const reqWorkspace = workspace;
+    const res = await fetch(`/api/projects/${id}`, { method: 'DELETE', headers: authHeaders, credentials: 'include' });
+    if (res.ok && workspaceRef.current === reqWorkspace) {
+      if (activeProjectId === id) setActiveProjectId(null);
+      await loadData();
+    }
+  };
+
+  const handleMoveProject = async (projectId: string | null) => {
+    if (!activeCouncil) return;
+    const reqWorkspace = workspace;
+    const res = await fetch(`/api/councils/${activeCouncil.id}/project`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify({ projectId }),
+    });
+    if (res.ok && workspaceRef.current === reqWorkspace) await loadData();
+  };
+
+  const handleUnseal = async () => {
+    if (!activeCouncil) return;
+    const reqWorkspace = workspace;
+    const res = await fetch(`/api/councils/${activeCouncil.id}/unseal`, { method: 'POST', headers: authHeaders, credentials: 'include' });
+    if (workspaceRef.current !== reqWorkspace) return;
+    if (res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { wakeResults?: Array<{ ok?: boolean; detail?: string }> };
+      const failed = (Array.isArray(data.wakeResults) ? data.wakeResults : []).filter((w) => w.ok === false);
+      setNotice(
+        failed.length > 0
+          ? `Round 1 unsealed, but chair wake reported: ${failed[0].detail ?? 'delivery failed'}.`
+          : 'Round 1 unsealed; Chair synthesis woken.',
+      );
+      await loadData();
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setNotice(err.error ?? 'Could not unseal Round 1.');
+    }
+  };
+
+  const submitSteer = async (message: string, acknowledgeSensitiveData = false) => {
+    if (!activeCouncil || !message.trim()) return;
+    const reqWorkspace = workspace;
+    const reqCouncilId = activeCouncil.id;
+    const trimmed = message.trim();
+    const res = await fetch(`/api/councils/${reqCouncilId}/steer`, {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify({ message: trimmed, ...(acknowledgeSensitiveData ? { acknowledgeSensitiveData: true } : {}) }),
+    });
+    if (workspaceRef.current !== reqWorkspace) return;
+    if (res.ok) {
+      setSteerText('');
+      setSteerPiiState(null);
+      setNotice('Steering constraint locked; brief revision incremented.');
+      await loadData();
+    } else if (res.status === 422) {
+      const err = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        matches?: Array<{ field: string; kind: SensitiveMatch['kind']; label: string; preview: string }>;
+      };
+      if (err.error === 'sensitive_data_detected' && Array.isArray(err.matches)) {
+        setSteerPiiState({ councilId: reqCouncilId, message: trimmed, matches: err.matches });
+      } else {
+        setNotice(err.error ?? 'Steer rejected.');
+      }
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setNotice(err.error ?? 'Steer failed.');
+    }
+  };
+
+  const handleSteer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitSteer(steerText);
+  };
+
+  const handleAccept = async () => {
+    if (!activeCouncil || !displayedDraft || !viewingLatestDraft) return;
+    const reqWorkspace = workspace;
+    const res = await fetch(`/api/councils/${activeCouncil.id}/accept`, {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify({ draftHash: displayedDraft.draftHash }),
+    });
+    if (workspaceRef.current !== reqWorkspace) return;
+    if (res.ok) {
+      setNotice(`Accepted Draft v${displayedDraft.version} (text-only approval recorded).`);
+      await loadData();
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setNotice(err.error ?? 'Accept rejected.');
+    }
+  };
+
+  const handleBlindVote = async (seatId: string) => {
+    if (!activeCouncil) return;
+    const reqWorkspace = workspace;
+    const res = await fetch(`/api/councils/${activeCouncil.id}/blind-vote`, {
+      method: 'POST',
+      headers: authHeaders,
+      credentials: 'include',
+      body: JSON.stringify({ winningSeatId: seatId }),
+    });
+    if (res.ok && workspaceRef.current === reqWorkspace) {
+      setNotice('Blind vote recorded in Model Leaderboard.');
+      await loadData();
+    }
+  };
+
+  const handleRecordRetro = async (rating: OutcomeRetroRating, notes: string) => {
+    if (!activeCouncil) return;
+    const reqWorkspace = workspace;
+    try {
+      const res = await fetch(`/api/councils/${activeCouncil.id}/retro`, {
+        method: 'POST',
+        headers: authHeaders,
+        credentials: 'include',
+        body: JSON.stringify({ rating, ...(notes.trim() ? { notes: notes.trim() } : {}) }),
+      });
+      if (workspaceRef.current !== reqWorkspace) return;
+      if (res.ok) {
+        setNotice('Outcome retrospective saved.');
+        await loadData();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setNotice(err.error ?? 'Could not save outcome retro.');
+      }
+    } catch {
+      if (workspaceRef.current === reqWorkspace) setNotice('Unable to reach Council It Hub API.');
+    }
+  };
+
+  const handleVerifyCrux = async () => {
+    if (!activeCouncil) return;
+    const reqWorkspace = workspace;
+    try {
+      const res = await fetch(`/api/councils/${activeCouncil.id}/verify-crux`, {
+        method: 'POST',
+        headers: authHeaders,
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      if (workspaceRef.current !== reqWorkspace) return;
+      if (res.ok) {
+        setNotice('Live web search enabled; Chair is verifying the decisive crux.');
+        await loadData();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setNotice(err.error ?? 'Could not start live web verification.');
+      }
+    } catch {
+      if (workspaceRef.current === reqWorkspace) setNotice('Unable to reach Council It Hub API.');
+    }
+  };
+
+  const handleRunRubricJudge = async (allowPaidOverride?: boolean) => {
+    if (!activeCouncil || activeCouncil.status !== 'accepted') return;
+    const councilId = activeCouncil.id;
+    if (runningRubricRef.current.has(councilId)) return;
+    const reqWorkspace = workspace;
+    const latestCouncil = councilsRef.current.find((c) => c.id === councilId) ?? activeCouncil;
+    const hasExistingRubric = (latestCouncil.evaluations ?? []).some(
+      (e) => e.evaluatorType === 'cross_vendor_rubric' && Boolean(e.scores),
+    );
+    runningRubricRef.current.add(councilId);
+    setRunningRubricIds((prev) => ({ ...prev, [councilId]: true }));
+    try {
+      const res = await fetch(`/api/councils/${encodeURIComponent(councilId)}/rubric-judge`, {
+        method: 'POST',
+        headers: authHeaders,
+        credentials: 'include',
+        body: JSON.stringify({
+          allowPaidCloudSeats: allowPaidOverride ? true : undefined,
+          force: hasExistingRubric,
+        }),
+      });
+      type RubricJudgeResponse = {
+        council?: Council;
+        result?: { evaluatedSeats?: number; judgeModels?: string[]; skipped?: string };
+        error?: string;
+        message?: string;
+      };
+      const isJson = Boolean(res.headers.get('content-type')?.includes('application/json'));
+      let data: RubricJudgeResponse | null = null;
+      if (isJson) {
+        try {
+          const parsed: unknown = await res.json();
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            data = parsed as RubricJudgeResponse;
+          }
+        } catch {
+          data = null;
+        }
+      }
+      if (workspaceRef.current !== reqWorkspace) return;
+      if (!res.ok) {
+        setNotice(data?.message ?? data?.error ?? `Cross-vendor rubric judge failed (HTTP ${res.status}).`);
+        return;
+      }
+      if (!data) {
+        setNotice('Cross-vendor rubric judge returned an invalid response.');
+        return;
+      }
+      if (data.council) {
+        const updated = data.council;
+        setCouncils((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      }
+      if (data.result?.skipped) {
+        setNotice(`Cross-vendor rubric skipped: ${data.result.skipped}.`);
+      } else if (typeof data.result?.evaluatedSeats === 'number') {
+        const n = data.result.evaluatedSeats;
+        setNotice(
+          n > 0
+            ? `Cross-vendor rubric complete (${n} seat${n === 1 ? '' : 's'} scored).`
+            : 'Cross-vendor rubric finished with no new scores recorded.',
+        );
+      } else {
+        setNotice(data.message ?? 'Cross-vendor rubric evaluation completed.');
+      }
+      await loadDataRef.current();
+    } catch {
+      if (workspaceRef.current === reqWorkspace) setNotice('Unable to reach Council It Hub API.');
+    } finally {
+      runningRubricRef.current.delete(councilId);
+      setRunningRubricIds((prev) => {
+        if (!prev[councilId]) return prev;
+        const next = { ...prev };
+        delete next[councilId];
+        return next;
+      });
+    }
+  };
+
+  const handleDownloadExport = async (format: 'md' | 'pdf', mode: 'executive' | 'dossier') => {
+    if (!activeCouncil) return;
+    setExportOpen(false);
+    const res = await fetch(`/api/councils/${activeCouncil.id}/export.${format}?mode=${mode}`, {
+      headers: ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {},
+      credentials: 'include',
+    });
+    if (!res.ok) {
+      setNotice(`Export failed (${res.status}).`);
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeCouncil.id.toLowerCase()}-${mode}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleCopyBrief = async () => {
+    if (!activeCouncil) return;
+    setExportOpen(false);
+    const res = await fetch(`/api/councils/${activeCouncil.id}/export.md?mode=executive`, {
+      headers: ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {},
+      credentials: 'include',
+    });
+    if (res.ok) {
+      await navigator.clipboard.writeText(await res.text());
+      setNotice('Executive Brief copied to clipboard.');
+    }
+  };
+
+  const handleExportGoogleDoc = async (exportMode?: 'create_new', targetCouncilId?: string) => {
+    const councilId = targetCouncilId ?? activeCouncil?.id;
+    if (!councilId) return;
+    setExportOpen(false); setGdocBusy(true);
+    const reqWorkspace = workspace, hadDoc = Boolean(activeCouncil?.id === councilId && activeCouncil.googleDoc);
+    try {
+      const res = await fetch(`/api/councils/${encodeURIComponent(councilId)}/export/google-doc`, {
+        method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify(exportMode ? { mode: exportMode } : {}),
+      });
+      const b = (await res.json().catch(() => ({}))) as { url?: string; docUrl?: string; docId?: string; diffSummary?: string; error?: string; message?: string; googleDoc?: { url?: string } };
+      if (workspaceRef.current !== reqWorkspace || selectedIdRef.current !== councilId) return;
+      if (res.status === 409 && (!b.error || b.error === 'google_doc_revision_conflict')) {
+        setShareModal({ mode: 'conflict', councilId, conflict: { message: b.message, docUrl: b.docUrl ?? b.url ?? activeCouncil?.googleDoc?.url, docId: b.docId, diffSummary: b.diffSummary } }); return;
+      }
+      if (!res.ok) {
+        const msg = res.status === 503
+          ? (b.message ?? 'Google Docs export is not connected yet. Connect it in Settings → Ambient Intake & Integrations.')
+          : (b.message ?? b.error ?? `Google Docs export failed (HTTP ${res.status}).`);
+        if (exportMode === 'create_new') throw new Error(msg);
+        setNotice(msg); return;
+      }
+      setShareModal(null);
+      const docUrl = safeHttpsUrl(b.url ?? b.docUrl ?? b.googleDoc?.url);
+      if (docUrl) window.open(docUrl, '_blank', 'noopener,noreferrer');
+      setNotice(exportMode === 'create_new' ? 'Exported as new Google Doc copy.' : hadDoc ? 'Linked Google Doc updated.' : 'Exported to Google Docs.');
+      await loadData();
+    } catch (err) {
+      if (exportMode === 'create_new') throw err;
+      if (workspaceRef.current === reqWorkspace && selectedIdRef.current === councilId) setNotice('Network error exporting to Google Docs.');
+    } finally { setGdocBusy(false); }
+  };
+
+  const handleSignOut = async () => {
+    await fetch('/auth/logout', { method: 'POST', credentials: 'include' });
+    setOwnerKey('');
+    setUser(null);
+    setCouncils([]);
+    setProjects([]);
+    setMagicNotice(null);
+    setBypassBootstrap(false);
+  };
+
+  const handleMagicLinkRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = magicEmail.trim();
+    if (!trimmed) return;
+    setMagicBusy(true);
+    setMagicNotice(null);
+    try {
+      const res = await fetch('/auth/magic/request', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: trimmed }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
+      if (res.ok) {
+        setMagicEmail('');
+        setMagicNotice({
+          text: body.message ?? 'If this email has workspace access, a sign-in link has been sent.',
+          ok: true,
+        });
+      } else {
+        const msg =
+          body.error === 'rate_limited'
+            ? 'Too many sign-in requests. Please wait a few minutes and try again.'
+            : body.error === 'invalid_email'
+              ? 'Please enter a valid email address.'
+              : body.error === 'magic_link_not_configured'
+                ? 'Email sign-in is not configured on this Hub.'
+                : body.error === 'csrf_origin_mismatch'
+                  ? 'Request blocked by origin check. Reload this page and try again.'
+                  : body.error ?? `Unable to send sign-in link (HTTP ${res.status}).`;
+        setMagicNotice({ text: msg, ok: false });
+      }
+    } catch {
+      setMagicNotice({ text: 'Unable to reach Council It Hub. Check your connection and try again.', ok: false });
+    } finally {
+      setMagicBusy(false);
+    }
+  };
+
+  if (!authLoaded) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', color: 'var(--muted)', fontSize: 13.5 }}>
+        Loading Council It Studio...
+      </div>
+    );
+  }
+
+  if (!user) {
+    if (capabilities?.needsBootstrap === true && !bypassBootstrap) {
+      return (
+        <BootstrapWizard
+          capabilities={capabilities}
+          onComplete={async () => {
+            setBypassBootstrap(false);
+            if (ownerKey) setOwnerKey('');
+            else await loadSession();
+          }}
+          onSwitchToSignIn={() => setBypassBootstrap(true)}
+        />
+      );
+    }
+
+    const hasPasswordlessAuth = Boolean(capabilities?.googleSignInEnabled || capabilities?.magicLinkEnabled);
+    return (
+      <div className="auth-stage">
+        <div className="card auth-card" style={{ maxWidth: 420 }}>
+          <div className="brand-mark" style={{ fontSize: 24, marginBottom: 8 }}>
+            <span className="brand-dot" />
+            Council It
+          </div>
+          <p style={{ margin: '0 0 22px', fontSize: 14, color: 'var(--ink-secondary)' }}>
+            Blind multi-model deliberation with anti-whitewashing peer critique and versioned executive briefs.
+          </p>
+          {capabilities?.googleSignInEnabled && (
+            <a href="/auth/google/start" className="btn btn-primary" style={{ width: '100%', padding: '10px 14px', marginBottom: 10 }}>
+              Continue with Google
+            </a>
+          )}
+          {capabilities?.magicLinkEnabled && (
+            <>
+              {capabilities.googleSignInEnabled && <div className="auth-divider"><span>or</span></div>}
+              <form onSubmit={(e) => void handleMagicLinkRequest(e)} style={{ marginBottom: 12 }}>
+                <label className="field-label" style={{ marginBottom: 8 }}>
+                  Sign in with Email Link
+                  <input
+                    type="email"
+                    className="input"
+                    required
+                    autoComplete="email"
+                    disabled={magicBusy}
+                    value={magicEmail}
+                    onChange={(e) => { setMagicEmail(e.target.value); if (magicNotice) setMagicNotice(null); }}
+                    placeholder="you@example.com"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className={`btn ${capabilities.googleSignInEnabled ? '' : 'btn-primary'}`}
+                  style={{ width: '100%', padding: '9px 14px' }}
+                  disabled={magicBusy || !magicEmail.trim()}
+                >
+                  <Mail size={14} />
+                  {magicBusy ? 'Sending sign-in link...' : 'Send sign-in link'}
+                </button>
+                {magicNotice && (
+                  <div
+                    className={`auth-alert ${magicNotice.ok ? 'auth-alert-ok' : 'auth-alert-error'}`}
+                    role={magicNotice.ok ? 'status' : 'alert'}
+                    style={{ marginTop: 10 }}
+                  >
+                    {magicNotice.text}
+                  </div>
+                )}
+              </form>
+            </>
+          )}
+          <button type="button" className="btn" style={{ width: '100%' }} onClick={() => setShowKeyLogin((v) => !v)}>
+            {showKeyLogin ? 'Hide Owner Token' : 'Sign in with Owner Token'}
+          </button>
+          {(showKeyLogin || !hasPasswordlessAuth) && (
+            <div style={{ marginTop: 14 }}>
+              <label className="field-label" style={{ marginBottom: 0 }}>
+                Owner Token
+                <input
+                  type="password"
+                  className="input"
+                  value={ownerKey}
+                  onChange={(e) => setOwnerKey(e.target.value)}
+                  placeholder="Paste COUNCIL_OWNER_KEY"
+                />
+              </label>
+            </div>
+          )}
+          {capabilities?.needsBootstrap === true && (
+            <button type="button" className="btn btn-ghost" style={{ width: '100%', marginTop: 10 }} onClick={() => setBypassBootstrap(false)}>
+              First-time setup? Claim Hub Ownership
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const statusMeta = activeCouncil ? STATUS_BADGE[activeCouncil.status] : null;
+
+  return (
+    <div className="studio-shell">
+      {!sidebarCollapsed && <div className="mobile-backdrop" onClick={() => setSidebarCollapsed(true)} />}
+
+      <Sidebar
+        key={workspace}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+        workspace={workspace}
+        allowedWorkspaces={user.allowedWorkspaces}
+        onChangeWorkspace={(ws) => {
+          loadSeqRef.current += 1;
+          setWorkspace(ws);
+          setActiveProjectId(null);
+          setSelectedId(null);
+          setSelectedDraftIdx(null);
+          setSteerText('');
+          setSteerPiiState(null);
+          setCouncils([]);
+          setProjects([]);
+          setLeaderboard([]);
+          setRoiSummary(null);
+          setShareModal(null);
+          setExportOpen(false);
+          if (activeView === 'council') setActiveView('composer');
+        }}
+        projects={projects}
+        activeProjectId={activeProjectId}
+        onSelectProject={setActiveProjectId}
+        onCreateProject={handleCreateProject}
+        onDeleteProject={handleDeleteProject}
+        councils={councils}
+        selectedCouncilId={selectedId}
+        activeView={activeView}
+        onSelectCouncil={(id) => {
+          setSelectedId(id);
+          setSelectedDraftIdx(null);
+          setSteerPiiState(null);
+          setActiveView('council');
+          setSubTab('canvas');
+          if (window.innerWidth <= 820) setSidebarCollapsed(true);
+        }}
+        onNewCouncil={() => {
+          setActiveView('composer');
+          if (window.innerWidth <= 820) setSidebarCollapsed(true);
+        }}
+        onOpenAnalytics={() => {
+          setActiveView('analytics');
+          if (window.innerWidth <= 820) setSidebarCollapsed(true);
+        }}
+        onOpenSettings={() => {
+          setActiveView('settings');
+          if (window.innerWidth <= 820) setSidebarCollapsed(true);
+        }}
+        onOpenCmdK={() => setCmdkOpen(true)}
+        runnerOnline={runnerOnline}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        userEmail={user.email}
+        isAdmin={user.isAdmin}
+        onOpenAccess={() => setAccessOpen(true)}
+        onSignOut={() => void handleSignOut()}
+      />
+
+      <main className="studio-main">
+        <header className="studio-topbar no-print">
+          <div className="topbar-title-group" style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            {sidebarCollapsed && (
+              <button type="button" className="btn btn-ghost btn-icon" title="Open sidebar" onClick={() => setSidebarCollapsed(false)}>
+                <PanelLeftOpen size={16} />
+              </button>
+            )}
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <span style={{ fontFamily: 'var(--font-serif)', fontSize: 18, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {activeView === 'composer'
+                    ? 'New Council'
+                    : activeView === 'analytics'
+                      ? 'Model Leaderboard'
+                      : activeView === 'settings'
+                        ? 'Settings & Diagnostics'
+                        : activeCouncil?.title ?? 'Council It'}
+                </span>
+                {activeView === 'council' && statusMeta && (
+                  <span className={`pill ${statusMeta.cls}`}>{statusMeta.label}</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {activeView === 'council' && activeCouncil && (
+            <div className="topbar-actions" style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
+              <div style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-haspopup="menu"
+                  aria-expanded={exportOpen}
+                  onClick={() => setExportOpen((v) => !v)}
+                >
+                  <Download size={13} />
+                  Export
+                </button>
+                {exportOpen && (
+                  <div className="menu-popover" role="menu">
+                    {displayedDraft?.artifactHtml && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="nav-item"
+                        onClick={async () => {
+                          setExportOpen(false);
+                          try {
+                            const res = await fetch(`/api/councils/${activeCouncil.id}/export.html?draftVersion=${displayedDraft.version}`, {
+                              headers: ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {},
+                              credentials: 'include',
+                            });
+                            if (!res.ok) { setNotice(`HTML export failed (${res.status}).`); return; }
+                            const blob = await res.blob();
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `${activeCouncil.id.toLowerCase()}-draft-v${displayedDraft.version}.html`;
+                            document.body.appendChild(a);
+                            a.click();
+                            a.remove();
+                            URL.revokeObjectURL(url);
+                          } catch {
+                            setNotice('HTML export failed due to a network error.');
+                          }
+                        }}
+                      >
+                        <span className="nav-item-main"><FileText size={14} /> Interactive Prototype (.html)</span>
+                      </button>
+                    )}
+                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('pdf', 'executive')}>
+                      <span className="nav-item-main"><FileText size={14} /> Executive Brief (.pdf)</span>
+                    </button>
+                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('md', 'executive')}>
+                      <span className="nav-item-main"><FileText size={14} /> Executive Brief (.md)</span>
+                    </button>
+                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('pdf', 'dossier')}>
+                      <span className="nav-item-main"><Download size={14} /> Full Dossier (.pdf)</span>
+                    </button>
+                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('md', 'dossier')}>
+                      <span className="nav-item-main"><Download size={14} /> Full Dossier (.md)</span>
+                    </button>
+                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleCopyBrief()}>
+                      <span className="nav-item-main"><Copy size={14} /> Copy Brief Markdown</span>
+                    </button>
+                    <button type="button" role="menuitem" className="nav-item" disabled={activeCouncil.dataClass === 'confidential'} title={activeCouncil.dataClass === 'confidential' ? 'Share links are disabled for Confidential councils' : undefined} onClick={() => { setExportOpen(false); setShareModal({ mode: 'share', councilId: activeCouncil.id }); }}>
+                      <span className="nav-item-main"><Link2 size={14} /> Share Read-Only Link...</span>
+                    </button>
+                    <button type="button" role="menuitem" className="nav-item" disabled={gdocBusy} onClick={() => void handleExportGoogleDoc()}>
+                      <span className="nav-item-main"><FileText size={14} /> {gdocBusy ? 'Exporting Google Doc...' : activeCouncil.googleDoc ? 'Update Google Doc' : 'Export to Google Docs'}</span>
+                    </button>
+                    {safeHttpsUrl(activeCouncil.googleDoc?.url) && (
+                      <a href={safeHttpsUrl(activeCouncil.googleDoc?.url)!} target="_blank" rel="noopener noreferrer" role="menuitem" className="nav-item" style={{ textDecoration: 'none' }} onClick={() => setExportOpen(false)}><span className="nav-item-main"><ExternalLink size={14} /> Open Linked Google Doc</span></a>
+                    )}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="nav-item"
+                      onClick={() => {
+                        setExportOpen(false);
+                        setSubTab('canvas');
+                        window.setTimeout(() => window.print(), 60);
+                      }}
+                    >
+                      <span className="nav-item-main"><Printer size={14} /> Print Brief</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={async () => {
+                  await fetch(`/api/councils/${activeCouncil.id}/pause`, { method: 'POST', headers: authHeaders, credentials: 'include' });
+                  await loadData();
+                }}
+              >
+                {activeCouncil.paused ? <Play size={13} /> : <Pause size={13} />}
+                {activeCouncil.paused ? 'Resume' : 'Pause'}
+              </button>
+
+              <button
+                type="button"
+                className={`btn btn-sm ${activeCouncil.status === 'accepted' ? 'btn-accepted' : viewingLatestDraft ? 'btn-primary' : ''}`}
+                disabled={!displayedDraft || !viewingLatestDraft || activeCouncil.status === 'accepted'}
+                title={displayedDraft && !viewingLatestDraft ? `Switch to latest draft v${latestDraft?.version} to accept` : undefined}
+                onClick={() => void handleAccept()}
+              >
+                <Check size={13} />
+                {activeCouncil.status === 'accepted'
+                  ? 'Accepted'
+                  : displayedDraft
+                    ? viewingLatestDraft
+                      ? `Accept v${displayedDraft.version}`
+                      : `Viewing v${displayedDraft.version}`
+                    : 'Pending'}
+              </button>
+
+              <button
+                type="button"
+                className={`btn btn-icon ${inspectorOpen ? 'btn-primary' : 'btn-ghost'}`}
+                title="Toggle Inspector"
+                onClick={() => setInspectorOpen((v) => !v)}
+              >
+                <PanelRight size={16} />
+              </button>
+            </div>
+          )}
+        </header>
+
+        {notice && (
+          <div
+            className="no-print"
+            style={{ padding: '7px 20px', background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border)', fontSize: 12.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
+          >
+            <span>{notice}</span>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNotice(null)}>Dismiss</button>
+          </div>
+        )}
+
+        <div className="studio-workspace-body">
+          <div className="studio-canvas-col">
+            <div className="studio-scroll">
+              {activeView === 'composer' && (
+                <NewCouncilComposer
+                  key={workspace}
+                  workspace={workspace}
+                  ownerKey={ownerKey}
+                  projects={projects}
+                  defaultProjectId={activeProjectId === 'unassigned' ? null : activeProjectId}
+                  capabilities={capabilities}
+                  onCreate={handleCreateCouncil}
+                />
+              )}
+
+              {activeView === 'analytics' && (
+                <AnalyticsView
+                  leaderboard={leaderboard}
+                  roiSummary={roiSummary}
+                  categoryFilter={categoryFilter}
+                  onChangeCategory={setCategoryFilter}
+                />
+              )}
+
+              {activeView === 'settings' && (
+                <SettingsView
+                  workspace={workspace}
+                  authHeaders={authHeaders}
+                  isAdmin={user.isAdmin}
+                  magicLinkEnabled={capabilities?.magicLinkEnabled}
+                  onOpenAccess={() => setAccessOpen(true)}
+                  onModelsUpdated={() => void loadSession()}
+                />
+              )}
+
+              {activeView === 'council' && activeCouncil && (
+                <DecisionCanvas
+                  council={activeCouncil}
+                  ownerKey={ownerKey}
+                  currentUserId={isCookieAuth(user.authMethod) ? user.email : 'owner'}
+                  subTab={subTab}
+                  selectedDraftIdx={selectedDraftIdx}
+                  onSelectDraftIdx={setSelectedDraftIdx}
+                  onChangeSubTab={setSubTab}
+                  onUnseal={handleUnseal}
+                  onBlindVote={handleBlindVote}
+                  onVerifyCrux={handleVerifyCrux}
+                  onRecordRetro={handleRecordRetro}
+                />
+              )}
+            </div>
+
+            {activeView === 'council' && activeCouncil && activeCouncil.status !== 'accepted' && activeCouncil.status !== 'killed' && (
+              <div className="steer-dock no-print">
+                {steerPiiState && steerPiiState.councilId === activeCouncil.id && steerPiiState.message === steerText.trim() && (
+                  <div role="alert" style={{ maxWidth: 820, margin: '0 auto 8px', padding: '8px 12px', borderRadius: 8, background: 'var(--warn-bg)', border: '1px solid var(--warn)', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                    <span>
+                      <strong>Secret/PII Guard:</strong> {steerPiiState.matches.map((m) => `${m.label} (${m.preview})`).join(', ')}
+                    </span>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          const clean = redactSensitiveData(steerPiiState.message).redacted;
+                          setSteerText(clean);
+                          setSteerPiiState(null);
+                          void submitSteer(clean);
+                        }}
+                      >
+                        Redact &amp; Steer
+                      </button>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => void submitSteer(steerPiiState.message, true)}>
+                        Send Anyway
+                      </button>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSteerPiiState(null)}>
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <form className="steer-form" onSubmit={(e) => void handleSteer(e)}>
+                  <input
+                    value={steerText}
+                    onChange={(e) => { setSteerText(e.target.value); setSteerPiiState(null); }}
+                    placeholder="Steer the council, add a constraint, or ask for a revision..."
+                  />
+                  <button type="submit" className="btn btn-primary btn-sm" disabled={!steerText.trim()}>
+                    <Send size={13} />
+                    Steer
+                  </button>
+                </form>
+              </div>
+            )}
+          </div>
+
+          {activeView === 'council' && activeCouncil && inspectorOpen && (
+            <InspectorDrawer
+              council={activeCouncil}
+              projects={projects}
+              onMoveProject={handleMoveProject}
+              onRunRubricJudge={handleRunRubricJudge}
+              runningRubricJudge={Boolean(runningRubricIds[activeCouncil.id])}
+              onClose={() => setInspectorOpen(false)}
+            />
+          )}
+        </div>
+      </main>
+
+      <CommandPalette
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        councils={councils}
+        projects={projects}
+        theme={theme}
+        onSelectCouncil={(id) => { setSelectedId(id); setSelectedDraftIdx(null); setActiveView('council'); setSubTab('canvas'); }}
+        onSelectProject={setActiveProjectId}
+        onNewCouncil={() => setActiveView('composer')}
+        onOpenAnalytics={() => setActiveView('analytics')}
+        onOpenSettings={() => setActiveView('settings')}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+      />
+      <AdminAccessModal open={accessOpen && user.isAdmin} onClose={() => setAccessOpen(false)} authHeaders={authHeaders} currentUserEmail={user.email} />
+      {activeCouncil && shareModal && shareModal.councilId === activeCouncil.id && (
+        <ShareExportModal open mode={shareModal.mode} council={activeCouncil} authHeaders={authHeaders}
+          conflict={shareModal.conflict} onCreateNewDocCopy={() => handleExportGoogleDoc('create_new', shareModal.councilId)} onClose={() => setShareModal(null)} />
+      )}
+    </div>
+  );
+}

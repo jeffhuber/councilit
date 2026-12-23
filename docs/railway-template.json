@@ -1,0 +1,127 @@
+{
+  "name": "Council It",
+  "description": "Sovereign multi-agent deliberation hub with Blind Round 1 sealing, deterministic Quorate decision gates, Streamable HTTP MCP, and an optional local runner.",
+  "repository": "https://github.com/jeffhuber/councilit",
+  "tags": ["ai", "mcp", "multi-agent", "postgres", "typescript", "self-hosted"],
+  "services": {
+    "Postgres": {
+      "name": "Postgres",
+      "icon": "https://devicons.railway.app/i/postgresql.svg",
+      "source": {
+        "image": "ghcr.io/railwayapp-templates/postgres-ssl:16"
+      },
+      "volumes": [
+        {
+          "mountPath": "/var/lib/postgresql/data"
+        }
+      ],
+      "variables": {
+        "POSTGRES_DB": {
+          "defaultValue": "councilit"
+        },
+        "POSTGRES_USER": {
+          "defaultValue": "postgres"
+        },
+        "POSTGRES_PASSWORD": {
+          "defaultValue": "${{secret(32)}}"
+        },
+        "PGDATA": {
+          "defaultValue": "/var/lib/postgresql/data/pgdata"
+        },
+        "DATABASE_URL": {
+          "defaultValue": "postgresql://${{POSTGRES_USER}}:${{POSTGRES_PASSWORD}}@${{RAILWAY_PRIVATE_DOMAIN}}:5432/${{POSTGRES_DB}}"
+        }
+      }
+    },
+    "councilit-hub": {
+      "name": "councilit-hub",
+      "source": {
+        "repo": "https://github.com/jeffhuber/councilit",
+        "branch": "main"
+      },
+      "build": {
+        "builder": "DOCKERFILE",
+        "dockerfilePath": "Dockerfile"
+      },
+      "deploy": {
+        "healthcheckPath": "/health",
+        "healthcheckTimeout": 60,
+        "restartPolicyType": "ON_FAILURE",
+        "restartPolicyMaxRetries": 5
+      },
+      "networking": {
+        "serviceDomains": {
+          "public": {
+            "port": 8787
+          }
+        }
+      },
+      "variables": {
+        "NODE_ENV": {
+          "defaultValue": "production",
+          "description": "Runs the Hub in production mode (strict CSRF, secure cookies, non-placeholder secret checks)."
+        },
+        "PORT": {
+          "defaultValue": "8787",
+          "description": "HTTP port exposed by the Council It Hub container."
+        },
+        "DATABASE_URL": {
+          "defaultValue": "${{Postgres.DATABASE_URL}}",
+          "description": "Connection string wired automatically from the sibling Postgres service."
+        },
+        "PUBLIC_BASE_URL": {
+          "defaultValue": "https://${{RAILWAY_PUBLIC_DOMAIN}}",
+          "description": "Canonical public HTTPS origin for War Room links, Magic Links, and OAuth callbacks."
+        },
+        "COUNCIL_MASTER_SECRET": {
+          "defaultValue": "${{secret(32)}}",
+          "description": "Auto-generated HKDF root secret. Copy this value into the first-run Owner Bootstrap Wizard at https://<your-domain>/ to claim Hub ownership."
+        },
+        "AI_GATEWAY_API_KEY": {
+          "isOptional": true,
+          "description": "Optional single-key Vercel AI Gateway token to power Claude, OpenAI, and Gemini hosted seats with one key."
+        },
+        "OPENROUTER_API_KEY": {
+          "isOptional": true,
+          "description": "Optional single-key OpenRouter API key (used when direct provider keys and AI_GATEWAY_API_KEY are unset)."
+        },
+        "ANTHROPIC_API_KEY": {
+          "isOptional": true,
+          "description": "Optional direct Anthropic API key (takes precedence over gateway keys for Anthropic seats)."
+        },
+        "OPENAI_API_KEY": {
+          "isOptional": true,
+          "description": "Optional direct OpenAI API key (takes precedence over gateway keys for OpenAI seats)."
+        },
+        "GEMINI_API_KEY": {
+          "isOptional": true,
+          "description": "Optional direct Google Gemini API key (takes precedence over gateway keys for Gemini seats)."
+        },
+        "RESEND_API_KEY": {
+          "isOptional": true,
+          "description": "Optional Resend API key to enable passwordless Email Magic Link sign-in and email notifications."
+        },
+        "MAIL_FROM_ADDRESS": {
+          "isOptional": true,
+          "description": "Optional default sender address (e.g. 'Council It <login@yourdomain.com>') for Resend emails. Leave unset to use the Hub default."
+        },
+        "MAGIC_LINK_FROM_ADDRESS": {
+          "isOptional": true,
+          "description": "Optional sender override specifically for Email Magic Link sign-in messages (requires RESEND_API_KEY). Leave unset to fall back to MAIL_FROM_ADDRESS."
+        },
+        "GOOGLE_OAUTH_CLIENT_ID": {
+          "isOptional": true,
+          "description": "Optional Google OAuth 2.0 Web Client ID for 1-click Google Sign-In."
+        },
+        "GOOGLE_OAUTH_CLIENT_SECRET": {
+          "isOptional": true,
+          "description": "Optional Google OAuth 2.0 Web Client Secret for 1-click Google Sign-In."
+        },
+        "COUNCIL_OWNER_EMAILS": {
+          "isOptional": true,
+          "description": "Optional comma-separated owner email(s). Leave unset to use the interactive first-run Owner Bootstrap Wizard."
+        }
+      }
+    }
+  }
+}
