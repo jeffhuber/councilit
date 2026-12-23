@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { HostedProviderSource, ModelCatalogEntry, ModelVendor, WorkspaceId } from '@councilit/shared';
-import { Check, Copy, Cpu, FileText, KeyRound, Mail, Play, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { Bell, Check, Copy, Cpu, FileText, KeyRound, Mail, Play, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { PROVIDER_SOURCE_LABELS } from './BootstrapWizard';
 import { WORKSPACE_LABELS } from './Sidebar';
 
@@ -42,6 +42,11 @@ const ROW: React.CSSProperties = { display: 'flex', justifyContent: 'space-betwe
 const H2: React.CSSProperties = { fontFamily: 'var(--font-serif)', fontSize: 18, fontWeight: 600, margin: 0 };
 const MONO: React.CSSProperties = { fontFamily: 'var(--font-mono)', fontSize: 12 };
 const fmtTs = (iso?: string | null) => (!iso ? 'Never' : Number.isNaN(Date.parse(iso)) ? iso : new Date(iso).toLocaleString());
+const urlB64ToBytes = (b64: string): Uint8Array<ArrayBuffer> => {
+  const raw = atob((b64 + '='.repeat((4 - (b64.length % 4)) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
+};
+const bufToB64Url = (buf: ArrayBuffer | null): string => (buf ? btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '');
 
 export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled, onOpenAccess, onModelsUpdated }: Props) {
   const [data, setData] = useState<SettingsData | null>(null);
@@ -58,6 +63,10 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
   const [copied, setCopied] = useState(false);
   const [copiedAlias, setCopiedAlias] = useState<string | null>(null);
   const [intErr, setIntErr] = useState<string | null>(null);
+  const [pushCfg, setPushCfg] = useState<{ configured: boolean; vapidPublicKey: string | null } | null>(null);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushErr, setPushErr] = useState<string | null>(null);
+  const pushSupported = typeof window !== 'undefined' && 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window;
 
   const seqRef = useRef(0), wsRef = useRef(workspace), headersRef = useRef(authHeaders);
   wsRef.current = workspace; headersRef.current = authHeaders;
@@ -81,11 +90,38 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
   }, [workspace, authToken]);
 
   useEffect(() => {
-    setData(null); setSmokeResults(null); setSmokeErr(null); setModelsNote(null); setPairCode(null); setPairErr(null); setCopied(false); setCopiedAlias(null); setIntErr(null); setBusy({});
-    const ac = new AbortController();
-    void loadSettings(ac.signal);
+    setData(null); setSmokeResults(null); setSmokeErr(null); setModelsNote(null); setPairCode(null); setPairErr(null); setCopied(false); setCopiedAlias(null); setIntErr(null); setPushErr(null); setBusy({});
+    const ac = new AbortController(); void loadSettings(ac.signal);
+    void (async () => {
+      let cfg: { configured: boolean; vapidPublicKey: string | null; subscribedEndpoints?: string[] } | null = null;
+      try { const r = await fetch(`/api/push/config?workspaceId=${encodeURIComponent(workspace)}`, { headers: headersRef.current, credentials: 'include', signal: ac.signal }); if (r.ok && !ac.signal.aborted) { cfg = (await r.json()) as { configured: boolean; vapidPublicKey: string | null; subscribedEndpoints?: string[] }; setPushCfg(cfg); } } catch { /* ignore */ }
+      if (pushSupported) { const reg = await navigator.serviceWorker.getRegistration().catch(() => undefined); const sub = reg ? await reg.pushManager.getSubscription().catch(() => null) : null; if (!ac.signal.aborted) setPushEnabled(Boolean(sub && cfg?.subscribedEndpoints?.includes(sub.endpoint))); }
+    })();
     return () => ac.abort();
-  }, [loadSettings]);
+  }, [loadSettings, pushSupported]);
+
+  const togglePush = async () => {
+    if (!pushSupported || !pushCfg?.configured || !pushCfg.vapidPublicKey) return;
+    const reqWs = workspace; setPushErr(null); setBusy((p) => ({ ...p, push: true }));
+    try {
+      if (!await navigator.serviceWorker.getRegistration()) await navigator.serviceWorker.register('/sw.js');
+      const reg = await navigator.serviceWorker.ready;
+      if (pushEnabled) {
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) { await fetch('/api/push/subscriptions', { method: 'DELETE', headers: headersRef.current, credentials: 'include', body: JSON.stringify({ endpoint: sub.endpoint }) }); await sub.unsubscribe(); }
+        if (wsRef.current === reqWs) setPushEnabled(false);
+      } else {
+        if (await Notification.requestPermission() !== 'granted') { if (wsRef.current === reqWs) setPushErr('Notification permission was denied.'); return; }
+        const sub = (await reg.pushManager.getSubscription()) ?? await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToBytes(pushCfg.vapidPublicKey) });
+        const keys = sub.toJSON().keys;
+        const res = await fetch('/api/push/subscriptions', { method: 'POST', headers: headersRef.current, credentials: 'include', body: JSON.stringify({ workspaceId: reqWs, endpoint: sub.endpoint, keys: { p256dh: keys?.p256dh ?? bufToB64Url(sub.getKey('p256dh')), auth: keys?.auth ?? bufToB64Url(sub.getKey('auth')) } }) });
+        if (wsRef.current !== reqWs) return;
+        if (!res.ok) { const e = (await res.json().catch(() => ({}))) as { error?: string }; setPushErr(e.error ?? `Push registration failed (HTTP ${res.status}).`); return; }
+        setPushEnabled(true);
+      }
+    } catch (err) { if (wsRef.current === reqWs) setPushErr(err instanceof Error ? err.message : 'Unable to update push notifications.'); }
+    finally { if (wsRef.current === reqWs) setBusy((p) => ({ ...p, push: false })); }
+  };
 
   const runAction = async <T,>(
     key: string, url: string, method: 'POST' | 'PUT' | 'DELETE', payload: unknown,
@@ -313,6 +349,17 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
           </div>
         </div>
         {intErr && <div style={{ fontSize: 12.5, color: 'var(--warn)' }}>{intErr}</div>}
+        <div className="card-subtle" style={ROW}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <Bell size={14} style={{ color: 'var(--muted)' }} /><strong style={{ fontSize: 13.5 }}>Push Notifications</strong>
+              <span className={`pill ${pushEnabled && pushCfg?.configured ? 'pill-ok' : ''}`}>{!pushSupported ? 'Unsupported' : !pushCfg?.configured ? 'Unconfigured' : pushEnabled ? 'Enabled' : 'Off'}</span>
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{pushCfg?.configured ? `Notify this device when ${WORKSPACE_LABELS[workspace]} councils need attention.` : 'Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the Hub to enable Web Push.'}</div>
+          </div>
+          {pushSupported && pushCfg?.configured && <button type="button" className={`btn btn-sm ${pushEnabled ? '' : 'btn-primary'}`} disabled={busy.push} onClick={() => void togglePush()}>{busy.push ? 'Updating...' : pushEnabled ? 'Disable' : 'Enable'}</button>}
+        </div>
+        {pushErr && <div style={{ fontSize: 12.5, color: 'var(--warn)' }}>{pushErr}</div>}
       </section>
 
       <section className="card" style={COL}>

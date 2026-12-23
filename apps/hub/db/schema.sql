@@ -355,6 +355,17 @@ CREATE TABLE IF NOT EXISTS email_intake_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_email_intake_council ON email_intake_jobs (council_id, status);
 
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+  id TEXT PRIMARY KEY,
+  user_email TEXT NOT NULL,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  endpoint TEXT NOT NULL UNIQUE,
+  p256dh TEXT NOT NULL,
+  auth_secret TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_push_subscriptions_workspace ON push_subscriptions (workspace_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version TEXT PRIMARY KEY,
   description TEXT NOT NULL,
@@ -391,4 +402,8 @@ ON CONFLICT (version) DO NOTHING;
 
 INSERT INTO schema_migrations (version, description)
 VALUES ('011_m6_bootstrap_magic_links', 'Milestone 6 first-run owner bootstrap state, email magic links, and session auth_method')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('012_m8_web_push', 'Milestone 8a Web Push subscriptions for ambient council notifications')
 ON CONFLICT (version) DO NOTHING;

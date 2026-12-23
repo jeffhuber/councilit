@@ -5,7 +5,7 @@ import { Pool } from 'pg';
 import { ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
-export const CURRENT_SCHEMA_VERSION = '011_m6_bootstrap_magic_links';
+export const CURRENT_SCHEMA_VERSION = '012_m8_web_push';
 
 export async function applyProjectDefaults(
   store: CouncilStore,
@@ -142,6 +142,9 @@ export interface EmailIntakeJobRecord {
   senderEmail: string; recipientAlias: string; replySubject: string; inReplyTo: string | null;
   status: EmailIntakeJobStatus; error: string | null; createdAt: string; sentAt: string | null;
 }
+export interface PushSubscriptionRecord {
+  id: string; userEmail: string; workspaceId: WorkspaceId; endpoint: string; p256dh: string; authSecret: string; createdAt: string;
+}
 
 export interface CouncilStore {
   init(): Promise<void>;
@@ -225,6 +228,9 @@ export interface CouncilStore {
   deleteUnattachedEmailIntakeJob(jobId: string): Promise<void>;
   claimEmailIntakeJobForCouncil(councilId: string): Promise<EmailIntakeJobRecord | null>;
   markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error?: string | null): Promise<void>;
+  savePushSubscription(record: PushSubscriptionRecord): Promise<boolean>;
+  deletePushSubscription(endpoint: string, userEmail?: string): Promise<boolean>;
+  listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]>;
 }
 
 function hydrateCouncil(council: Council): Council {
@@ -255,6 +261,7 @@ export class MemoryCouncilStore implements CouncilStore {
   private workspaceGoogleAccounts = new Map<WorkspaceId, string | null>();
   private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
   private magicLinkTokens = new Map<string, MagicLinkTokenRecord>();
+  private pushSubscriptions = new Map<string, PushSubscriptionRecord>();
   private bootstrapState: HubBootstrapStateRecord | null = null;
 
   async init(): Promise<void> {}
@@ -652,6 +659,19 @@ export class MemoryCouncilStore implements CouncilStore {
   async markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error: string | null = null): Promise<void> {
     const j = this.emailIntakeJobs.get(jobId);
     if (j) { j.status = status; j.error = error; if (status === 'sent') j.sentAt = new Date().toISOString(); }
+  }
+  async savePushSubscription(r: PushSubscriptionRecord): Promise<boolean> {
+    const email = r.userEmail.trim().toLowerCase(), prev = this.pushSubscriptions.get(r.endpoint);
+    if (prev && prev.userEmail !== email) return false;
+    this.pushSubscriptions.set(r.endpoint, { ...r, userEmail: email }); return true;
+  }
+  async deletePushSubscription(endpoint: string, userEmail?: string): Promise<boolean> {
+    const existing = this.pushSubscriptions.get(endpoint);
+    if (!existing || (userEmail && existing.userEmail !== userEmail.trim().toLowerCase())) return false;
+    return this.pushSubscriptions.delete(endpoint);
+  }
+  async listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> {
+    return Array.from(this.pushSubscriptions.values()).filter((s) => s.workspaceId === workspaceId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((s) => ({ ...s }));
   }
 }
 
@@ -1564,5 +1584,17 @@ export class PostgresCouncilStore implements CouncilStore {
   }
   async markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error: string | null = null): Promise<void> {
     await this.pool.query(`UPDATE email_intake_jobs SET status = $2, error = $3, sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END WHERE id = $1`, [jobId, status, error]);
+  }
+  async savePushSubscription(r: PushSubscriptionRecord): Promise<boolean> {
+    const res = await this.pool.query(`INSERT INTO push_subscriptions (id, user_email, workspace_id, endpoint, p256dh, auth_secret, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (endpoint) DO UPDATE SET workspace_id = EXCLUDED.workspace_id, p256dh = EXCLUDED.p256dh, auth_secret = EXCLUDED.auth_secret WHERE LOWER(push_subscriptions.user_email) = LOWER(EXCLUDED.user_email) RETURNING id`, [r.id, r.userEmail.trim().toLowerCase(), r.workspaceId, r.endpoint, r.p256dh, r.authSecret, r.createdAt]);
+    return (res.rowCount ?? 0) > 0;
+  }
+  async deletePushSubscription(endpoint: string, userEmail?: string): Promise<boolean> {
+    const res = userEmail ? await this.pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1 AND LOWER(user_email) = LOWER($2)', [endpoint, userEmail.trim()]) : await this.pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+    return (res.rowCount ?? 0) > 0;
+  }
+  async listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> {
+    const res = await this.pool.query('SELECT id, user_email, workspace_id, endpoint, p256dh, auth_secret, created_at FROM push_subscriptions WHERE workspace_id = $1 ORDER BY created_at DESC', [workspaceId]);
+    return res.rows.map((r) => ({ id: String(r.id), userEmail: String(r.user_email), workspaceId: r.workspace_id as WorkspaceId, endpoint: String(r.endpoint), p256dh: String(r.p256dh), authSecret: String(r.auth_secret), createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at) }));
   }
 }

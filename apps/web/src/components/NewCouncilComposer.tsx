@@ -10,7 +10,7 @@ import type {
   WorkspaceId,
 } from '@councilit/shared';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
-import { AlertTriangle, ArrowRight, ChevronDown, ChevronUp, Cpu, FileCode2, Globe, Link2, Paperclip, ShieldCheck, Sparkles, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ChevronDown, ChevronUp, Cpu, FileCode2, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
 
 export type HostedProviderSource = 'direct' | 'vercel_ai_gateway' | 'openrouter' | 'none';
 
@@ -412,6 +412,64 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing'>('idle');
+  const voiceStopRef = useRef<(() => void) | null>(null), voiceStartingRef = useRef(false), unmountedRef = useRef(false), dataClassRef = useRef<DataClass>(dataClass), presetRef = useRef<SeatPreset>(preset);
+  dataClassRef.current = dataClass; presetRef.current = preset;
+  const voiceBlocked = () => dataClassRef.current === 'confidential' || presetRef.current === 'offline_ollama';
+  useEffect(() => { unmountedRef.current = false; return () => { unmountedRef.current = true; voiceStopRef.current?.(); }; }, []);
+  useEffect(() => { if (voiceBlocked() && voiceState === 'listening') voiceStopRef.current?.(); }, [dataClass, preset, voiceState]);
+  const appendVoiceText = (text: string) => { const clean = text.trim(); if (!clean) return; setProblem((prev) => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean)); invalidateScan(); };
+  const handleVoiceToggle = async () => {
+    if (voiceState === 'transcribing') return;
+    if (voiceState === 'listening') { voiceStopRef.current?.(); return; }
+    setErrorMsg(null);
+    if (dataClassRef.current === 'confidential') { setErrorMsg('Voice dictation is disabled for confidential councils.'); return; }
+    if (presetRef.current === 'offline_ollama') { setErrorMsg('Voice dictation is disabled in 100% offline local mode.'); return; }
+    type SpeechRec = { lang: string; continuous: boolean; interimResults: boolean; onresult: ((e: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null; onerror: ((e: { error?: string }) => void) | null; onend: (() => void) | null; start: () => void; stop: () => void };
+    const win = window as unknown as { SpeechRecognition?: new () => SpeechRec; webkitSpeechRecognition?: new () => SpeechRec };
+    const SpeechCtor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (SpeechCtor) {
+      const rec = new SpeechCtor(); rec.lang = navigator.language || 'en-US'; rec.continuous = true; rec.interimResults = false;
+      rec.onresult = (e) => { if (voiceBlocked()) return; let s = ''; for (let i = e.resultIndex; i < e.results.length; i += 1) if (e.results[i]?.isFinal) s += `${e.results[i][0]?.transcript ?? ''} `; appendVoiceText(s); };
+      rec.onerror = (e) => { if (!unmountedRef.current && e.error !== 'aborted') setErrorMsg(`Voice input error: ${e.error ?? 'unavailable'}`); };
+      rec.onend = () => { voiceStopRef.current = null; if (!unmountedRef.current) setVoiceState('idle'); };
+      voiceStopRef.current = () => { try { rec.stop(); } catch { /* ignore */ } };
+      setVoiceState('listening');
+      try { rec.start(); } catch { voiceStopRef.current = null; setVoiceState('idle'); setErrorMsg('Unable to start browser speech recognition.'); }
+      return;
+    }
+    if (presetRef.current !== 'hosted_cloud') { setErrorMsg('Cloud Whisper fallback requires Fast Cloud API preset (or a browser with SpeechRecognition).'); return; }
+    if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) { setErrorMsg('Voice input is not supported in this browser.'); return; }
+    if (voiceStartingRef.current) return;
+    voiceStartingRef.current = true;
+    let stream: MediaStream | null = null;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (unmountedRef.current || voiceBlocked() || presetRef.current !== 'hosted_cloud') { stream.getTracks().forEach((t) => t.stop()); return; }
+      const activeStream = stream;
+      const mimeType = ['audio/webm', 'audio/mp4', 'audio/ogg', 'audio/wav'].find((m) => MediaRecorder.isTypeSupported(m)) ?? 'audio/webm';
+      const recorder = new MediaRecorder(activeStream, MediaRecorder.isTypeSupported(mimeType) ? { mimeType } : undefined), chunks: Blob[] = [];
+      recorder.ondataavailable = (ev) => { if (ev.data.size > 0) chunks.push(ev.data); };
+      recorder.onstop = async () => {
+        activeStream.getTracks().forEach((t) => t.stop()); voiceStopRef.current = null;
+        if (unmountedRef.current) return;
+        if (voiceBlocked() || presetRef.current !== 'hosted_cloud') { setVoiceState('idle'); setErrorMsg('Cloud voice transcription is disabled for confidential or non-cloud councils.'); return; }
+        const blob = new Blob(chunks, { type: (recorder.mimeType || mimeType).split(';')[0] });
+        if (blob.size === 0 || blob.size > 6 * 1024 * 1024) { setVoiceState('idle'); if (blob.size > 6 * 1024 * 1024) setErrorMsg('Voice recording exceeds the 6 MB limit.'); return; }
+        setVoiceState('transcribing');
+        try {
+          const res = await fetch('/api/attachments/transcribe-audio', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json', ...(ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {}) }, body: JSON.stringify({ mimeType: blob.type || mimeType, contentBase64: await readFileAsBase64(blob), dataClass: dataClassRef.current }) });
+          const body = (await res.json().catch(() => ({}))) as { transcript?: string; error?: string };
+          if (!res.ok) throw new Error(body.error ?? `Voice transcription failed (HTTP ${res.status}).`);
+          if (body.transcript) appendVoiceText(body.transcript);
+        } catch (err) { if (!unmountedRef.current) setErrorMsg(err instanceof Error ? err.message : 'Voice transcription failed.'); }
+        finally { if (!unmountedRef.current) setVoiceState('idle'); }
+      };
+      voiceStopRef.current = () => { if (recorder.state !== 'inactive') recorder.stop(); };
+      setVoiceState('listening'); recorder.start(); stream = null;
+    } catch { stream?.getTracks().forEach((t) => t.stop()); voiceStopRef.current = null; setVoiceState('idle'); setErrorMsg('Microphone permission denied or unavailable.'); }
+    finally { voiceStartingRef.current = false; }
+  };
 
   const appendAttachments = (items: PendingAttachment[]): string | null => {
     const prev = attachmentsRef.current;
@@ -540,7 +598,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     cText: string,
     options: { skipClientScan?: boolean; acknowledgmentHash?: string | null; overrideProjectId?: string | null } = {},
   ) => {
-    if (submitting || fetchingUrlRef.current || fetchingUrl || preparingFiles > 0) return;
+    if (submitting || fetchingUrlRef.current || fetchingUrl || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle' || voiceStartingRef.current) return;
     if (!t.trim() || p.trim().length < 5) {
       setErrorMsg('Add a short title and at least a sentence describing the decision.');
       return;
@@ -659,12 +717,12 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
           value={title}
           onChange={(e) => { setTitle(e.target.value); invalidateScan(); }}
         />
-        <textarea
-          className="composer-problem-input"
-          placeholder="Share the context, options on the table, and what a great outcome looks like..."
-          value={problem}
-          onChange={(e) => { setProblem(e.target.value); invalidateScan(); }}
-        />
+        <div style={{ position: 'relative' }}>
+          <textarea className="composer-problem-input" placeholder="Share the context, options on the table, and what a great outcome looks like..." value={problem} onChange={(e) => { setProblem(e.target.value); invalidateScan(); }} style={{ width: '100%', paddingRight: 96 }} />
+          <button type="button" className={`btn btn-sm ${voiceState === 'listening' ? 'btn-primary' : 'btn-ghost'}`} disabled={voiceState === 'transcribing'} aria-label={voiceState === 'listening' ? 'Stop voice input' : 'Start voice input'} title={voiceState === 'listening' ? 'Stop voice input' : '1-tap voice dictation'} onClick={() => void handleVoiceToggle()} style={{ position: 'absolute', top: 6, right: 6 }}>
+            {voiceState === 'listening' ? <Square size={12} /> : <Mic size={13} />} {voiceState === 'listening' ? 'Stop' : voiceState === 'transcribing' ? 'Transcribing...' : 'Voice'}
+          </button>
+        </div>
 
         <div
           className={`attach-dropzone ${dragOver ? 'drag-over' : ''}`}
@@ -854,8 +912,8 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
                 $0 local inference · Zero cloud LLM APIs
               </span>
             )}
-            <button type="submit" className="btn btn-primary" disabled={submitting || preparingFiles > 0 || extractingVideo > 0}>
-              {extractingVideo > 0 ? 'Extracting video frames...' : preparingFiles > 0 ? 'Preparing files...' : submitting ? 'Convening Council...' : 'Convene Council'}
+            <button type="submit" className="btn btn-primary" disabled={submitting || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle'}>
+              {voiceState !== 'idle' ? (voiceState === 'listening' ? 'Stop voice to convene' : 'Transcribing voice...') : extractingVideo > 0 ? 'Extracting video frames...' : preparingFiles > 0 ? 'Preparing files...' : submitting ? 'Convening Council...' : 'Convene Council'}
               <ArrowRight size={14} />
             </button>
           </div>
