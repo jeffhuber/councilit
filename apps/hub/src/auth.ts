@@ -175,6 +175,38 @@ function suggestVendorForCallback(redirectUri: string): string {
   return 'custom';
 }
 
+const KNOWN_OAUTH_CALLBACK_HOSTS = ['claude.ai', 'chatgpt.com', 'gemini.google.com', 'aistudio.google.com'];
+const OAUTH_MAX_REDIRECT_URIS = 10;
+const OAUTH_MAX_REDIRECT_URI_LENGTH = 2048;
+const OAUTH_MAX_CLIENT_NAME_LENGTH = 64;
+const OAUTH_REGISTER_WINDOW_MS = 10 * 60 * 1000;
+const OAUTH_REGISTER_MAX_PER_IP = 20;
+const OAUTH_REGISTER_MAX_TRACKED_IPS = 5000;
+
+function isLoopbackHostname(host: string): boolean {
+  return host === 'localhost' || host === '127.0.0.1';
+}
+
+export function isAllowedOAuthRedirectUri(raw: unknown): raw is string {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > OAUTH_MAX_REDIRECT_URI_LENGTH) return false;
+  if (/[\u0000-\u0020\u007f]/.test(raw)) return false;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (url.username || url.password || url.hash || raw.includes('#')) return false;
+  if (url.protocol === 'https:') return Boolean(url.hostname);
+  return url.protocol === 'http:' && isLoopbackHostname(url.hostname.toLowerCase());
+}
+
+function sanitizeOAuthClientName(raw: unknown): string {
+  if (typeof raw !== 'string') return 'MCP Client';
+  const clean = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, OAUTH_MAX_CLIENT_NAME_LENGTH);
+  return clean || 'MCP Client';
+}
+
 export function hashToken(raw: string): string {
   return createHash('sha256').update(raw).digest('hex');
 }
@@ -191,6 +223,8 @@ export class HubAuthService {
   private readonly allowedPublicHosts: Set<string>;
   private readonly isLocalDevHub: boolean;
   private readonly fetchImpl: typeof fetch;
+  private readonly trustedOAuthCallbackHosts: Set<string>;
+  private readonly oauthRegisterAttempts = new Map<string, number[]>();
   private readonly onSessionRevoked?: (sessionId: string) => void;
 
   constructor(
@@ -223,6 +257,10 @@ export class HubAuthService {
         : Object.keys(this.userWorkspaces).length > 0 || Boolean((process.env.COUNCIL_OWNER_EMAILS ?? '').trim() || (process.env.COUNCIL_USER_WORKSPACES ?? '').trim() || (googleOptions?.angelEmail ?? process.env.ANGEL_EMAIL ?? '').trim());
     this.allowedPublicHosts = buildAllowedPublicHosts(publicBaseUrl, googleOptions?.allowedPublicHosts);
     this.fetchImpl = googleOptions?.fetchImpl ?? fetch;
+    this.trustedOAuthCallbackHosts = new Set([
+      ...KNOWN_OAUTH_CALLBACK_HOSTS,
+      ...(process.env.COUNCIL_OAUTH_TRUSTED_REDIRECT_HOSTS ?? '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean),
+    ]);
     this.onSessionRevoked = googleOptions?.onSessionRevoked;
   }
 
@@ -764,6 +802,32 @@ export class HubAuthService {
     });
   }
 
+  isTrustedOAuthRedirectUri(redirectUri: string): boolean {
+    try {
+      const host = new URL(redirectUri).hostname.toLowerCase();
+      return isLoopbackHostname(host) || this.trustedOAuthCallbackHosts.has(host);
+    } catch {
+      return false;
+    }
+  }
+
+  private allowOAuthRegisterAttempt(clientIp: string): boolean {
+    const cutoff = Date.now() - OAUTH_REGISTER_WINDOW_MS;
+    if (this.oauthRegisterAttempts.size >= OAUTH_REGISTER_MAX_TRACKED_IPS) {
+      for (const [ip, list] of this.oauthRegisterAttempts.entries()) {
+        const fresh = list.filter((ts) => ts > cutoff);
+        if (fresh.length === 0) this.oauthRegisterAttempts.delete(ip);
+        else this.oauthRegisterAttempts.set(ip, fresh);
+      }
+      if (!this.oauthRegisterAttempts.has(clientIp) && this.oauthRegisterAttempts.size >= OAUTH_REGISTER_MAX_TRACKED_IPS) return false;
+    }
+    const recent = (this.oauthRegisterAttempts.get(clientIp) ?? []).filter((ts) => ts > cutoff);
+    if (recent.length >= OAUTH_REGISTER_MAX_PER_IP) return false;
+    recent.push(Date.now());
+    this.oauthRegisterAttempts.set(clientIp, recent);
+    return true;
+  }
+
   mountOAuthRoutes(app: Express): void {
     // RFC 9728 Protected Resource Metadata (required by MCP OAuth 2.1 clients)
     app.get('/.well-known/oauth-protected-resource', (_req: Request, res: Response) => {
@@ -804,17 +868,28 @@ export class HubAuthService {
 
     // RFC 7591 Dynamic Client Registration (for Claude, ChatGPT, Devin, Antigravity)
     app.post('/oauth/register', async (req: Request, res: Response) => {
+      if (!this.allowOAuthRegisterAttempt(req.ip || req.socket.remoteAddress || 'unknown')) {
+        res.status(429).json({ error: 'rate_limited' });
+        return;
+      }
       const body = req.body ?? {};
-      const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+      const redirectUris: unknown[] = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
       if (redirectUris.length === 0) {
         res.status(400).json({ error: 'invalid_client_metadata', error_description: 'redirect_uris required' });
+        return;
+      }
+      if (redirectUris.length > OAUTH_MAX_REDIRECT_URIS || !redirectUris.every(isAllowedOAuthRedirectUri)) {
+        res.status(400).json({
+          error: 'invalid_redirect_uri',
+          error_description: 'redirect_uris must be https:// (or http://127.0.0.1 / http://localhost) URIs without credentials, whitespace, or fragments',
+        });
         return;
       }
       const clientId = `ci_client_${randomUUID().slice(0, 12)}`;
       const client: OAuthClientRecord = {
         clientId,
-        clientName: typeof body.client_name === 'string' ? body.client_name : 'MCP Client',
-        redirectUris,
+        clientName: sanitizeOAuthClientName(body.client_name),
+        redirectUris: redirectUris as string[],
       };
       await this.store.saveOAuthClient(client);
       res.status(201).json({
@@ -832,10 +907,12 @@ export class HubAuthService {
       const state = String(req.query.state ?? '');
       const codeChallenge = String(req.query.code_challenge ?? '');
       const client = await this.store.findOAuthClient(clientId);
-      if (!client || !client.redirectUris.includes(redirectUri)) {
+      if (!client || !client.redirectUris.includes(redirectUri) || !isAllowedOAuthRedirectUri(redirectUri)) {
         res.status(400).send('Unknown client_id or unauthorized redirect_uri.');
         return;
       }
+      const callbackHost = new URL(redirectUri).host;
+      const trustedCallback = this.isTrustedOAuthRedirectUri(redirectUri);
       const session = await this.authenticateSession(req);
       const adminSession = session?.isAdmin ? session : null;
       // Never expose private workspace names on unauthenticated GET /oauth/authorize.
@@ -881,6 +958,8 @@ export class HubAuthService {
       res.type('html').send(`<!doctype html>
 <html><body style="font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:48px auto;padding:20px;color:#0f172a;">
   <h2 style="margin-bottom:8px;">Authorize ${escapeHtml(client.clientName)} on Council It</h2>
+  <p style="font-size:15px;margin:4px 0 12px;">Tokens will be sent to <strong><code>${escapeHtml(callbackHost)}</code></strong></p>
+  ${trustedCallback ? '' : `<p data-oauth-warning="untrusted-callback" style="color:#991b1b;background:#fef2f2;border:1px solid #fecaca;border-radius:8px;padding:10px 12px;font-size:13px;"><strong>Warning:</strong> <code>${escapeHtml(callbackHost)}</code> is not a known MCP client callback host. The client name is self-reported and may be fake. Only approve if you control or trust this host.</p>`}
   ${authStatusHtml}
   ${googleButtonHtml}
   <div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:12px 0 16px;font-size:13px;line-height:1.5;">
@@ -907,13 +986,17 @@ export class HubAuthService {
         ${workspaceChoices.map((ws) => `<option value="${escapeHtml(ws)}">${escapeHtml(ws)}</option>`).join('')}
       </select>
     </label>
+    <label style="display:block;margin:0 0 12px;font-size:13px;">
+      <input type="checkbox" name="grant_owner" value="on"${trustedCallback ? ' checked' : ''} />
+      Grant owner control (start, steer &amp; accept councils; without it the seat must already be named in a council to read or post)
+    </label>
     ${keyInputHtml}
   </form>
 </body></html>`);
     });
 
     app.post('/oauth/authorize', async (req: Request, res: Response) => {
-      const { client_id, redirect_uri, state, code_challenge, seat_id, vendor, workspace_id, owner_key, csrf_token } = req.body ?? {};
+      const { client_id, redirect_uri, state, code_challenge, seat_id, vendor, workspace_id, owner_key, csrf_token, grant_owner } = req.body ?? {};
       const keyValid = typeof owner_key === 'string' && this.matchesOwnerAdminKey(owner_key);
       const session = keyValid ? null : await this.authenticateSession(req);
       // Only global admin key or admin Google session may mint persistent MCP OAuth Bearer tokens.
@@ -939,7 +1022,7 @@ export class HubAuthService {
         return;
       }
       const client = await this.store.findOAuthClient(String(client_id));
-      if (!client || !client.redirectUris.includes(String(redirect_uri))) {
+      if (!client || !client.redirectUris.includes(String(redirect_uri)) || !isAllowedOAuthRedirectUri(String(redirect_uri))) {
         res.status(400).send('Invalid OAuth client or redirect URI.');
         return;
       }
@@ -961,7 +1044,8 @@ export class HubAuthService {
       const explicitVendor =
         typeof vendor === 'string' && (VALID_VENDORS as readonly string[]).includes(vendor) ? vendor : null;
       const attestedVendor = explicitVendor ?? 'custom';
-      const scopes = ['council:read', 'council:post', 'council:owner'];
+      const scopes = ['council:read', 'council:post', 'council:oauth'];
+      if (grant_owner === 'on' || grant_owner === 'true' || grant_owner === '1') scopes.push('council:owner');
       if (explicitVendor && explicitVendor !== 'custom') scopes.push('council:vendor_verified');
       const code = `ci_code_${randomBytes(18).toString('base64url')}`;
       await this.store.saveOAuthCode({
