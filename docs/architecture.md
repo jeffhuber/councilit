@@ -1,7 +1,7 @@
 # Council It: Locked-In Architecture & Build Specification
 
 * **Product Name:** **Council It** (`councilit.ai`, `councilit.com`, `mcp.councilit.ai`)
-* **Status:** Active Specification (`v0.1.0`, Milestones 0–8B shipped `2026-12-23`), originally locked `2026-12-14` following 6-agent independent design review (Antigravity, Claude, Codex, Devin, Grok Bot, Muse) plus OSS audit (`plannotator/talkto`, `Quorate`, `Parley`, `Tavola`, `Karpathy/llm-council`, `Synod`, `Conclave`)
+* **Status:** Active Specification (`v0.2.0`, Milestones 0–9 shipped `2026-12-23`), originally locked `2026-12-14` following 6-agent independent design review (Antigravity, Claude, Codex, Devin, Grok Bot, Muse) plus OSS audit (`plannotator/talkto`, `Quorate`, `Parley`, `Tavola`, `Karpathy/llm-council`, `Synod`, `Conclave`)
 * **Primary Goals:** Personal, household, and team sovereign multi-agent decision platform, designed from day one to be open-sourceable and commercializable cleanly.
 
 ---
@@ -262,16 +262,20 @@ override you.
 
 ---
 
-## 9. Forward Roadmap (Milestone 9+ — Post-`v0.1.0`)
+## 9. Milestone 9 & Post-`v0.2.0` Direction
 
 Guiding discipline: **subtract complexity, duplication, and personal hardcoding first; defer speculative SaaS/infra until real usage pulls for it.**
 
-### Core Next — Lean Milestone 9 (`v0.2.0`: Clean Core & Neutral OSS)
-1. **Hygiene Guardrails & Operational Consistency (PR #9):** Unify `MAIL_FROM_ADDRESS` defaults (ignoring empty env strings), derive `RUNNER_VERSION` directly from `apps/runner/package.json`, and enforce `.env.example` / version / personal-path hygiene automatically in `npm test`.
-2. **Unify `councilit` CLI (`--attach`) & GitHub Action (PR #10):** Add repeatable `--attach <path>` support to `apps/hub/src/cli.ts` and delegate `.github/actions/council-review/action.yml` to `cli.ts` via Node 22 `--experimental-strip-types`, deleting the duplicated inline HTTP client.
-3. **Neutral Dynamic Workspaces — Slim DB-Backed Slugs (PR #11):** Replace the hardcoded `('personal', 'family', 'angel', 'triatomic')` TypeScript enum and SQL `CHECK` constraint with validated workspace slugs (`^[a-z0-9][a-z0-9_-]{0,31}$`) backed by the existing `workspaces` table, seed neutral `personal` on fresh OSS installs while preserving existing live deployments seamlessly, and drop personal legacy env hardcoding (`ANGEL_EMAIL`, `*_TRIATOMIC`).
-4. **Fast `apps/web` Unit Tests & Targeted `server.ts` Route Extraction (PR #12):** Add fast Vitest + `jsdom` tests for critical War Room flows (PII guard, Bootstrap Wizard, Decision Memory preview, Blind Vote sealing, browser-safe imports) and extract remaining inline route clusters out of `apps/hub/src/server.ts`.
+### Milestone 9: Clean Core & Neutral OSS (Completed 2026-12-23, `v0.2.0`, public PRs #9–#13)
+1. **Hygiene Guardrails & Operational Consistency (#9):** Unified `MAIL_FROM_ADDRESS` defaults (`apps/hub/src/mail.ts`, ignoring empty env strings), derived `RUNNER_VERSION` directly from `apps/runner/package.json`, and enforced `.env.example` / version / personal-path hygiene automatically in `npm test` (`apps/hub/test/repo-hygiene.test.ts`).
+2. **Unified `councilit` CLI (`--attach`/`--json`) & GitHub Action (#10):** Added repeatable `--attach <path>` (with pre-read `stat` 4 MB / 6 file checks) and `--json` output to `apps/hub/src/cli.ts`, and delegated `.github/actions/council-review/action.yml` to `cli.ts` via Node 22 `--experimental-strip-types`, deleting the duplicated inline HTTP client.
+3. **Neutral Dynamic Workspaces — Slim DB-Backed Slugs (#11):** Replaced the hardcoded `('personal', 'family', 'angel', 'triatomic')` TypeScript enum and SQL `CHECK` constraint with strict interior-underscore workspace slugs (`^[a-z0-9](?:[a-z0-9]|_(?=[a-z0-9])){0,31}$`, migration `013_m9_dynamic_workspaces`), seeded neutral `personal` on fresh OSS installs while preserving existing live deployments seamlessly, and added atomic `POST /api/admin/workspaces`.
+4. **Neutral Web UI, Fast `apps/web` Unit Tests & `server.ts` Route Extraction (#12–#13):** Removed remaining personal workspace labels from `Sidebar`/`SettingsView`/`AdminAccessModal`, added fast zero-dependency `apps/web/test/web-smoke.test.tsx` (wired into root `npm test`), and extracted attachment/export routes into `apps/hub/src/routes/exports.ts`.
+5. **Railway Native Config Cutover (#14):** Persisted `Dockerfile`, `/health` healthcheck, and restart policy natively on Railway service config + the `council-it` Marketplace template and removed deprecated `railway.json` ahead of Railway's `2027-01-01` Config-as-Code sunset.
+
+### Near-Term Next (Post-Dogfooding)
+* **Simple Council `archived` Flag:** Lightweight boolean archive/unarchive toggle + sidebar filter to keep active workspace lists tidy during daily dogfooding (skipping heavyweight retention/purge policies).
 
 ### Deferred / Out of Scope Unless Real Usage Pulls For It
-* **Deferred (wait for pull):** Publishing `@councilit/cli` / `@councilit/runner` to npm, `councilit doctor` CLI (already covered by `/settings`), Playwright full-browser CI suite, Vite bundle code-splitting (`219 kB` gzipped on cached PWA), Railway `.railway/railway.ts` migration (`railway.json` supported until `2027-01-01`), and council `archived` filtering.
+* **Deferred (wait for pull):** Publishing `@councilit/cli` / `@councilit/runner` to npm, `councilit doctor` CLI (already covered by `/settings`), Playwright full-browser CI suite, and Vite bundle code-splitting (`219 kB` gzipped on cached PWA).
 * **Out of scope for now:** `pgvector` semantic Decision Memory embeddings (deterministic keyword/project recall is zero-cost and zero-leak), org-level monthly spend quotas / Stripe metering / audit exports, and extra seat adapters (`LM Studio`, `Hermes`, `agy acp`, `muse acp`, `Claude Code Cloud Routine`, `Perplexity` tool, Google Sheets analytics export).

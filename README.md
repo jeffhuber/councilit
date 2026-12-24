@@ -59,7 +59,6 @@ councilit/
 │   ├── actions/council-review/      # Reusable GitHub PR Review Action (action.yml)
 │   └── workflows/ci.yml             # Node 22 build, typecheck & unit test CI
 ├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
-├── railway.json                     # Railway build & healthcheck config
 ├── docs/
 │   ├── architecture.md              # Locked-in Council It specification & Milestone 0-9+ roadmap
 │   ├── cli-and-ci.md                # CLI front-door (`councilit`) & GitHub PR Review Action guide

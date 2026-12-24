@@ -8,7 +8,7 @@ Council It is designed to be self-hosted in minutes with zero vendor lock-in. De
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/council-it)
 
-Click the button above ([https://railway.com/deploy/council-it](https://railway.com/deploy/council-it)) — or use the declarative blueprint in [docs/railway-template.json](railway-template.json) (paired with [Dockerfile](../Dockerfile) and [railway.json](../railway.json)) — to provision a two-service Railway project:
+Click the button above ([https://railway.com/deploy/council-it](https://railway.com/deploy/council-it)) — or use the declarative blueprint in [docs/railway-template.json](railway-template.json) (paired with [Dockerfile](../Dockerfile)) — to provision a two-service Railway project:
 
 1. **Postgres** (Postgres 16 via `ghcr.io/railwayapp-templates/postgres-ssl:16`, or any Railway Postgres 16/18 service, with a persistent volume mounted at `/var/lib/postgresql/data`).
 2. **`councilit-hub`** (Node 22 + `poppler-utils` + `ffmpeg` + Hub API + built War Room PWA), automatically wired with:
