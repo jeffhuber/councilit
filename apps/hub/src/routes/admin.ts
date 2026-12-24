@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { ProtocolError, WorkspaceIdSchema, type WorkspaceId } from '@councilit/shared';
+import { formatWorkspaceLabel, ProtocolError, WorkspaceIdSchema, type WorkspaceId } from '@councilit/shared';
 import { isCookieSessionAuth, type HubAuthService, type WarRoomUser } from '../auth.js';
 import type { CouncilStore } from '../store.js';
 
@@ -33,7 +33,46 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
       const effectiveAdmin = row.allowedWorkspaces.length > 0 && isOwner && Boolean(row.isAdmin);
       merged.set(row.email, { email: row.email, displayName: row.displayName, allowedWorkspaces: row.allowedWorkspaces, isAdmin: effectiveAdmin, source: 'db' });
     }
-    res.json({ users: [...merged.values()].sort((a, b) => a.email.localeCompare(b.email)) });
+    const workspaces = await auth.listKnownWorkspaces();
+    res.json({ users: [...merged.values()].sort((a, b) => a.email.localeCompare(b.email)), workspaces });
+  });
+
+  app.post('/api/admin/workspaces', async (req: Request, res: Response) => {
+    const admin = await requireAdminUser(req, res, true);
+    if (!admin) return;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const parsed = WorkspaceIdSchema.safeParse(body.id);
+    if (!parsed.success) { res.status(400).json({ error: 'invalid_workspace_id' }); return; }
+    const id = parsed.data;
+    const upper = id.toUpperCase();
+    const hasEnvScopedIntegration = [
+      `DEVIN_WEBHOOK_URL_${upper}`,
+      `DEVIN_WEBHOOK_SECRET_${upper}`,
+      `GOOGLE_DOCS_REFRESH_TOKEN_${upper}`,
+      `GOOGLE_DOCS_FOLDER_ID_${upper}`,
+      `GOOGLE_DOCS_ACCOUNT_EMAIL_${upper}`,
+      `COUNCIL_RUNNER_SECRET_${upper}`,
+      `CLAUDE_CODE_OAUTH_TOKEN_${upper}`,
+      `CODEX_HOME_${upper}`,
+      `COUNCIL_CLI_HOME_${upper}`,
+    ].some((k) => Boolean(process.env[k]?.trim()));
+    const existingWs = await auth.listKnownWorkspaces();
+    if (existingWs.includes(id) || (hasEnvScopedIntegration && !admin.allowedWorkspaces.includes(id))) {
+      res.status(409).json({ error: 'workspace_already_exists' });
+      return;
+    }
+    const displayName = typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : formatWorkspaceLabel(id);
+    const created = await store.createWorkspaceIfAbsent(
+      { id, displayName },
+      isCookieSessionAuth(admin.authMethod)
+        ? { email: admin.email, displayName: admin.name, fallbackWorkspaces: auth.getEnvUserWorkspaces()[admin.email.trim().toLowerCase()] ?? admin.allowedWorkspaces }
+        : undefined,
+    );
+    if (!created) { res.status(409).json({ error: 'workspace_already_exists' }); return; }
+    if (isCookieSessionAuth(admin.authMethod) && admin.sessionId) {
+      await auth.grantSessionWorkspace(admin.sessionId, id);
+    }
+    res.status(201).json({ workspace: { id, displayName } });
   });
 
   app.post('/api/admin/users', async (req: Request, res: Response) => {
@@ -62,6 +101,7 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     const actorAllowedWorkspaces = isCookieSessionAuth(admin.authMethod) ? admin.allowedWorkspaces : undefined;
     const envFallbackWorkspaces = auth.getEnvUserWorkspaces()[email];
     try {
+      await store.ensureWorkspaces(allowedWorkspaces);
       const revokedSessions = await store.upsertUserAccess(
         { email, displayName, allowedWorkspaces, isAdmin, createdAt: now, updatedAt: now },
         { actorAllowedWorkspaces, envFallbackWorkspaces },

@@ -47,7 +47,14 @@ export interface GoogleAuthOptions {
 }
 
 const VALID_VENDORS = ['anthropic', 'openai', 'google', 'cognition', 'xai', 'meta', 'ollama', 'custom'] as const;
-const VALID_WORKSPACES: WorkspaceId[] = ['personal', 'family', 'angel', 'triatomic'];
+const normalizeWorkspaces = (list: unknown[]): WorkspaceId[] => {
+  const out: WorkspaceId[] = [];
+  for (const item of list) {
+    const parsed = WorkspaceIdSchema.safeParse(item);
+    if (parsed.success && !out.includes(parsed.data)) out.push(parsed.data);
+  }
+  return out;
+};
 const SESSION_COOKIE = 'ci_session';
 const OAUTH_STATE_COOKIE = 'ci_google_state';
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -92,7 +99,7 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, Work
     for (const [email, list] of Object.entries(src)) {
       const normEmail = email.trim().toLowerCase();
       if (!normEmail || !Array.isArray(list)) continue;
-      const valid = list.filter((w): w is WorkspaceId => VALID_WORKSPACES.includes(w as WorkspaceId));
+      const valid = normalizeWorkspaces(list);
       if (valid.length > 0) map[normEmail] = valid;
       else delete map[normEmail];
     }
@@ -115,13 +122,15 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, Work
     return map;
   }
 
-  // Fail closed when unconfigured: require explicit COUNCIL_OWNER_EMAILS and/or ANGEL_EMAIL env vars.
+  // Fail closed when unconfigured: require explicit COUNCIL_OWNER_EMAILS, COUNCIL_USER_WORKSPACES, or legacy ANGEL_EMAIL.
+  const defaultOwnerWs = normalizeWorkspaces((process.env.COUNCIL_DEFAULT_WORKSPACES ?? 'personal').split(','));
+  const ownerWs: WorkspaceId[] = defaultOwnerWs.includes('personal') ? defaultOwnerWs : ['personal', ...defaultOwnerWs];
   const ownerEmails = (process.env.COUNCIL_OWNER_EMAILS ?? '')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
   for (const email of ownerEmails) {
-    map[email] = ['personal', 'family', 'triatomic'];
+    map[email] = [...ownerWs];
   }
 
   const angelEmail = (options?.angelEmail ?? process.env.ANGEL_EMAIL ?? '').trim().toLowerCase();
@@ -253,7 +262,7 @@ export class HubAuthService {
     if (!normEmail) return null;
     const dbRecord = await this.store.getUserAccess(normEmail);
     if (dbRecord) {
-      const allowedWorkspaces = [...new Set(dbRecord.allowedWorkspaces.filter((w): w is WorkspaceId => VALID_WORKSPACES.includes(w)))];
+      const allowedWorkspaces = normalizeWorkspaces(dbRecord.allowedWorkspaces);
       // Fail closed: only env-seeded Hub owners or the single bootstrapped owner retain global admin privileges.
       const isOwner = await this.isHubOwnerEmail(normEmail);
       return { allowedWorkspaces, isAdmin: allowedWorkspaces.length > 0 && isOwner && Boolean(dbRecord.isAdmin) };
@@ -471,6 +480,33 @@ export class HubAuthService {
     };
   }
 
+  async grantSessionWorkspace(sessionId: string, workspaceId: WorkspaceId): Promise<void> {
+    // UPDATE-only on active sessions so revoked/expired sessions can never be resurrected.
+    await this.store.addWorkspaceToActiveSession(sessionId, workspaceId);
+  }
+
+  async listKnownWorkspaces(req?: Request): Promise<WorkspaceId[]> {
+    const out: WorkspaceId[] = ['personal'];
+    const add = (ws: unknown) => {
+      const parsed = WorkspaceIdSchema.safeParse(ws);
+      if (parsed.success && !out.includes(parsed.data)) out.push(parsed.data);
+    };
+    for (const row of await this.store.listWorkspaces()) add(row.id);
+    for (const list of Object.values(this.userWorkspaces)) for (const ws of list) add(ws);
+    for (const row of await this.store.listUserAccess()) for (const ws of row.allowedWorkspaces) add(ws);
+    if (req) {
+      add(req.query?.workspace);
+      add(req.query?.workspaceId);
+      add(req.headers['x-council-workspace']);
+      if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+        const b = req.body as Record<string, unknown>;
+        add(b.workspaceId);
+        if (Array.isArray(b.allowedWorkspaces)) for (const w of b.allowedWorkspaces) add(w);
+      }
+    }
+    return out;
+  }
+
   async authenticateWarRoom(req: Request): Promise<WarRoomUser | null> {
     if (this.isLocalDevHub && process.env.COUNCIL_DEV_OPEN_UI === 'true') {
       return {
@@ -478,7 +514,7 @@ export class HubAuthService {
         email: 'dev@localhost',
         name: 'Local Dev Owner',
         picture: null,
-        allowedWorkspaces: [...VALID_WORKSPACES],
+        allowedWorkspaces: await this.listKnownWorkspaces(req),
         isAdmin: true,
         authMethod: 'dev_open',
       };
@@ -493,7 +529,7 @@ export class HubAuthService {
           email: 'owner@councilit.ai',
           name: 'Owner Key',
           picture: null,
-          allowedWorkspaces: [...VALID_WORKSPACES],
+          allowedWorkspaces: await this.listKnownWorkspaces(req),
           isAdmin: true,
           authMethod: 'owner_key',
         };
@@ -802,7 +838,8 @@ export class HubAuthService {
       }
       const session = await this.authenticateSession(req);
       const adminSession = session?.isAdmin ? session : null;
-      const workspaceChoices = adminSession ? adminSession.allowedWorkspaces : VALID_WORKSPACES;
+      // Never expose private workspace names on unauthenticated GET /oauth/authorize.
+      const workspaceChoices: WorkspaceId[] = adminSession ? adminSession.allowedWorkspaces : ['personal'];
       const defaultSeat = client.clientName.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
       let callbackOrigin = redirectUri;
       try {
@@ -911,11 +948,12 @@ export class HubAuthService {
         res.status(400).send('Invalid seat_id (must be non-empty and must not contain ":").');
         return;
       }
-      const resolvedWorkspace = (workspace_id ? String(workspace_id) : session?.allowedWorkspaces[0] ?? 'personal') as WorkspaceId;
-      if (!VALID_WORKSPACES.includes(resolvedWorkspace)) {
+      const parsedWs = WorkspaceIdSchema.safeParse(workspace_id ? String(workspace_id) : session?.allowedWorkspaces[0] ?? 'personal');
+      if (!parsedWs.success) {
         res.status(400).send('Invalid workspace_id.');
         return;
       }
+      const resolvedWorkspace = parsedWs.data;
       if (session && !session.allowedWorkspaces.includes(resolvedWorkspace)) {
         res.status(403).send(`Workspace '${resolvedWorkspace}' is not permitted for ${session.email}.`);
         return;
