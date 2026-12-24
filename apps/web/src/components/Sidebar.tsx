@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import type { Council, Project, ProjectColor, WorkspaceId } from '@councilit/shared';
-import { BarChart3, FolderPlus, LogOut, Moon, PanelLeftClose, Plus, Search, Settings, Sun, Trash2, Users } from 'lucide-react';
+import { Archive, ArchiveRestore, BarChart3, FolderPlus, LogOut, Moon, PanelLeftClose, Plus, Search, Settings, Sun, Trash2, Users } from 'lucide-react';
 
 export function formatWorkspaceLabel(id: WorkspaceId): string {
   return id.replace(/_+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
@@ -23,6 +23,8 @@ interface Props {
   selectedCouncilId: string | null;
   activeView: 'composer' | 'council' | 'analytics' | 'settings';
   onSelectCouncil: (id: string) => void;
+  onToggleArchive?: (id: string, archived: boolean) => Promise<void>;
+  archivingIds?: Record<string, boolean>;
   onNewCouncil: () => void;
   onOpenAnalytics: () => void;
   onOpenSettings: () => void;
@@ -41,8 +43,13 @@ export function Sidebar(props: Props) {
   const [projName, setProjName] = useState('');
   const [projColor, setProjColor] = useState<ProjectColor>('terracotta');
   const [projConstraints, setProjConstraints] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
 
-  const visibleCouncils = props.councils.filter((c) => {
+  const activeCouncils = props.councils.filter((c) => !c.archived);
+  const archivedCouncils = props.councils.filter((c) => Boolean(c.archived));
+  const scopedCouncils = showArchived ? archivedCouncils : activeCouncils;
+
+  const visibleCouncils = scopedCouncils.filter((c) => {
     if (props.activeProjectId === null) return true;
     if (props.activeProjectId === 'unassigned') return !c.projectId;
     return c.projectId === props.activeProjectId;
@@ -172,11 +179,11 @@ export function Sidebar(props: Props) {
                 <span className="proj-dot" style={{ background: 'var(--muted)' }} />
                 <span className="nav-item-title">All Councils</span>
               </span>
-              <span className="nav-meta">{props.councils.length}</span>
+              <span className="nav-meta">{scopedCouncils.length}</span>
             </button>
 
             {props.projects.map((p) => {
-              const count = props.councils.filter((c) => c.projectId === p.id).length;
+              const count = scopedCouncils.filter((c) => c.projectId === p.id).length;
               return (
                 <div key={p.id} style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
                   <button
@@ -211,17 +218,30 @@ export function Sidebar(props: Props) {
 
         <div>
           <div className="sidebar-section-label">
-            <span>Threads</span>
-            <span className="nav-meta">{visibleCouncils.length}</span>
+            <span>{showArchived ? 'Archived' : 'Threads'}</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              {(archivedCouncils.length > 0 || showArchived) && (
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: '1px 6px', fontSize: 11, height: 20 }}
+                  onClick={() => setShowArchived((v) => !v)}
+                >
+                  {showArchived ? `Active (${activeCouncils.length})` : `Archived (${archivedCouncils.length})`}
+                </button>
+              )}
+              <span className="nav-meta">{visibleCouncils.length}</span>
+            </div>
           </div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 2, marginTop: 4 }}>
             {visibleCouncils.length === 0 ? (
               <div style={{ padding: '8px 10px', fontSize: 12.5, color: 'var(--muted)' }}>
-                No councils here yet.
+                {showArchived ? 'No archived councils here.' : 'No councils here yet.'}
               </div>
             ) : (
               visibleCouncils.map((c) => {
                 const isSelected = props.activeView === 'council' && c.id === props.selectedCouncilId;
+                const isArchived = Boolean(c.archived);
                 const statusDot =
                   c.status === 'accepted' || c.status === 'ready_to_accept'
                     ? 'var(--ok)'
@@ -229,20 +249,34 @@ export function Sidebar(props: Props) {
                       ? 'var(--warn)'
                       : 'var(--accent)';
                 return (
-                  <button
-                    key={c.id}
-                    type="button"
-                    className={`nav-item ${isSelected ? 'active' : ''}`}
-                    onClick={() => props.onSelectCouncil(c.id)}
-                  >
-                    <span className="nav-item-main">
-                      <span className="proj-dot" style={{ background: statusDot }} />
-                      <span className="nav-item-title">{c.title}</span>
-                    </span>
-                    <span className="nav-meta">
-                      {c.drafts.length > 0 ? `v${c.drafts.length}` : `R${c.round}`}
-                    </span>
-                  </button>
+                  <div key={c.id} style={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+                    <button
+                      type="button"
+                      className={`nav-item ${isSelected ? 'active' : ''}`}
+                      onClick={() => props.onSelectCouncil(c.id)}
+                    >
+                      <span className="nav-item-main">
+                        <span className="proj-dot" style={{ background: statusDot }} />
+                        <span className="nav-item-title">{c.title}</span>
+                      </span>
+                      <span className="nav-meta">
+                        {c.drafts.length > 0 ? `v${c.drafts.length}` : `R${c.round}`}
+                      </span>
+                    </button>
+                    {props.onToggleArchive && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-icon"
+                        style={{ width: 24, height: 24, flexShrink: 0 }}
+                        disabled={Boolean(props.archivingIds?.[c.id])}
+                        title={isArchived ? `Unarchive ${c.title}` : `Archive ${c.title}`}
+                        aria-label={isArchived ? `Unarchive ${c.title}` : `Archive ${c.title}`}
+                        onClick={() => void props.onToggleArchive?.(c.id, !isArchived)}
+                      >
+                        {isArchived ? <ArchiveRestore size={12} /> : <Archive size={12} />}
+                      </button>
+                    )}
+                  </div>
                 );
               })
             )}

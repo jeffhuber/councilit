@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Council, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
 import { redactSensitiveData } from '@councilit/shared/pii';
-import { Check, Copy, Download, ExternalLink, FileText, Link2, Mail, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
+import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText, Link2, Mail, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
 import { AdminAccessModal } from './components/AdminAccessModal';
 import { BootstrapWizard } from './components/BootstrapWizard';
 import { CommandPalette } from './components/CommandPalette';
@@ -90,6 +90,8 @@ function StudioApp() {
   const [exportOpen, setExportOpen] = useState(false);
   const [shareModal, setShareModal] = useState<{ mode: 'share' | 'conflict'; councilId: string; conflict?: GoogleDocConflict } | null>(null);
   const [gdocBusy, setGdocBusy] = useState(false);
+  const [archivingIds, setArchivingIds] = useState<Record<string, boolean>>({});
+  const archivingIdsRef = useRef<Set<string>>(new Set());
   const [runningRubricIds, setRunningRubricIds] = useState<Record<string, boolean>>({});
   const runningRubricRef = useRef<Set<string>>(new Set());
   const pendingDeepLinkRef = useRef<string | null>(
@@ -397,6 +399,39 @@ function StudioApp() {
       body: JSON.stringify({ projectId }),
     });
     if (res.ok && workspaceRef.current === reqWorkspace) await loadData();
+  };
+
+  const handleToggleArchive = async (councilId: string, archived: boolean) => {
+    if (archivingIdsRef.current.has(councilId)) return;
+    const reqWorkspace = workspace;
+    archivingIdsRef.current.add(councilId);
+    setArchivingIds((prev) => ({ ...prev, [councilId]: true }));
+    try {
+      const res = await fetch(`/api/councils/${encodeURIComponent(councilId)}/archive`, {
+        method: 'PATCH',
+        headers: authHeaders,
+        credentials: 'include',
+        body: JSON.stringify({ archived }),
+      });
+      if (workspaceRef.current !== reqWorkspace) return;
+      if (res.ok) {
+        await loadData();
+      } else {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setNotice(err.error ?? `Could not ${archived ? 'archive' : 'unarchive'} council.`);
+      }
+    } catch {
+      if (workspaceRef.current === reqWorkspace) {
+        setNotice(`Could not ${archived ? 'archive' : 'unarchive'} council due to a network error.`);
+      }
+    } finally {
+      archivingIdsRef.current.delete(councilId);
+      setArchivingIds((prev) => {
+        const next = { ...prev };
+        delete next[councilId];
+        return next;
+      });
+    }
   };
 
   const handleUnseal = async () => {
@@ -887,6 +922,8 @@ function StudioApp() {
           setSubTab('canvas');
           if (window.innerWidth <= 820) setSidebarCollapsed(true);
         }}
+        onToggleArchive={handleToggleArchive}
+        archivingIds={archivingIds}
         onNewCouncil={() => {
           setActiveView('composer');
           if (window.innerWidth <= 820) setSidebarCollapsed(true);
@@ -930,6 +967,9 @@ function StudioApp() {
                 </span>
                 {activeView === 'council' && statusMeta && (
                   <span className={`pill ${statusMeta.cls}`}>{statusMeta.label}</span>
+                )}
+                {activeView === 'council' && activeCouncil?.archived && (
+                  <span className="pill">Archived</span>
                 )}
               </div>
             </div>
@@ -1019,6 +1059,16 @@ function StudioApp() {
                   </div>
                 )}
               </div>
+
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={Boolean(archivingIds[activeCouncil.id])}
+                onClick={() => void handleToggleArchive(activeCouncil.id, !activeCouncil.archived)}
+              >
+                {activeCouncil.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
+                {activeCouncil.archived ? 'Unarchive' : 'Archive'}
+              </button>
 
               <button
                 type="button"
