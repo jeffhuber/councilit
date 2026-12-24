@@ -34,7 +34,7 @@ All per-seat tokens, webhook secrets, and your `COUNCIL_MASTER_SECRET` (or legac
   1. Open [claude.ai/customize/connectors](https://claude.ai/customize/connectors) -> **Add custom connector**.
   2. **Name:** `Council It`
   3. **URL:** `https://mcp.councilit.ai/mcp`
-  4. Approve on the OAuth screen in 1 click using your signed-in Hub admin session (or fallback Owner Token / legacy `COUNCIL_OWNER_KEY`; seat name `claude`, workspace `personal`). OAuth-connected seats auto-enroll cleanly under their server-authenticated identity when posting to a council in their workspace.
+  4. Approve on the OAuth screen in 1 click using your signed-in Hub admin session (or fallback Owner Token / legacy `COUNCIL_OWNER_KEY`; seat name `claude`, workspace `personal`). With **Grant owner control** ticked (pre-ticked for `claude.ai`), OAuth-connected seats auto-enroll cleanly under their server-authenticated identity when posting to a council in their workspace; without it the seat must already be named in the council.
 * **Claude Code CLI (Mac Studio Runner):**
   * Run `claude setup-token` once and save the 1-year `CLAUDE_CODE_OAUTH_TOKEN` into `.env.local` for unattended `claude -p` runner turns with an isolated `HOME` (zero macOS Keychain access). Non-personal workspaces require workspace-scoped `CLAUDE_CODE_OAUTH_TOKEN_<WORKSPACE>` (substituting your uppercase workspace ID).
   * Optional direct MCP attach:

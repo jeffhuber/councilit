@@ -881,7 +881,7 @@ export class HubAuthService {
       if (redirectUris.length > OAUTH_MAX_REDIRECT_URIS || !redirectUris.every(isAllowedOAuthRedirectUri)) {
         res.status(400).json({
           error: 'invalid_redirect_uri',
-          error_description: 'redirect_uris must be https:// (or http:// loopback) URIs without credentials or fragments',
+          error_description: 'redirect_uris must be https:// (or http://127.0.0.1 / http://localhost) URIs without credentials, whitespace, or fragments',
         });
         return;
       }
