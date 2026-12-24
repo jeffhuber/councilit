@@ -5,7 +5,7 @@ import { Pool } from 'pg';
 import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
-export const CURRENT_SCHEMA_VERSION = '013_m9_dynamic_workspaces';
+export const CURRENT_SCHEMA_VERSION = '014_m10_council_archived';
 
 export interface WorkspaceRecord {
   id: WorkspaceId;
@@ -250,6 +250,8 @@ function hydrateCouncil(council: Council): Council {
   if (copy.paused && !copy.pausedAt) {
     copy.pausedAt = copy.updatedAt;
   }
+  copy.archived = Boolean(copy.archived);
+  copy.archivedAt = copy.archived ? (copy.archivedAt ?? copy.updatedAt) : null;
   copy.projectId = copy.projectId ?? null;
   return copy;
 }
@@ -805,12 +807,12 @@ export class PostgresCouncilStore implements CouncilStore {
         [council.workspaceId, formatWorkspaceLabel(council.workspaceId)],
       );
       const ins = await client.query(
-        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, brief_revision, chair_seat_id, state_json, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, archived, brief_revision, chair_seat_id, state_json, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          ON CONFLICT (id) DO NOTHING RETURNING id`,
         [
           council.id, council.workspaceId, council.projectId ?? null, council.title, council.category, council.dataClass, council.mode,
-          council.status, council.briefRevision, council.chairSeatId, JSON.stringify(council), council.createdAt, council.updatedAt,
+          council.status, Boolean(council.archived), council.briefRevision, council.chairSeatId, JSON.stringify(council), council.createdAt, council.updatedAt,
         ],
       );
       if (ins.rowCount === 0) {
@@ -886,12 +888,13 @@ export class PostgresCouncilStore implements CouncilStore {
     try {
       await client.query('BEGIN');
       await client.query(
-        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, brief_revision, chair_seat_id, state_json, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, archived, brief_revision, chair_seat_id, state_json, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
          ON CONFLICT (id) DO UPDATE SET
            project_id = EXCLUDED.project_id,
            title = EXCLUDED.title,
            status = EXCLUDED.status,
+           archived = EXCLUDED.archived,
            brief_revision = EXCLUDED.brief_revision,
            chair_seat_id = EXCLUDED.chair_seat_id,
            state_json = EXCLUDED.state_json,
@@ -905,6 +908,7 @@ export class PostgresCouncilStore implements CouncilStore {
           council.dataClass,
           council.mode,
           council.status,
+          Boolean(council.archived),
           council.briefRevision,
           council.chairSeatId,
           JSON.stringify(council),
@@ -959,13 +963,14 @@ export class PostgresCouncilStore implements CouncilStore {
       }
       const upd = await client.query(
         `UPDATE councils
-         SET project_id = $2, title = $3, status = $4, brief_revision = $5, chair_seat_id = $6, state_json = $7, updated_at = $8
-         WHERE id = $1 AND state_json->>'updatedAt' = $9 AND (state_json->>'nextCursor')::int = $10`,
+         SET project_id = $2, title = $3, status = $4, archived = $5, brief_revision = $6, chair_seat_id = $7, state_json = $8, updated_at = $9
+         WHERE id = $1 AND state_json->>'updatedAt' = $10 AND (state_json->>'nextCursor')::int = $11`,
         [
           council.id,
           council.projectId ?? null,
           council.title,
           council.status,
+          Boolean(council.archived),
           council.briefRevision,
           council.chairSeatId,
           JSON.stringify(council),
@@ -1000,29 +1005,33 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async getCouncil(id: string): Promise<Council | null> {
-    const res = await this.pool.query('SELECT project_id, state_json FROM councils WHERE id = $1', [id]);
+    const res = await this.pool.query('SELECT project_id, archived, state_json FROM councils WHERE id = $1', [id]);
     if (res.rowCount === 0) return null;
     const council = hydrateCouncil(res.rows[0].state_json as Council);
     council.projectId = (res.rows[0].project_id as string | null) ?? null;
+    council.archived = Boolean(res.rows[0].archived);
+    council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
     return council;
   }
 
   async listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> {
     const res = workspaceId
-      ? await this.pool.query('SELECT project_id, state_json FROM councils WHERE workspace_id = $1 ORDER BY updated_at DESC', [
+      ? await this.pool.query('SELECT project_id, archived, state_json FROM councils WHERE workspace_id = $1 ORDER BY updated_at DESC', [
           workspaceId,
         ])
-      : await this.pool.query('SELECT project_id, state_json FROM councils ORDER BY updated_at DESC');
+      : await this.pool.query('SELECT project_id, archived, state_json FROM councils ORDER BY updated_at DESC');
     return res.rows.map((r) => {
       const council = hydrateCouncil(r.state_json as Council);
       council.projectId = (r.project_id as string | null) ?? null;
+      council.archived = Boolean(r.archived);
+      council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
       return council;
     });
   }
 
   async listActiveCouncils(): Promise<Council[]> {
     const res = await this.pool.query(
-      `SELECT project_id, state_json FROM councils
+      `SELECT project_id, archived, state_json FROM councils
        WHERE status NOT IN ('accepted', 'killed')
          AND COALESCE((state_json->>'paused')::boolean, false) = false
          AND (
@@ -1037,6 +1046,8 @@ export class PostgresCouncilStore implements CouncilStore {
     return res.rows.map((r) => {
       const council = hydrateCouncil(r.state_json as Council);
       council.projectId = (r.project_id as string | null) ?? null;
+      council.archived = Boolean(r.archived);
+      council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
       return council;
     });
   }

@@ -1,4 +1,4 @@
--- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 013_m9_dynamic_workspaces)
+-- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 014_m10_council_archived)
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id TEXT PRIMARY KEY CHECK (id ~ '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$' AND char_length(id) <= 32),
@@ -41,6 +41,7 @@ CREATE TABLE IF NOT EXISTS councils (
   data_class TEXT NOT NULL,
   mode TEXT NOT NULL,
   status TEXT NOT NULL,
+  archived BOOLEAN NOT NULL DEFAULT FALSE,
   brief_revision INTEGER NOT NULL DEFAULT 1,
   chair_seat_id TEXT NOT NULL,
   state_json JSONB NOT NULL,
@@ -48,10 +49,12 @@ CREATE TABLE IF NOT EXISTS councils (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Idempotent migration for existing Milestone 1/2 databases
+-- Idempotent migrations for existing databases
 ALTER TABLE councils ADD COLUMN IF NOT EXISTS project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;
+ALTER TABLE councils ADD COLUMN IF NOT EXISTS archived BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_councils_workspace_updated ON councils (workspace_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_councils_workspace_archived ON councils (workspace_id, archived, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_councils_project ON councils (workspace_id, project_id, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS seat_tokens (
@@ -406,4 +409,8 @@ ON CONFLICT (version) DO NOTHING;
 
 INSERT INTO schema_migrations (version, description)
 VALUES ('013_m9_dynamic_workspaces', 'Milestone 9 dynamic slug-validated workspaces replacing legacy hardcoded enum')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('014_m10_council_archived', 'Simple council archived boolean flag for keeping active workspace sidebars tidy')
 ON CONFLICT (version) DO NOTHING;

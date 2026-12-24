@@ -423,6 +423,8 @@ export interface Council {
   status: CouncilStatus;
   paused: boolean;
   pausedAt?: string | null;
+  archived?: boolean;
+  archivedAt?: string | null;
   round: number;
   maxRounds: number;
   quorumCount: number;

@@ -72,6 +72,80 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     expect(html).not.toContain('Triatomic');
   });
 
+  it('hides archived councils from the default Sidebar list and shows the Archived toggle', () => {
+    const baseCouncil = {
+      workspaceId: 'personal',
+      projectId: null,
+      problem: 'Test problem statement',
+      category: 'general',
+      dataClass: 'personal_nonsensitive',
+      mode: 'live',
+      status: 'accepted',
+      paused: false,
+      round: 1,
+      maxRounds: 3,
+      quorumCount: 1,
+      budgetCapUsd: 5,
+      briefRevision: 1,
+      constraints: [],
+      evaluationCriteria: [],
+      chairSeatId: 'chair-1',
+      seats: [],
+      assignments: [],
+      contributions: [],
+      drafts: [],
+      findings: [],
+      signOffs: {},
+      ownerQueue: [],
+      handoffTrace: [],
+      attachments: [],
+      seatCursors: {},
+      seatMetrics: {},
+      evaluations: [],
+      anonMap: {},
+      nextCursor: 1,
+      createdAt: '2026-12-23T00:00:00.000Z',
+      updatedAt: '2026-12-23T00:00:00.000Z',
+    } as const;
+
+    const html = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        collapsed: false,
+        onToggleCollapse: () => {},
+        workspace: 'personal',
+        allowedWorkspaces: ['personal'],
+        onChangeWorkspace: () => {},
+        projects: [],
+        activeProjectId: null,
+        onSelectProject: () => {},
+        onCreateProject: async () => {},
+        onDeleteProject: async () => {},
+        councils: [
+          { ...baseCouncil, id: 'CI-ACTIVE', title: 'Live Decision', archived: false, archivedAt: null },
+          { ...baseCouncil, id: 'CI-ARCHIVED', title: 'Old Test Run', archived: true, archivedAt: '2026-12-23T01:00:00.000Z' },
+        ],
+        selectedCouncilId: 'CI-ACTIVE',
+        activeView: 'council',
+        onSelectCouncil: () => {},
+        onToggleArchive: async () => {},
+        onNewCouncil: () => {},
+        onOpenAnalytics: () => {},
+        onOpenSettings: () => {},
+        onOpenCmdK: () => {},
+        runnerOnline: true,
+        theme: 'light',
+        onToggleTheme: () => {},
+        userEmail: 'owner@example.com',
+        onSignOut: () => {},
+      }),
+    );
+
+    expect(html).toContain('Live Decision');
+    expect(html).not.toContain('Old Test Run');
+    expect(html).toContain('Archived (1)');
+    expect(html).toContain('Archive Live Decision');
+  });
+
   it('renders Owner Bootstrap Wizard with secret claim form and gateway source status', () => {
     const html = renderToStaticMarkup(
       React.createElement(BootstrapWizard, {

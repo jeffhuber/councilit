@@ -274,7 +274,8 @@ Guiding discipline: **subtract complexity, duplication, and personal hardcoding 
 5. **Railway Native Config Cutover (#14):** Persisted `Dockerfile`, `/health` healthcheck, and restart policy natively on Railway service config + the `council-it` Marketplace template and removed deprecated `railway.json` ahead of Railway's `2027-01-01` Config-as-Code sunset.
 
 ### Near-Term Next (Post-Dogfooding)
-* **Simple Council `archived` Flag:** Lightweight boolean archive/unarchive toggle + sidebar filter to keep active workspace lists tidy during daily dogfooding (skipping heavyweight retention/purge policies).
+* **Simple Council `archived` Flag (Completed, schema `014_m10_council_archived`):** Boolean `archived` column + `PATCH /api/councils/:id/archive`, optional `GET /api/councils?archived=true|false` filtering, War Room Archive/Unarchive button, and Sidebar Active/Archived toggle (keeping direct URLs, Command Palette search, and Decision Memory intact).
+* **Dogfooding-Driven Polish:** Pause speculative feature work while dogfooding `councilit.ai` daily; let real friction drive the next lean slice.
 
 ### Deferred / Out of Scope Unless Real Usage Pulls For It
 * **Deferred (wait for pull):** Publishing `@councilit/cli` / `@councilit/runner` to npm, `councilit doctor` CLI (already covered by `/settings`), Playwright full-browser CI suite, and Vite bundle code-splitting (`219 kB` gzipped on cached PWA).

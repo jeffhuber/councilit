@@ -619,8 +619,16 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     if (ws === null) return;
     const all = await store.listCouncils(ws);
     const rawProjectId = req.query.projectId ? String(req.query.projectId).trim() : '';
+    const hasArchivedQuery = req.query.archived !== undefined;
+    const rawArchived = hasArchivedQuery ? String(req.query.archived).trim().toLowerCase() : '';
+    if (hasArchivedQuery && rawArchived !== 'true' && rawArchived !== 'false') {
+      res.status(400).json({ error: 'archived query parameter must be true or false' });
+      return;
+    }
     const councils = all.filter((c) => {
       if (!ws && !user.allowedWorkspaces.includes(c.workspaceId)) return false;
+      if (rawArchived === 'true' && !c.archived) return false;
+      if (rawArchived === 'false' && c.archived) return false;
       if (rawProjectId === 'unassigned') return !c.projectId;
       if (rawProjectId) return c.projectId === rawProjectId;
       return true;
@@ -857,6 +865,45 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
             ? 409
             : 400;
       res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to move council' });
+    }
+  });
+
+  app.patch('/api/councils/:id/archive', async (req: Request, res: Response) => {
+    const user = await requireWarRoomUser(req, res, true);
+    if (!user) return;
+    const councilId = String(req.params.id);
+    const rawArchived = req.body?.archived;
+    if (typeof rawArchived !== 'boolean') {
+      res.status(400).json({ error: 'archived must be a boolean' });
+      return;
+    }
+    try {
+      const locked = await mutateAuthorizedCouncilCas(
+        user,
+        councilId,
+        rawArchived ? 'council.archived' : 'council.unarchived',
+        (council) => {
+          const prevMs = Date.parse(council.updatedAt);
+          const nowIso = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
+          council.archivedAt = rawArchived ? (council.archived && council.archivedAt ? council.archivedAt : nowIso) : null;
+          council.archived = rawArchived;
+          council.updatedAt = nowIso;
+          return council.archived;
+        },
+      );
+      if (!locked) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      res.json({ council: locked.council });
+    } catch (err) {
+      const status =
+        err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE'
+          ? 403
+          : err instanceof ProtocolError && err.code === 'CONCURRENT_MODIFICATION'
+            ? 409
+            : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to update archive status' });
     }
   });
 

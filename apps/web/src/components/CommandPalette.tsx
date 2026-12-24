@@ -77,7 +77,7 @@ export function CommandPalette(props: Props) {
     ...props.councils.map((c) => ({
       id: `c-${c.id}`,
       label: c.title,
-      meta: `${c.id} · ${c.status}`,
+      meta: `${c.id} · ${c.status}${c.archived ? ' · archived' : ''}`,
       icon: <MessageSquare size={14} />,
       run: () => { props.onSelectCouncil(c.id); props.onClose(); },
     })),

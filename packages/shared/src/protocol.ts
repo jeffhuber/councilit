@@ -263,6 +263,8 @@ export function createCouncil(rawInput: CreateCouncilInput, now?: Date): Council
     deliberationDepth: input.deliberationDepth,
     status: 'round1_blind',
     paused: false,
+    archived: false,
+    archivedAt: null,
     round: 1,
     maxRounds: effectiveMaxRounds,
     quorumCount,
