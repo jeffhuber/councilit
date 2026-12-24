@@ -868,13 +868,13 @@ export class HubAuthService {
     <button type="submit" style="padding:10px 18px;font-weight:600;border-radius:8px;cursor:pointer;">Approve &amp; Connect</button>`
         : googleSignInUrl
           ? `<details style="margin:12px 0 16px;">
-      <summary style="cursor:pointer;font-size:13px;color:#475569;">Or approve with COUNCIL_OWNER_KEY fallback</summary>
-      <label style="display:block;margin-top:10px;">Owner Approval Passphrase (COUNCIL_OWNER_KEY):<br/>
+      <summary style="cursor:pointer;font-size:13px;color:#475569;">Or approve with Owner Token fallback</summary>
+      <label style="display:block;margin-top:10px;">Owner Token (or legacy COUNCIL_OWNER_KEY):<br/>
         <input type="password" name="owner_key" required style="width:100%;padding:8px;margin:6px 0 12px;box-sizing:border-box;" />
       </label>
-      <button type="submit" style="padding:10px 18px;font-weight:600;border-radius:8px;cursor:pointer;">Approve with Owner Key</button>
+      <button type="submit" style="padding:10px 18px;font-weight:600;border-radius:8px;cursor:pointer;">Approve with Owner Token</button>
     </details>`
-          : `<label>Owner Approval Passphrase (COUNCIL_OWNER_KEY):<br/>
+          : `<label>Owner Token (or legacy COUNCIL_OWNER_KEY):<br/>
       <input type="password" name="owner_key" required style="width:100%;padding:8px;margin:6px 0 16px;box-sizing:border-box;" />
     </label>
     <button type="submit" style="padding:10px 18px;font-weight:600;border-radius:8px;cursor:pointer;">Approve &amp; Connect</button>`;
