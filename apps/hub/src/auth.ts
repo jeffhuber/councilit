@@ -184,11 +184,12 @@ const OAUTH_REGISTER_MAX_PER_IP = 20;
 const OAUTH_REGISTER_MAX_TRACKED_IPS = 5000;
 
 function isLoopbackHostname(host: string): boolean {
-  return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  return host === 'localhost' || host === '127.0.0.1';
 }
 
 export function isAllowedOAuthRedirectUri(raw: unknown): raw is string {
   if (typeof raw !== 'string' || raw.length === 0 || raw.length > OAUTH_MAX_REDIRECT_URI_LENGTH) return false;
+  if (/[\u0000-\u0020\u007f]/.test(raw)) return false;
   let url: URL;
   try {
     url = new URL(raw);
@@ -987,7 +988,7 @@ export class HubAuthService {
     </label>
     <label style="display:block;margin:0 0 12px;font-size:13px;">
       <input type="checkbox" name="grant_owner" value="on"${trustedCallback ? ' checked' : ''} />
-      Grant owner control (start, steer &amp; accept councils)
+      Grant owner control (start, steer &amp; accept councils; without it the seat must already be named in a council to read or post)
     </label>
     ${keyInputHtml}
   </form>
@@ -1043,7 +1044,7 @@ export class HubAuthService {
       const explicitVendor =
         typeof vendor === 'string' && (VALID_VENDORS as readonly string[]).includes(vendor) ? vendor : null;
       const attestedVendor = explicitVendor ?? 'custom';
-      const scopes = ['council:read', 'council:post'];
+      const scopes = ['council:read', 'council:post', 'council:oauth'];
       if (grant_owner === 'on' || grant_owner === 'true' || grant_owner === '1') scopes.push('council:owner');
       if (explicitVendor && explicitVendor !== 'custom') scopes.push('council:vendor_verified');
       const code = `ci_code_${randomBytes(18).toString('base64url')}`;

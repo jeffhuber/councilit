@@ -380,6 +380,11 @@ const MCP_TOOLS = [
   },
 ];
 
+// OAuth-issued tokens carry an approver-typed seat name, so (like owner tokens) they need council:vendor_verified to act as a verified seat.
+function requiresVendorAttestation(auth: AuthContext): boolean {
+  return auth.isOwner || auth.scopes.includes('council:oauth');
+}
+
 function canUpgradeUnverifiedSeat(
   council: Council,
   existing: Council['seats'][number],
@@ -402,7 +407,7 @@ function hasSeatVerifiedData(council: Council, existing: Council['seats'][number
 }
 
 function hasUnverifiedSeatCollision(council: Council, auth: AuthContext): boolean {
-  if (auth.isGlobalAdmin || !auth.isOwner) return false;
+  if (auth.isGlobalAdmin || !requiresVendorAttestation(auth)) return false;
   const existing = council.seats.find((s) => s.seatId === auth.seatId);
   if (!existing) return false;
   if (canUpgradeUnverifiedSeat(council, existing, auth)) return false;
@@ -468,7 +473,7 @@ function assertSeatVendorMatches(council: Council, auth: AuthContext, mode: 'rea
   const existingVendor = normalizeVendor(existing.vendor);
   if (
     mode === 'write' &&
-    auth.isOwner &&
+    requiresVendorAttestation(auth) &&
     hasSeatVerifiedData(council, existing) &&
     !auth.scopes.includes('council:vendor_verified')
   ) {
@@ -477,7 +482,7 @@ function assertSeatVendorMatches(council: Council, auth: AuthContext, mode: 'rea
   if (existingVendor !== authVendor) {
     // Preserve access for legacy non-owner seat tokens issued without an explicit vendor ('custom').
     // contributionVendorVerified / chairVendorVerified still require a non-custom verified vendor match.
-    if (!auth.isOwner && authVendor === 'custom') return;
+    if (!requiresVendorAttestation(auth) && authVendor === 'custom') return;
     // Allow legacy custom seats to transition to an owner-attested vendor.
     if (canUpgradeUnverifiedSeat(council, existing, auth)) return;
     if (mode === 'read' && auth.isOwner) return;
@@ -1133,11 +1138,11 @@ export function mountMcpEndpoint(
             initialSeatCursor,
           );
           // Bind vendor verification strictly to this submitted contribution (never retroactively upgrading earlier unverified posts).
-          // Server-issued per-seat tokens (!authCtx.isOwner) are owner-attested at issuance; OAuth owner tokens require council:vendor_verified.
+          // Server-issued per-seat tokens are owner-attested at issuance; OAuth and owner tokens require council:vendor_verified.
           const seatedRecord = council.seats.find((s) => s.seatId === effectiveSeatId);
           const normAuthVendor = normalizeVendor(authCtx.vendor);
           const tokenAttestsVendor =
-            !authCtx.isOwner || authCtx.scopes.includes('council:vendor_verified');
+            !requiresVendorAttestation(authCtx) || authCtx.scopes.includes('council:vendor_verified');
           const ollamaModelAttested =
             normAuthVendor !== 'ollama' ||
             (Boolean(seatedRecord) &&
@@ -1255,7 +1260,7 @@ export function mountMcpEndpoint(
           const chairSeat = council.seats.find((s) => s.seatId === council.chairSeatId);
           const normChairVendor = normalizeVendor(authCtx.vendor);
           const expectedBriefRev = Number(args.expected_brief_revision);
-          const chairTokenAttestsVendor = !authCtx.isOwner || authCtx.scopes.includes('council:vendor_verified');
+          const chairTokenAttestsVendor = !requiresVendorAttestation(authCtx) || authCtx.scopes.includes('council:vendor_verified');
           const chairOllamaModelAttested =
             normChairVendor !== 'ollama' ||
             (Boolean(chairSeat) &&

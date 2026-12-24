@@ -653,6 +653,26 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
     expect(unattestedWriteOut.accepted).toBe(true);
     expect(unattestedWriteOut.contribution.seatId).toBe(`oauth_alias:${unattestedClaudeRec.id}`);
     expect(unattestedWriteOut.contribution.vendorVerified).toBe(false);
+    // Regression: non-owner OAuth token (council:oauth) reusing a verified seat ID MUST NOT post as that verified seat
+    const { rawToken: oauthNonOwnerTok } = await hub.auth.issueSeatToken({
+      workspaceId: 'personal',
+      councilId: null,
+      seatId: 'claude-code',
+      vendor: 'custom',
+      scopes: ['council:read', 'council:post', 'council:oauth'],
+    });
+    const nonOwnerSpoofRpc = (await (await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${oauthNonOwnerTok}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 23, method: 'tools/call', params: { name: 'council_post', arguments: { council_id: 'CI-ROOM-1', expected_brief_revision: 1, kind: 'proposal', summary: 'Spoofed', body: 'Spoofed verified seat' } } }),
+    })).json()) as { result?: { isError?: boolean; content: Array<{ text: string }> }; error?: unknown };
+    const spoofText = nonOwnerSpoofRpc.result?.content[0]?.text ?? '';
+    if (!nonOwnerSpoofRpc.error && !nonOwnerSpoofRpc.result?.isError && spoofText.startsWith('{')) {
+      const spoofOut = JSON.parse(spoofText) as { contribution?: { seatId: string; vendorVerified: boolean } };
+      expect(spoofOut.contribution?.seatId).not.toBe('claude-code');
+      expect(spoofOut.contribution?.vendorVerified).not.toBe(true);
+    }
+    expect((await hub.store.getCouncil('CI-ROOM-1'))!.contributions.some((c) => c.summary === 'Spoofed' && c.vendorVerified === true)).toBe(false);
     const afterAliasCouncil = (await hub.store.getCouncil('CI-ROOM-1'))!;
     expect(afterAliasCouncil.assignments.find((a) => a.seatId === 'claude-code' && a.phase === 'round1_blind')?.status).toBe('active');
     // Unattested OAuth token still CANNOT impersonate a verified chair on council_propose_draft

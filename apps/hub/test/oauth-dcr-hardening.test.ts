@@ -42,7 +42,7 @@ describe('OAuth DCR redirect URI hardening', () => {
   };
 
   it('rejects non-https, credentialed, fragment, and excessive redirect URIs at registration', async () => {
-    for (const uri of ['http://evil.example/cb', 'javascript:alert(1)', 'data:text/html,hi', 'ftp://evil.example/cb', 'https://user:pw@evil.example/cb', 'https://evil.example/cb#frag', 'not a url']) {
+    for (const uri of ['http://evil.example/cb', 'javascript:alert(1)', 'data:text/html,hi', 'ftp://evil.example/cb', 'https://user:pw@evil.example/cb', 'https://evil.example/cb#frag', 'https://evil.example/c\nb', 'http://[::1]:8080/cb', 'not a url']) {
       const res = await register({ client_name: 'Claude', redirect_uris: [uri] });
       expect(res.status, uri).toBe(400);
     }
@@ -64,7 +64,7 @@ describe('OAuth DCR redirect URI hardening', () => {
 
     const defaultScopes = await approve(client_id, evilUri);
     expect(defaultScopes).not.toContain('council:owner');
-    expect(defaultScopes).toEqual(expect.arrayContaining(['council:read', 'council:post']));
+    expect(defaultScopes).toEqual(expect.arrayContaining(['council:read', 'council:post', 'council:oauth']));
     expect(await approve(client_id, evilUri, { grant_owner: 'on' })).toContain('council:owner');
 
     const trustedUri = 'https://claude.ai/api/mcp/auth_callback';
