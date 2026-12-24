@@ -61,7 +61,7 @@ Google Sign-In, Email Magic Link, and first-run Bootstrap issue `HttpOnly`, `Sam
    * Create a Google OAuth 2.0 Web Client with authorized redirect URI `https://<your-domain>/auth/google/callback` and set `GOOGLE_OAUTH_CLIENT_ID` + `GOOGLE_OAUTH_CLIENT_SECRET`.
 3. **Owner Token (Recovery / Automation):**
    * Sign in with the Owner Token derived from `COUNCIL_MASTER_SECRET` (or legacy `COUNCIL_OWNER_KEY`) sent via `Authorization: Bearer`.
-   * Invite, update, or immediately revoke team members per workspace live from **People & Workspace Access** (`/api/admin/users`).
+   * Create custom workspaces (`POST /api/admin/workspaces`) and invite, update, or immediately revoke team members per workspace live from **People & Workspace Access** (`/api/admin/users`).
 
 ---
 

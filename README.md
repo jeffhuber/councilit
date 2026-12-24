@@ -54,9 +54,11 @@ councilit/
 ├── LICENSE                          # MIT License
 ├── SECURITY.md                      # Security invariants & vulnerability reporting policy
 ├── .env.example                     # Zero-secret environment variable template (Hub + Runner)
-├── .code-mower/policy.yml           # Code Mower solo policy (P0/P1 blockers, cross-vendor audits)
+├── .code-mower/                     # Code Mower solo policy (policy.yml) & builder rules (AGENT_RULES.md)
 ├── .github/
 │   ├── actions/council-review/      # Reusable GitHub PR Review Action (action.yml)
+│   ├── ISSUE_TEMPLATE/              # Bug report & feature request templates
+│   ├── PULL_REQUEST_TEMPLATE.md     # Standard PR checklist
 │   └── workflows/ci.yml             # Node 22 build, typecheck & unit test CI
 ├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
 ├── docs/
@@ -71,8 +73,8 @@ councilit/
 ├── packages/
 │   └── shared/                      # Protocol engine, Zod schemas, models registry, Quorate merge rules, readouts, design sandbox, PII guard, analytics/ROI, decision memory
 ├── apps/
-│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (012), MCP, OAuth 2.1, Google Sign-In, Magic Link & Bootstrap API, single-key gateway providers, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI, /demo, scanned-PDF/video/URL evidence, Google Docs export, Share links, Email intake, WS broker
-│   ├── web/                         # React/TS Editorial Studio War Room PWA (Projects, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin modal, /analytics ROI & Rubric breakdown, /settings diagnostics, Add to Home Screen)
+│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (014), dynamic workspaces, council archiving, MCP, OAuth 2.1, Google Sign-In, Magic Link & Bootstrap API, single-key gateway providers, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI, /demo, scanned-PDF/video/URL evidence, Google Docs export, Share links, Email intake, WS broker
+│   ├── web/                         # React/TS Editorial Studio War Room PWA (Projects, Active/Archived sidebar filter, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin & workspace modal, /analytics ROI & Rubric breakdown, /settings diagnostics, Add to Home Screen)
 │   └── runner/                      # Mac Studio / local outbound WS runner (6-digit `councilit-runner pair`, ephemeral proposer & Chair turn tokens, claude -p, agy -p, codex exec, loopback Ollama + local Chair synthesis)
 ├── scripts/
 │   ├── install-runner-launchd.sh    # Installs persistent ai.councilit.runner launchd agent

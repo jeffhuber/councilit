@@ -19,7 +19,7 @@ function readPackageVersion(): string {
     const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
     if (typeof parsed.version === 'string' && parsed.version.trim()) return parsed.version.trim();
   } catch { /* fallback below */ }
-  return '0.1.0';
+  return '0.2.0';
 }
 
 export const RUNNER_VERSION = readPackageVersion();
