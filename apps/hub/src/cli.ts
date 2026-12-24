@@ -17,7 +17,7 @@ export interface CliDeps {
 }
 
 const DEFAULT_HUB_URL = 'https://councilit.ai';
-const WORKSPACES = new Set<WorkspaceId>(['personal', 'family', 'angel', 'triatomic']);
+const WORKSPACE_RE = /^[a-z0-9](?:[a-z0-9]|_(?=[a-z0-9])){0,31}$/;
 const DEPTHS = new Set<DeliberationDepth>(['quick', 'thorough']);
 const CATEGORIES = new Set<ProblemCategory>(['consumer', 'code_review', 'hardware', 'strategy', 'ui_design', 'general']);
 const EXPORT_FORMATS = new Set(['md', 'pdf', 'html'] as const);
@@ -172,7 +172,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       const workspaceId = String(v.workspace ?? 'personal') as WorkspaceId;
       const deliberationDepth = String(v.depth ?? 'quick') as DeliberationDepth;
       const category = v.category !== undefined ? (String(v.category) as ProblemCategory) : undefined;
-      if (!WORKSPACES.has(workspaceId)) { err(`Invalid --workspace "${workspaceId}".`); return 1; }
+      if (!WORKSPACE_RE.test(workspaceId)) { err(`Invalid --workspace "${workspaceId}".`); return 1; }
       if (!DEPTHS.has(deliberationDepth)) { err(`Invalid --depth "${deliberationDepth}" (quick|thorough).`); return 1; }
       if (category !== undefined && !CATEGORIES.has(category)) { err(`Invalid --category "${category}".`); return 1; }
       const allowPaidCloudSeats = Boolean(v.paid);

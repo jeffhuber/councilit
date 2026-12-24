@@ -2,7 +2,7 @@ import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import {
-  buildCouncilReadout, createCouncil, MAX_ATTACHMENTS_PER_COUNCIL, MAX_ATTACHMENT_BYTES, MAX_HOSTED_CLOUD_BUDGET_CAP_USD, scanSensitiveData,
+  buildCouncilReadout, createCouncil, MAX_ATTACHMENTS_PER_COUNCIL, MAX_ATTACHMENT_BYTES, MAX_HOSTED_CLOUD_BUDGET_CAP_USD, scanSensitiveData, WorkspaceIdSchema,
   type AllowedAttachmentMime, type Council, type CouncilAttachment, type DataClass, type DeliberationDepth, type SeatConfig, type WorkspaceId,
 } from '@councilit/shared';
 import { htmlToSafePlainText, isPrivateOrReservedIp, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
@@ -17,8 +17,8 @@ export interface EmailIntakeDeps { store: CouncilStore; auth: HubAuthService; cl
 export interface InboundWebhookResult { status: number; body: Record<string, unknown>; }
 
 const DEFAULT_DOMAINS = ['councilit.com', 'councilit.ai'];
-const ALIAS_LOCALS = ['ask', 'personal', 'family', 'angel', 'triatomic'] as const;
-const EXPLICIT_ALIAS: Record<string, WorkspaceId> = { personal: 'personal', 'ask+personal': 'personal', family: 'family', 'ask+family': 'family', angel: 'angel', 'ask+angel': 'angel', triatomic: 'triatomic', 'ask+triatomic': 'triatomic' };
+const DEFAULT_KNOWN_WORKSPACES = new Set<WorkspaceId>(['personal', 'family', 'angel', 'triatomic']);
+const DEFAULT_DISPLAY_ALIASES = ['ask', 'personal'] as const;
 const SUPPORTED_MIMES = new Set<AllowedAttachmentMime>(['application/pdf', 'text/plain', 'text/markdown', 'text/html']);
 const DONE_STATUSES = new Set<Council['status']>(['ready_to_accept', 'needs_evidence', 'needs_preference', 'degraded', 'accepted']);
 const LOOP_PRECEDENCES = new Set(['bulk', 'list', 'auto_reply', 'junk']);
@@ -68,9 +68,10 @@ export function verifyInboundWebhookSignature(rawBody: Buffer, headers: Record<s
   return sig.split(/\s+/).some((p) => { const i = p.indexOf(','); if (i <= 0 || p.slice(0, i) !== 'v1') return false; const b = Buffer.from(p.slice(i + 1), 'utf8'); return b.length === expected.length && timingSafeEqual(b, expected); });
 }
 
-export function resolveInboundAlias(params: { from: string; to?: string | string[]; cc?: string | string[]; headers?: unknown; domains?: string[]; mailFromAddress?: string }):
+export function resolveInboundAlias(params: { from: string; to?: string | string[]; cc?: string | string[]; headers?: unknown; domains?: string[]; mailFromAddress?: string; knownWorkspaces?: Iterable<WorkspaceId> }):
   | { ok: true; senderEmail: string; alias: string; explicitWorkspace: WorkspaceId | null; explicitWorkspaces: WorkspaceId[] } | { ok: false; reason: string } {
   const allowed = new Set((params.domains?.length ? params.domains : DEFAULT_DOMAINS).map((d) => d.trim().toLowerCase()).filter(Boolean));
+  const knownWs = params.knownWorkspaces ? new Set(params.knownWorkspaces) : DEFAULT_KNOWN_WORKSPACES;
   const senderEmail = extractBareEmail(params.from), selfFrom = extractBareEmail(params.mailFromAddress ?? '');
   if (!senderEmail) return { ok: false, reason: 'invalid_sender' };
   if (allowed.has(senderEmail.slice(senderEmail.indexOf('@') + 1)) || (selfFrom && senderEmail === selfFrom)) return { ok: false, reason: 'loop_sender' };
@@ -83,11 +84,17 @@ export function resolveInboundAlias(params: { from: string; to?: string | string
     if (!bare) continue;
     const at = bare.indexOf('@'), local = bare.slice(0, at);
     if (!allowed.has(bare.slice(at + 1))) continue;
-    if (Object.prototype.hasOwnProperty.call(EXPLICIT_ALIAS, local)) {
-      const ws = EXPLICIT_ALIAS[local];
+    if (local === 'ask') {
+      if (!askAlias) askAlias = bare;
+      continue;
+    }
+    const wsCandidate = local.startsWith('ask+') ? local.slice(4) : knownWs.has(local as WorkspaceId) ? local : '';
+    const parsedWs = wsCandidate ? WorkspaceIdSchema.safeParse(wsCandidate) : null;
+    if (parsedWs?.success) {
+      const ws = parsedWs.data;
       if (!explicit) explicit = { alias: bare, ws };
       if (!explicitWorkspaces.includes(ws)) explicitWorkspaces.push(ws);
-    } else if (local === 'ask' && !askAlias) askAlias = bare;
+    }
   }
   if (explicit) return { ok: true, senderEmail, alias: explicit.alias, explicitWorkspace: explicit.ws, explicitWorkspaces };
   return askAlias ? { ok: true, senderEmail, alias: askAlias, explicitWorkspace: null, explicitWorkspaces: [] } : { ok: false, reason: 'unrecognized_alias' };
@@ -124,7 +131,7 @@ export class EmailIntakeService {
   }
 
   isEnabled(): boolean { return Boolean(this.secret && this.apiKey); }
-  getAliases(): string[] { const dom = this.domains[0] ?? 'councilit.com'; return ALIAS_LOCALS.map((l) => `${l}@${dom}`); }
+  getAliases(): string[] { const dom = this.domains[0] ?? 'councilit.com'; return DEFAULT_DISPLAY_ALIASES.map((l) => `${l}@${dom}`); }
 
   private async sendResend(payload: Record<string, unknown>): Promise<void> {
     if (!this.apiKey) throw new Error('resend_api_key_not_configured');
@@ -144,8 +151,9 @@ export class EmailIntakeService {
     try { const p = JSON.parse(rawBody.toString('utf8')) as unknown; if (!p || typeof p !== 'object' || Array.isArray(p)) return { status: 400, body: { error: 'invalid_payload' } }; event = p as Record<string, unknown>; } catch { return { status: 400, body: { error: 'invalid_json' } }; }
     if (event.type !== 'email.received') return { status: 200, body: { ok: true, ignored: true, reason: 'unsupported_event_type' } };
     const data = (event.data && typeof event.data === 'object' && !Array.isArray(event.data) ? event.data : {}) as Record<string, unknown>;
+    const knownWorkspaces = await this.deps.auth.listKnownWorkspaces();
     const routed = resolveInboundAlias({
-      from: typeof data.from === 'string' ? data.from : '', headers: data.headers, domains: this.domains, mailFromAddress: this.fromAddr,
+      from: typeof data.from === 'string' ? data.from : '', headers: data.headers, domains: this.domains, mailFromAddress: this.fromAddr, knownWorkspaces,
       to: Array.isArray(data.to) || typeof data.to === 'string' ? (data.to as string | string[]) : [], cc: Array.isArray(data.cc) || typeof data.cc === 'string' ? (data.cc as string | string[]) : [],
     });
     if (!routed.ok) return { status: 200, body: { ok: true, ignored: true, reason: routed.reason } };

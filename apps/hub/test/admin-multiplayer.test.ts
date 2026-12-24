@@ -123,8 +123,29 @@ describe('Admin Access Control & Multiplayer Human Rooms', () => {
     const acc = await req('POST', '/api/councils/CI-FAM-MP/accept', jeff.cookie, { draftHash: draft.draftHash });
     expect(((await acc.json()) as { council: Council }).council.accepted?.ownerName).toBe('Jeff');
 
-    // Owner cannot self-grant angel; DB-invited users cannot be granted global admin
+    // Owner cannot self-grant angel (via /users or /workspaces); DB-invited users cannot be granted global admin
     expect((await req('POST', '/api/admin/users', jeff.cookie, { email: 'jeff@example.com', allowedWorkspaces: ['personal', 'angel'], isAdmin: true })).status).toBe(403);
+    expect((await req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'angel' })).status).toBe(409);
     expect((await req('POST', '/api/admin/users', jeff.cookie, { email: 'scoped@example.com', allowedWorkspaces: ['family'], isAdmin: true })).status).toBe(400);
+
+    // Existing private workspace with resources cannot be claimed via POST /api/admin/workspaces
+    await hub.store.createProject({
+      id: 'prj_private_ws', workspaceId: 'private_ws', name: 'Secret', description: '', color: 'stone', icon: 'folder',
+      defaultContext: '', defaultConstraints: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    });
+    expect((await req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'private_ws' })).status).toBe(409);
+
+    // Owner can create a brand-new dynamic workspace slug atomically (concurrent duplicate returns 409) and convene a council in it
+    const [createWs1, createWs2] = await Promise.all([
+      req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'engineering', displayName: 'Engineering' }),
+      req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'engineering', displayName: 'Engineering' }),
+    ]);
+    expect([createWs1.status, createWs2.status].sort()).toEqual([201, 409]);
+    const engCouncil = await req('POST', '/api/councils', jeff.cookie, {
+      id: 'CI-ENG-1', workspaceId: 'engineering', title: 'Eng Architecture', problem: 'Compare two queues.', chairSeatId: 'chair',
+      seats: [{ seatId: 'chair', displayName: 'Chair', vendor: 'anthropic', modelId: 'm', wakeMode: 'manual', role: 'chair', leaseSeconds: 300 }],
+    });
+    expect(engCouncil.status).toBe(201);
+    expect(((await engCouncil.json()) as { council: Council }).council.workspaceId).toBe('engineering');
   });
 });

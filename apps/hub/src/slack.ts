@@ -39,7 +39,7 @@ export function parseSlackCouncilCommand(rawText: string): ParsedSlackCouncilCom
     }
     return ' ';
   });
-  if (invalidWs) return { ok: false, error: 'Invalid [ws:<workspace>] flag. Allowed: personal, family, angel, triatomic.' };
+  if (invalidWs) return { ok: false, error: 'Invalid [ws:<workspace>] flag. Use a lowercase workspace slug (e.g. personal).' };
   if (wsConflict) return { ok: false, error: 'Conflicting [ws:<workspace>] flags; specify at most one workspace.' };
 
   const problem = stripped.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/[ \t]{2,}/g, ' ').trim().slice(0, 24_000);

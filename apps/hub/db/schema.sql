@@ -1,7 +1,7 @@
--- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 012_m8_web_push)
+-- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 013_m9_dynamic_workspaces)
 
 CREATE TABLE IF NOT EXISTS workspaces (
-  id TEXT PRIMARY KEY CHECK (id IN ('personal', 'family', 'angel', 'triatomic')),
+  id TEXT PRIMARY KEY CHECK (id ~ '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$' AND char_length(id) <= 32),
   display_name TEXT NOT NULL,
   google_account TEXT,
   drive_folder_id TEXT,
@@ -9,16 +9,12 @@ CREATE TABLE IF NOT EXISTS workspaces (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- Idempotent migration for existing Milestone 1 databases
+-- Idempotent migration for existing databases (widens legacy enum CHECK to validated slug pattern)
 ALTER TABLE workspaces DROP CONSTRAINT IF EXISTS workspaces_id_check;
-ALTER TABLE workspaces ADD CONSTRAINT workspaces_id_check CHECK (id IN ('personal', 'family', 'angel', 'triatomic'));
+ALTER TABLE workspaces ADD CONSTRAINT workspaces_id_check CHECK (id ~ '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$' AND char_length(id) <= 32);
 
 INSERT INTO workspaces (id, display_name, google_account, drive_folder_id)
-VALUES
-  ('personal', 'Personal', NULL, NULL),
-  ('family', 'Family', NULL, NULL),
-  ('angel', 'Shared', NULL, NULL),
-  ('triatomic', 'Work', NULL, NULL)
+VALUES ('personal', 'Personal', NULL, NULL)
 ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -406,4 +402,8 @@ ON CONFLICT (version) DO NOTHING;
 
 INSERT INTO schema_migrations (version, description)
 VALUES ('012_m8_web_push', 'Milestone 8a Web Push subscriptions for ambient council notifications')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('013_m9_dynamic_workspaces', 'Milestone 9 dynamic slug-validated workspaces replacing legacy hardcoded enum')
 ON CONFLICT (version) DO NOTHING;

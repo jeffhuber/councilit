@@ -50,7 +50,7 @@ export function mountBootstrapRoutes(app: Express, deps: BootstrapRouteDeps): vo
     const displayName = typeof body.displayName === 'string' ? body.displayName.trim().slice(0, 120) : '';
     const state = await store.completeBootstrapOnce({ ownerEmail: email, ownerName: displayName });
     if (!state) { res.status(409).json({ error: 'already_bootstrapped' }); return; }
-    const user = await auth.createSessionForUser(req, res, { email: state.ownerEmail, name: state.ownerName || state.ownerEmail, allowedWorkspaces: ['personal', 'family', 'triatomic'], isAdmin: true, authMethod: 'bootstrap' });
+    const user = await auth.createSessionForUser(req, res, { email: state.ownerEmail, name: state.ownerName || state.ownerEmail, allowedWorkspaces: ['personal'], isAdmin: true, authMethod: 'bootstrap' });
     res.status(200).json({ ok: true, user, bootstrappedAt: state.bootstrappedAt });
   });
 }

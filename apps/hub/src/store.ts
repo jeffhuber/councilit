@@ -2,10 +2,15 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
-import { ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
+import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
-export const CURRENT_SCHEMA_VERSION = '012_m8_web_push';
+export const CURRENT_SCHEMA_VERSION = '013_m9_dynamic_workspaces';
+
+export interface WorkspaceRecord {
+  id: WorkspaceId;
+  displayName: string;
+}
 
 export async function applyProjectDefaults(
   store: CouncilStore,
@@ -149,6 +154,12 @@ export interface PushSubscriptionRecord {
 export interface CouncilStore {
   init(): Promise<void>;
   getSchemaVersion(): Promise<string>;
+  listWorkspaces(): Promise<WorkspaceRecord[]>;
+  ensureWorkspaces(workspaces: Array<WorkspaceId | WorkspaceRecord>): Promise<void>;
+  createWorkspaceIfAbsent(
+    workspace: WorkspaceRecord,
+    grantToOwner?: { email: string; displayName: string; fallbackWorkspaces: WorkspaceId[] },
+  ): Promise<boolean>;
   createCouncilIfAbsent(
     council: Council,
     eventType?: string,
@@ -185,6 +196,7 @@ export interface CouncilStore {
     expected?: { clientId: string; redirectUri: string; codeChallenge: string },
   ): Promise<OAuthCodeRecord | null>;
   saveUserSession(session: UserSessionRecord): Promise<void>;
+  addWorkspaceToActiveSession(sessionId: string, workspaceId: WorkspaceId): Promise<void>;
   findUserSession(id: string): Promise<UserSessionRecord | null>;
   deleteUserSession(id: string): Promise<void>;
   deleteUserSessionsByEmail(email: string): Promise<string[]>;
@@ -262,11 +274,63 @@ export class MemoryCouncilStore implements CouncilStore {
   private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
   private magicLinkTokens = new Map<string, MagicLinkTokenRecord>();
   private pushSubscriptions = new Map<string, PushSubscriptionRecord>();
+  private workspaces = new Map<WorkspaceId, string>([['personal', 'Personal']]);
   private bootstrapState: HubBootstrapStateRecord | null = null;
 
   async init(): Promise<void> {}
   async getSchemaVersion(): Promise<string> {
     return CURRENT_SCHEMA_VERSION;
+  }
+  async listWorkspaces(): Promise<WorkspaceRecord[]> {
+    return [...this.workspaces.entries()]
+      .sort(([a], [b]) => (a === 'personal' ? -1 : b === 'personal' ? 1 : a.localeCompare(b)))
+      .map(([id, displayName]) => ({ id, displayName }));
+  }
+  async ensureWorkspaces(workspaces: Array<WorkspaceId | WorkspaceRecord>): Promise<void> {
+    for (const item of workspaces) {
+      const id = typeof item === 'string' ? item : item.id;
+      const displayName = typeof item === 'string' ? formatWorkspaceLabel(id) : (item.displayName.trim() || formatWorkspaceLabel(id));
+      if (!this.workspaces.has(id)) this.workspaces.set(id, displayName);
+    }
+  }
+  private hasWorkspaceInUse(id: WorkspaceId): boolean {
+    if (this.workspaces.has(id) || this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return true;
+    for (const c of this.councils.values()) if (c.workspaceId === id) return true;
+    for (const p of this.projects.values()) if (p.workspaceId === id) return true;
+    for (const u of this.userAccess.values()) if (u.allowedWorkspaces.includes(id)) return true;
+    for (const t of this.tokens.values()) if (t.workspaceId === id) return true;
+    for (const t of this.runnerTokens.values()) if (t.workspaceId === id) return true;
+    for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return true;
+    for (const s of this.shareLinks.values()) if (s.workspaceId === id) return true;
+    for (const p of this.pushSubscriptions.values()) if (p.workspaceId === id) return true;
+    for (const e of this.emailIntakeJobs.values()) if (e.workspaceId === id) return true;
+    return false;
+  }
+  async createWorkspaceIfAbsent(
+    workspace: WorkspaceRecord,
+    grantToOwner?: { email: string; displayName: string; fallbackWorkspaces: WorkspaceId[] },
+  ): Promise<boolean> {
+    if (this.hasWorkspaceInUse(workspace.id)) return false;
+    if (grantToOwner) {
+      const norm = grantToOwner.email.trim().toLowerCase();
+      const existing = this.userAccess.get(norm);
+      if (existing && (!existing.isAdmin || existing.allowedWorkspaces.length === 0)) {
+        throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+      }
+      const baseWs = existing?.allowedWorkspaces ?? grantToOwner.fallbackWorkspaces;
+      if (baseWs.length === 0) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+      const nextWs = baseWs.includes(workspace.id) ? [...baseWs] : [...baseWs, workspace.id];
+      const now = new Date().toISOString();
+      this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
+      this.userAccess.set(norm, {
+        email: norm, displayName: existing?.displayName ?? grantToOwner.displayName,
+        allowedWorkspaces: nextWs, isAdmin: true,
+        createdAt: existing?.createdAt ?? now, updatedAt: now,
+      });
+      return true;
+    }
+    this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
+    return true;
   }
 
   private assertValidProjectRef(council: Council): void {
@@ -286,6 +350,9 @@ export class MemoryCouncilStore implements CouncilStore {
   ): Promise<boolean> {
     if (this.councils.has(council.id)) return false;
     this.assertValidProjectRef(council);
+    if (!this.workspaces.has(council.workspaceId)) {
+      this.workspaces.set(council.workspaceId, formatWorkspaceLabel(council.workspaceId));
+    }
     this.councils.set(council.id, structuredClone(council));
     for (const file of attachmentFiles) {
       this.attachmentFiles.set(`${file.councilId}:${file.id}`, { ...file, dataBytes: Buffer.from(file.dataBytes) });
@@ -482,6 +549,11 @@ export class MemoryCouncilStore implements CouncilStore {
   }
 
   async deleteUserSession(id: string): Promise<void> { this.userSessions.delete(id); }
+  async addWorkspaceToActiveSession(sessionId: string, workspaceId: WorkspaceId): Promise<void> {
+    const s = this.userSessions.get(sessionId);
+    if (!s || Date.parse(s.expiresAt) <= Date.now() || s.allowedWorkspaces.includes(workspaceId)) return;
+    s.allowedWorkspaces = [...s.allowedWorkspaces, workspaceId];
+  }
   async deleteUserSessionsByEmail(email: string): Promise<string[]> {
     const norm = email.trim().toLowerCase();
     const deleted: string[] = [];
@@ -519,7 +591,7 @@ export class MemoryCouncilStore implements CouncilStore {
     if (this.bootstrapState || this.userAccess.size > 0) return null;
     const now = new Date().toISOString(), email = input.ownerEmail.trim().toLowerCase(), name = input.ownerName.trim();
     this.bootstrapState = { ownerEmail: email, ownerName: name, bootstrappedAt: now };
-    this.userAccess.set(email, { email, displayName: name, allowedWorkspaces: ['personal', 'family', 'triatomic'], isAdmin: true, createdAt: now, updatedAt: now });
+    this.userAccess.set(email, { email, displayName: name, allowedWorkspaces: ['personal'], isAdmin: true, createdAt: now, updatedAt: now });
     return { ...this.bootstrapState };
   }
   async saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void> {
@@ -728,6 +800,10 @@ export class PostgresCouncilStore implements CouncilStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query(
+        'INSERT INTO workspaces (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING',
+        [council.workspaceId, formatWorkspaceLabel(council.workspaceId)],
+      );
       const ins = await client.query(
         `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, brief_revision, chair_seat_id, state_json, created_at, updated_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
@@ -981,6 +1057,7 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async createProject(project: Project): Promise<void> {
+    await this.ensureWorkspaces([project.workspaceId]);
     await this.pool.query(
       `INSERT INTO projects (id, workspace_id, name, description, color, icon, default_context, default_constraints, created_at, updated_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
@@ -1047,6 +1124,7 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async saveToken(record: SeatTokenRecord): Promise<void> {
+    await this.ensureWorkspaces([record.workspaceId]);
     const sql = `INSERT INTO seat_tokens (id, token_hash, workspace_id, council_id, seat_id, vendor, model_id, scopes, assignment_id, expires_at, revoked_at, created_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`;
     const params = [
@@ -1156,6 +1234,7 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async saveOAuthCode(code: OAuthCodeRecord): Promise<void> {
+    await this.ensureWorkspaces([code.workspaceId]);
     await this.pool.query('DELETE FROM oauth_codes WHERE expires_at <= NOW()');
     await this.pool.query(
       `INSERT INTO oauth_codes (code, client_id, redirect_uri, code_challenge, subject_seat_id, vendor, workspace_id, scopes, expires_at)
@@ -1261,6 +1340,14 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async deleteUserSession(id: string): Promise<void> { await this.pool.query('DELETE FROM user_sessions WHERE id = $1', [id]); }
+  async addWorkspaceToActiveSession(sessionId: string, workspaceId: WorkspaceId): Promise<void> {
+    await this.pool.query(
+      `UPDATE user_sessions
+       SET allowed_workspaces = array_append(allowed_workspaces, $2)
+       WHERE id = $1 AND expires_at > NOW() AND NOT ($2 = ANY(allowed_workspaces))`,
+      [sessionId, workspaceId],
+    );
+  }
   async deleteUserSessionsByEmail(email: string): Promise<string[]> {
     const res = await this.pool.query('DELETE FROM user_sessions WHERE LOWER(email) = $1 RETURNING id', [email.trim().toLowerCase()]);
     return res.rows.map((r) => String(r.id));
@@ -1338,7 +1425,7 @@ export class PostgresCouncilStore implements CouncilStore {
       await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
       const ins = await c.query(`INSERT INTO hub_bootstrap_state (id, owner_email, owner_name) SELECT 1, $1, $2 WHERE NOT EXISTS (SELECT 1 FROM user_workspace_access) ON CONFLICT (id) DO NOTHING RETURNING owner_email, owner_name, bootstrapped_at`, [email, name]);
       if ((ins.rowCount ?? 0) === 0) return null;
-      await c.query(`INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,TRUE,NOW(),NOW()) ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, is_admin = TRUE, updated_at = NOW()`, [email, name, ['personal', 'family', 'triatomic']]);
+      await c.query(`INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,TRUE,NOW(),NOW()) ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, is_admin = TRUE, updated_at = NOW()`, [email, name, ['personal']]);
       return this.mapBootRow(ins.rows[0] as Record<string, unknown>);
     });
   }
@@ -1354,6 +1441,7 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async saveSubscription(sub: Sep3415Subscription): Promise<void> {
+    await this.ensureWorkspaces([sub.workspaceId]);
     await this.pool.query(
       `INSERT INTO sep3415_subscriptions (id, workspace_id, council_id, seat_id, token_id, is_admin, event_types, webhook_url, signing_secret, active, created_at)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
@@ -1458,6 +1546,7 @@ export class PostgresCouncilStore implements CouncilStore {
     };
   }
   async saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean> {
+    await this.ensureWorkspaces([record.workspaceId]);
     await this.pool.query('DELETE FROM runner_pairing_codes WHERE expires_at <= NOW()');
     const res = await this.pool.query('INSERT INTO runner_pairing_codes (code_hash, workspace_id, created_by, expires_at, created_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (code_hash) DO NOTHING RETURNING code_hash',
       [record.codeHash, record.workspaceId, record.createdBy, record.expiresAt, record.createdAt]);
@@ -1470,6 +1559,7 @@ export class PostgresCouncilStore implements CouncilStore {
     return { codeHash: String(r.code_hash), workspaceId: r.workspace_id as WorkspaceId, createdBy: String(r.created_by), expiresAt: iso(r.expires_at), createdAt: iso(r.created_at) };
   }
   async saveRunnerToken(record: RunnerTokenRecord): Promise<void> {
+    await this.ensureWorkspaces([record.workspaceId]);
     await this.pool.query('INSERT INTO runner_tokens (id, token_hash, workspace_id, label, created_by, revoked_at, last_seen_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)',
       [record.id, record.tokenHash, record.workspaceId, record.label, record.createdBy, record.revokedAt, record.lastSeenAt, record.createdAt]);
   }
@@ -1512,6 +1602,7 @@ export class PostgresCouncilStore implements CouncilStore {
   }
 
   async upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void> {
+    await this.ensureWorkspaces([record.workspaceId]);
     await this.pool.query(
       `INSERT INTO workspace_settings (workspace_id, anthropic_model, openai_model, gemini_model, updated_by, updated_at)
        VALUES ($1,$2,$3,$4,$5,$6)
@@ -1557,9 +1648,61 @@ export class PostgresCouncilStore implements CouncilStore {
     return { workspaceId: r.workspace_id as WorkspaceId, accountEmail: String(r.account_email ?? ''), encryptedRefreshToken: String(r.encrypted_refresh_token), folderId: typeof r.folder_id === 'string' && r.folder_id.trim() ? r.folder_id.trim() : null, connectedBy: String(r.connected_by ?? ''), updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at) };
   }
   async upsertWorkspaceGoogleDocsAuth(r: WorkspaceGoogleDocsAuthRecord): Promise<void> {
+    await this.ensureWorkspaces([r.workspaceId]);
     await this.pool.query(`INSERT INTO workspace_google_docs_auth (workspace_id, account_email, encrypted_refresh_token, folder_id, connected_by, updated_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (workspace_id) DO UPDATE SET account_email=EXCLUDED.account_email, encrypted_refresh_token=EXCLUDED.encrypted_refresh_token, folder_id=EXCLUDED.folder_id, connected_by=EXCLUDED.connected_by, updated_at=EXCLUDED.updated_at`, [r.workspaceId, r.accountEmail, r.encryptedRefreshToken, r.folderId, r.connectedBy, r.updatedAt]);
   }
   async deleteWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<boolean> { return ((await this.pool.query('DELETE FROM workspace_google_docs_auth WHERE workspace_id = $1', [workspaceId])).rowCount ?? 0) > 0; }
+  async listWorkspaces(): Promise<WorkspaceRecord[]> {
+    const res = await this.pool.query("SELECT id, display_name FROM workspaces ORDER BY (id = 'personal') DESC, id ASC");
+    return res.rows.map((r) => ({ id: String(r.id) as WorkspaceId, displayName: String(r.display_name || formatWorkspaceLabel(String(r.id))) }));
+  }
+  async ensureWorkspaces(workspaces: Array<WorkspaceId | WorkspaceRecord>): Promise<void> {
+    for (const item of workspaces) {
+      const id = typeof item === 'string' ? item : item.id;
+      const displayName = typeof item === 'string' ? formatWorkspaceLabel(id) : (item.displayName.trim() || formatWorkspaceLabel(id));
+      await this.pool.query('INSERT INTO workspaces (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING', [id, displayName]);
+    }
+  }
+  async createWorkspaceIfAbsent(
+    workspace: WorkspaceRecord,
+    grantToOwner?: { email: string; displayName: string; fallbackWorkspaces: WorkspaceId[] },
+  ): Promise<boolean> {
+    const displayName = workspace.displayName.trim() || formatWorkspaceLabel(workspace.id);
+    return this.runAccessTx(async (c) => {
+      await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
+      const inUse = await c.query('SELECT 1 FROM user_workspace_access WHERE $1 = ANY(allowed_workspaces) LIMIT 1', [workspace.id]);
+      if ((inUse.rowCount ?? 0) > 0) return false;
+      let ownerGrant: { norm: string; ownerName: string; nextWs: WorkspaceId[] } | null = null;
+      if (grantToOwner) {
+        const norm = grantToOwner.email.trim().toLowerCase();
+        const cur = await c.query('SELECT display_name, allowed_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
+        if (cur.rowCount && (!cur.rows[0].is_admin || ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []).length === 0)) {
+          throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+        }
+        const baseWs: WorkspaceId[] = cur.rowCount ? ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []) : grantToOwner.fallbackWorkspaces;
+        if (baseWs.length === 0) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+        ownerGrant = {
+          norm,
+          ownerName: cur.rowCount ? String(cur.rows[0].display_name ?? '') : grantToOwner.displayName,
+          nextWs: baseWs.includes(workspace.id) ? [...baseWs] : [...baseWs, workspace.id],
+        };
+      }
+      const res = await c.query(
+        'INSERT INTO workspaces (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id',
+        [workspace.id, displayName],
+      );
+      if ((res.rowCount ?? 0) === 0) return false;
+      if (ownerGrant) {
+        await c.query(
+          `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at)
+           VALUES ($1,$2,$3,TRUE,NOW(),NOW())
+           ON CONFLICT (email) DO UPDATE SET allowed_workspaces = EXCLUDED.allowed_workspaces, updated_at = NOW()`,
+          [ownerGrant.norm, ownerGrant.ownerName, ownerGrant.nextWs],
+        );
+      }
+      return true;
+    });
+  }
   async getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null> {
     const res = await this.pool.query('SELECT drive_folder_id FROM workspaces WHERE id = $1', [workspaceId]);
     const v = res.rowCount ? res.rows[0]?.drive_folder_id : null; return typeof v === 'string' && v.trim() ? v.trim() : null;
@@ -1573,6 +1716,7 @@ export class PostgresCouncilStore implements CouncilStore {
     return { id: String(r.id), providerMessageId: String(r.provider_message_id), councilId: typeof r.council_id === 'string' ? r.council_id : null, workspaceId: r.workspace_id as WorkspaceId, senderEmail: String(r.sender_email), recipientAlias: String(r.recipient_alias), replySubject: String(r.reply_subject), inReplyTo: typeof r.in_reply_to === 'string' ? r.in_reply_to : null, status: r.status as EmailIntakeJobStatus, error: typeof r.error === 'string' ? r.error : null, createdAt: iso(r.created_at) ?? new Date().toISOString(), sentAt: iso(r.sent_at) };
   }
   async createEmailIntakeJobIfAbsent(j: EmailIntakeJobRecord): Promise<boolean> {
+    await this.ensureWorkspaces([j.workspaceId]);
     const res = await this.pool.query('INSERT INTO email_intake_jobs (id, provider_message_id, council_id, workspace_id, sender_email, recipient_alias, reply_subject, in_reply_to, status, error, created_at, sent_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (provider_message_id) DO NOTHING RETURNING id', [j.id, j.providerMessageId, j.councilId, j.workspaceId, j.senderEmail, j.recipientAlias, j.replySubject, j.inReplyTo, j.status, j.error, j.createdAt, j.sentAt]);
     return (res.rowCount ?? 0) > 0;
   }
@@ -1586,6 +1730,7 @@ export class PostgresCouncilStore implements CouncilStore {
     await this.pool.query(`UPDATE email_intake_jobs SET status = $2, error = $3, sent_at = CASE WHEN $2 = 'sent' THEN NOW() ELSE sent_at END WHERE id = $1`, [jobId, status, error]);
   }
   async savePushSubscription(r: PushSubscriptionRecord): Promise<boolean> {
+    await this.ensureWorkspaces([r.workspaceId]);
     const res = await this.pool.query(`INSERT INTO push_subscriptions (id, user_email, workspace_id, endpoint, p256dh, auth_secret, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (endpoint) DO UPDATE SET workspace_id = EXCLUDED.workspace_id, p256dh = EXCLUDED.p256dh, auth_secret = EXCLUDED.auth_secret WHERE LOWER(push_subscriptions.user_email) = LOWER(EXCLUDED.user_email) RETURNING id`, [r.id, r.userEmail.trim().toLowerCase(), r.workspaceId, r.endpoint, r.p256dh, r.authSecret, r.createdAt]);
     return (res.rowCount ?? 0) > 0;
   }

@@ -57,7 +57,7 @@ describe('Milestone 8A Decision Memory API & Council Recall Attachment', () => {
     await seedAccepted(store, { id: 'CI-MEM-ANGEL', workspaceId: 'angel', title: 'Database connection pooling', problem: 'Angel database pooling.', markdown: 'Angel pooling strategy.' });
 
     expect((await fetch(`${baseUrl}/api/memory/recall?workspaceId=personal&q=database`)).status).toBe(401);
-    expect((await fetch(`${baseUrl}/api/memory/recall?workspaceId=bogus&q=database`, { headers: adminHeaders })).status).toBe(400);
+    expect((await fetch(`${baseUrl}/api/memory/recall?workspaceId=bad%20slug!&q=database`, { headers: adminHeaders })).status).toBe(400);
     expect((await fetch(`${baseUrl}/api/memory/recall?workspaceId=personal&q=database&limit=9`, { headers: adminHeaders })).status).toBe(400);
 
     await store.saveUserSession({ id: 'sess-angel', email: 'angel@example.com', name: 'Angel', picture: null, allowedWorkspaces: ['angel'], isAdmin: false, expiresAt: new Date(Date.now() + 60_000).toISOString(), createdAt: now });

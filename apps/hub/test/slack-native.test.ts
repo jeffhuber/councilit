@@ -38,7 +38,7 @@ describe('Milestone 8B: Native Slack /council & Interactive Block Kit', () => {
 
     expect(parseSlackCouncilCommand('Evaluate Redis vs Postgres [thorough] [web] [ws:triatomic]')).toMatchObject({ ok: true, deliberationDepth: 'thorough', enableWebGrounding: true, requestedWorkspace: 'triatomic' });
     expect(parseSlackCouncilCommand('[confidential] [web] Private board deck')).toMatchObject({ ok: true, dataClass: 'confidential', enableWebGrounding: false });
-    expect(parseSlackCouncilCommand('[ws:unknown] Test problem').ok).toBe(false);
+    expect(parseSlackCouncilCommand('[ws:bad slug!] Test problem').ok).toBe(false);
     expect(parseSlackCouncilCommand('   ').ok).toBe(false);
 
     await expect(postSlackResponseUrl('https://evil.test/hooks/slack', { ok: true })).rejects.toThrow();

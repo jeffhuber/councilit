@@ -238,18 +238,15 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     },
   });
   const devinWebhooksByWorkspace: Partial<Record<WorkspaceId, { url: string; secret?: string }>> = {};
-  const personalDevinUrl = process.env.DEVIN_WEBHOOK_URL_PERSONAL ?? process.env.DEVIN_WEBHOOK_URL;
-  const personalDevinSecret = process.env.DEVIN_WEBHOOK_URL_PERSONAL
-    ? process.env.DEVIN_WEBHOOK_SECRET_PERSONAL
-    : process.env.DEVIN_WEBHOOK_SECRET;
-  if (personalDevinUrl) {
-    devinWebhooksByWorkspace.personal = { url: personalDevinUrl, secret: personalDevinSecret };
+  for (const [envKey, url] of Object.entries(process.env)) {
+    const m = envKey.match(/^DEVIN_WEBHOOK_URL_([A-Z0-9_]+)$/);
+    if (!m || !url?.trim()) continue;
+    const ws = WorkspaceIdSchema.safeParse(m[1].toLowerCase());
+    if (!ws.success) continue;
+    devinWebhooksByWorkspace[ws.data] = { url: url.trim(), secret: process.env[`DEVIN_WEBHOOK_SECRET_${m[1]}`] };
   }
-  if (process.env.DEVIN_WEBHOOK_URL_FAMILY) {
-    devinWebhooksByWorkspace.family = { url: process.env.DEVIN_WEBHOOK_URL_FAMILY, secret: process.env.DEVIN_WEBHOOK_SECRET_FAMILY };
-  }
-  if (process.env.DEVIN_WEBHOOK_URL_TRIATOMIC) {
-    devinWebhooksByWorkspace.triatomic = { url: process.env.DEVIN_WEBHOOK_URL_TRIATOMIC, secret: process.env.DEVIN_WEBHOOK_SECRET_TRIATOMIC };
+  if (!devinWebhooksByWorkspace.personal && process.env.DEVIN_WEBHOOK_URL) {
+    devinWebhooksByWorkspace.personal = { url: process.env.DEVIN_WEBHOOK_URL, secret: process.env.DEVIN_WEBHOOK_SECRET };
   }
 
   const wakes = new WakeDispatcher(store, runnerBroker, {
@@ -519,7 +516,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.status(400).json({ error: 'invalid_workspace' });
       return null;
     }
-    if (!user.allowedWorkspaces.includes(parsed.data)) {
+    const isGlobalKeyAdmin = user.isAdmin && !isCookieSessionAuth(user.authMethod);
+    if (!isGlobalKeyAdmin && !user.allowedWorkspaces.includes(parsed.data)) {
       res.status(403).json({ error: 'forbidden_workspace' });
       return null;
     }
@@ -533,7 +531,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     mutate: (council: Council) => T,
   ): Promise<{ council: Council; value: T } | null> =>
     mutateCouncilCas(councilId, eventType, user.actorId, (council) => {
-      if (!user.allowedWorkspaces.includes(council.workspaceId)) {
+      const isGlobalKeyAdmin = user.isAdmin && !isCookieSessionAuth(user.authMethod);
+      if (!isGlobalKeyAdmin && !user.allowedWorkspaces.includes(council.workspaceId)) {
         throw new ProtocolError('FORBIDDEN_WORKSPACE', `Workspace '${council.workspaceId}' is not permitted.`);
       }
       return mutate(council);

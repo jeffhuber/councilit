@@ -260,7 +260,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Optional custom council ID (no colons).' },
-        workspaceId: { type: 'string', enum: ['personal', 'family', 'angel', 'triatomic'], description: 'Target workspace ID.' },
+        workspaceId: { type: 'string', pattern: '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$', maxLength: 32, description: 'Target workspace slug (default: personal).' },
         projectId: { type: 'string', description: 'Optional workspace-scoped project ID.' },
         title: { type: 'string', description: 'Short council title.' },
         problem: { type: 'string', description: 'Locked problem statement and context.' },

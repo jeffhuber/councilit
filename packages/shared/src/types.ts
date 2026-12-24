@@ -1,7 +1,17 @@
 import { z } from 'zod';
 
-export const WorkspaceIdSchema = z.enum(['personal', 'family', 'angel', 'triatomic']);
+// Strict 1:1 bijection with uppercase env var segments (no hyphens, no leading/trailing/double underscores).
+export const WORKSPACE_ID_PATTERN = /^[a-z0-9](?:[a-z0-9]|_(?=[a-z0-9])){0,31}$/;
+export const WorkspaceIdSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(WORKSPACE_ID_PATTERN, 'Workspace ID must be 1-32 lowercase letters/digits with optional single interior underscores');
 export type WorkspaceId = z.infer<typeof WorkspaceIdSchema>;
+
+export function formatWorkspaceLabel(id: WorkspaceId): string {
+  return id.replace(/_+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 export const ProjectColorSchema = z.enum(['stone', 'terracotta', 'slate', 'forest', 'amber', 'plum']);
 export type ProjectColor = z.infer<typeof ProjectColorSchema>;
