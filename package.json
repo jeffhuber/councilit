@@ -12,7 +12,7 @@
   "scripts": {
     "build": "npm run build -w @councilit/shared && npm run build -w @councilit/hub && npm run build -w @councilit/runner && npm run build -w @councilit/web",
     "typecheck": "npm run typecheck -w @councilit/shared && npm run typecheck -w @councilit/hub && npm run typecheck -w @councilit/runner && npm run typecheck -w @councilit/web",
-    "test": "npm run test -w @councilit/shared && npm run test -w @councilit/hub",
+    "test": "npm run test -w @councilit/shared && npm run test -w @councilit/hub && npm run test -w @councilit/web",
     "dev:hub": "npm run dev -w @councilit/hub",
     "dev:web": "npm run dev -w @councilit/web",
     "dev:runner": "npm run dev -w @councilit/runner",
