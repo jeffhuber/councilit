@@ -128,6 +128,13 @@ describe('Admin Access Control & Multiplayer Human Rooms', () => {
     expect((await req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'angel' })).status).toBe(409);
     expect((await req('POST', '/api/admin/users', jeff.cookie, { email: 'scoped@example.com', allowedWorkspaces: ['family'], isAdmin: true })).status).toBe(400);
 
+    // Existing private workspace with resources cannot be claimed via POST /api/admin/workspaces
+    await hub.store.createProject({
+      id: 'prj_private_ws', workspaceId: 'private_ws', name: 'Secret', description: '', color: 'stone', icon: 'folder',
+      defaultContext: '', defaultConstraints: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    });
+    expect((await req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'private_ws' })).status).toBe(409);
+
     // Owner can create a brand-new dynamic workspace slug atomically (concurrent duplicate returns 409) and convene a council in it
     const [createWs1, createWs2] = await Promise.all([
       req('POST', '/api/admin/workspaces', jeff.cookie, { id: 'engineering', displayName: 'Engineering' }),

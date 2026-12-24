@@ -62,12 +62,18 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
       return;
     }
     const displayName = typeof body.displayName === 'string' && body.displayName.trim() ? body.displayName.trim().slice(0, 80) : formatWorkspaceLabel(id);
-    const created = await store.createWorkspaceIfAbsent(
-      { id, displayName },
-      isCookieSessionAuth(admin.authMethod)
-        ? { email: admin.email, displayName: admin.name, fallbackWorkspaces: auth.getEnvUserWorkspaces()[admin.email.trim().toLowerCase()] ?? admin.allowedWorkspaces }
-        : undefined,
-    );
+    let created = false;
+    try {
+      created = await store.createWorkspaceIfAbsent(
+        { id, displayName },
+        isCookieSessionAuth(admin.authMethod)
+          ? { email: admin.email, displayName: admin.name, fallbackWorkspaces: auth.getEnvUserWorkspaces()[admin.email.trim().toLowerCase()] ?? admin.allowedWorkspaces }
+          : undefined,
+      );
+    } catch (err) {
+      if (err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE') { res.status(403).json({ error: 'admin_required' }); return; }
+      throw err;
+    }
     if (!created) { res.status(409).json({ error: 'workspace_already_exists' }); return; }
     if (isCookieSessionAuth(admin.authMethod) && admin.sessionId) {
       await auth.grantSessionWorkspace(admin.sessionId, id);

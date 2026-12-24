@@ -293,24 +293,43 @@ export class MemoryCouncilStore implements CouncilStore {
       if (!this.workspaces.has(id)) this.workspaces.set(id, displayName);
     }
   }
+  private hasWorkspaceInUse(id: WorkspaceId): boolean {
+    if (this.workspaces.has(id) || this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return true;
+    for (const c of this.councils.values()) if (c.workspaceId === id) return true;
+    for (const p of this.projects.values()) if (p.workspaceId === id) return true;
+    for (const u of this.userAccess.values()) if (u.allowedWorkspaces.includes(id)) return true;
+    for (const t of this.tokens.values()) if (t.workspaceId === id) return true;
+    for (const t of this.runnerTokens.values()) if (t.workspaceId === id) return true;
+    for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return true;
+    for (const s of this.shareLinks.values()) if (s.workspaceId === id) return true;
+    for (const p of this.pushSubscriptions.values()) if (p.workspaceId === id) return true;
+    for (const e of this.emailIntakeJobs.values()) if (e.workspaceId === id) return true;
+    return false;
+  }
   async createWorkspaceIfAbsent(
     workspace: WorkspaceRecord,
     grantToOwner?: { email: string; displayName: string; fallbackWorkspaces: WorkspaceId[] },
   ): Promise<boolean> {
-    if (this.workspaces.has(workspace.id)) return false;
-    this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
+    if (this.hasWorkspaceInUse(workspace.id)) return false;
     if (grantToOwner) {
       const norm = grantToOwner.email.trim().toLowerCase();
       const existing = this.userAccess.get(norm);
+      if (existing && (!existing.isAdmin || existing.allowedWorkspaces.length === 0)) {
+        throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+      }
       const baseWs = existing?.allowedWorkspaces ?? grantToOwner.fallbackWorkspaces;
+      if (baseWs.length === 0) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
       const nextWs = baseWs.includes(workspace.id) ? [...baseWs] : [...baseWs, workspace.id];
       const now = new Date().toISOString();
+      this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
       this.userAccess.set(norm, {
         email: norm, displayName: existing?.displayName ?? grantToOwner.displayName,
-        allowedWorkspaces: nextWs, isAdmin: existing?.isAdmin ?? true,
+        allowedWorkspaces: nextWs, isAdmin: true,
         createdAt: existing?.createdAt ?? now, updatedAt: now,
       });
+      return true;
     }
+    this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
     return true;
   }
 
@@ -1650,24 +1669,35 @@ export class PostgresCouncilStore implements CouncilStore {
   ): Promise<boolean> {
     const displayName = workspace.displayName.trim() || formatWorkspaceLabel(workspace.id);
     return this.runAccessTx(async (c) => {
+      await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
+      const inUse = await c.query('SELECT 1 FROM user_workspace_access WHERE $1 = ANY(allowed_workspaces) LIMIT 1', [workspace.id]);
+      if ((inUse.rowCount ?? 0) > 0) return false;
+      let ownerGrant: { norm: string; ownerName: string; nextWs: WorkspaceId[] } | null = null;
+      if (grantToOwner) {
+        const norm = grantToOwner.email.trim().toLowerCase();
+        const cur = await c.query('SELECT display_name, allowed_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
+        if (cur.rowCount && (!cur.rows[0].is_admin || ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []).length === 0)) {
+          throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+        }
+        const baseWs: WorkspaceId[] = cur.rowCount ? ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []) : grantToOwner.fallbackWorkspaces;
+        if (baseWs.length === 0) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
+        ownerGrant = {
+          norm,
+          ownerName: cur.rowCount ? String(cur.rows[0].display_name ?? '') : grantToOwner.displayName,
+          nextWs: baseWs.includes(workspace.id) ? [...baseWs] : [...baseWs, workspace.id],
+        };
+      }
       const res = await c.query(
         'INSERT INTO workspaces (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id',
         [workspace.id, displayName],
       );
       if ((res.rowCount ?? 0) === 0) return false;
-      if (grantToOwner) {
-        await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
-        const norm = grantToOwner.email.trim().toLowerCase();
-        const cur = await c.query('SELECT display_name, allowed_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
-        const baseWs: WorkspaceId[] = cur.rowCount ? ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []) : grantToOwner.fallbackWorkspaces;
-        const nextWs = baseWs.includes(workspace.id) ? [...baseWs] : [...baseWs, workspace.id];
-        const ownerName = cur.rowCount ? String(cur.rows[0].display_name ?? '') : grantToOwner.displayName;
-        const isAdmin = cur.rowCount ? Boolean(cur.rows[0].is_admin) : true;
+      if (ownerGrant) {
         await c.query(
           `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at)
-           VALUES ($1,$2,$3,$4,NOW(),NOW())
+           VALUES ($1,$2,$3,TRUE,NOW(),NOW())
            ON CONFLICT (email) DO UPDATE SET allowed_workspaces = EXCLUDED.allowed_workspaces, updated_at = NOW()`,
-          [norm, ownerName, nextWs, isAdmin],
+          [ownerGrant.norm, ownerGrant.ownerName, ownerGrant.nextWs],
         );
       }
       return true;
