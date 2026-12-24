@@ -67,14 +67,15 @@ All per-seat tokens, webhook secrets, and your `COUNCIL_OWNER_KEY` live in gitig
 
 ## 6. Always-On Mac Studio Runner (`launchd`)
 
-Install and start the persistent `launchd` background daemon (`ai.councilit.runner`) on your Mac Studio (connects outbound to `wss://mcp.councilit.ai/ws/runner`, zero open router ports, 30s WS heartbeat + auto-reconnect). Set dedicated per-seat tokens in `.env.local` using `SEAT_TOKEN_<UPPER_SNAKE_SEAT_ID>` (for example `SEAT_TOKEN_CLAUDE_CODE`, `SEAT_TOKEN_ANTIGRAVITY`, `SEAT_TOKEN_CODEX`, or council-scoped `SEAT_TOKEN_<COUNCIL_ID>_<SEAT_ID>`):
+Install and start the persistent `launchd` background daemon (`ai.councilit.runner`) on your Mac Studio (connects outbound over authenticated WSS, zero open router ports, 30s WS heartbeat + auto-reconnect). Pair once using a 6-digit code from `/settings` (saved to `~/.councilit/runner.json`, or `runner-<workspace>.json` for non-personal workspaces; leave `COUNCIL_HUB_WS_URL` unset in `.env.local` so it does not override the paired Hub URL) — the Hub automatically mints single-use, assignment-bound ephemeral Bearer tokens per dispatched turn over WSS (so static `SEAT_TOKEN_*` env vars are no longer required):
 
 ```bash
 npm run build
+npx -w @councilit/runner councilit-runner pair <6-digit-code> --hub https://<your-hub-domain>
 /path/to/councilit/scripts/install-runner-launchd.sh
 ```
 
-Verify `"runnerOnline": true` and `"schemaVersion": "004_m4d_baseline"` at [https://councilit.ai/health](https://councilit.ai/health) and inspect logs at `~/Library/Logs/councilit-runner.log`.
+Verify `"runnerOnline": true` and `"schemaVersion": "012_m8_web_push"` at [https://councilit.ai/health](https://councilit.ai/health) and inspect logs at `~/Library/Logs/councilit-runner.log`.
 
 * **Optional Local Ollama Seats (Mac Studio Runner):** Set `COUNCIL_OLLAMA_HOST=http://127.0.0.1:11434` (strictly numeric loopback `127.0.0.1` or `[::1]`; bypasses HTTP/HTTPS proxies) and `COUNCIL_OLLAMA_MODEL=qwen2.5:14b` in `.env.local`. The runner validates `/api/show` before each turn and fails closed on cloud-routed tags or remote aliases.
 
@@ -82,13 +83,15 @@ Verify `"runnerOnline": true` and `"schemaVersion": "004_m4d_baseline"` at [http
 
 ## 7. Hosted Cloud Seats & Built-in Hub Chair (`byok_api`)
 
-For zero-setup web councils (for team members on the web or when the local runner is offline), configure provider API keys on Railway `councilit-hub`:
+For zero-setup web councils (for team members on the web or when the local runner is offline), configure **either** a single-key gateway **or** direct provider API keys on Railway `councilit-hub` (per-vendor precedence: `direct > vercel_ai_gateway > openrouter`):
 
-* `ANTHROPIC_API_KEY` (default model: `claude-sonnet-4-6`, override via `HOSTED_ANTHROPIC_MODEL`)
-* `OPENAI_API_KEY` (default model: `gpt-4.1-mini`, override via `HOSTED_OPENAI_MODEL`)
-* `GEMINI_API_KEY` (default model: `gemini-2.5-flash`, override via `HOSTED_GEMINI_MODEL`)
+* **Single-Key Gateways (Fastest):** `AI_GATEWAY_API_KEY` (Vercel AI Gateway) or `OPENROUTER_API_KEY` (OpenRouter)
+* **Direct Provider Overrides:**
+  * `ANTHROPIC_API_KEY` (default model: `claude-sonnet-4-6`, override via `HOSTED_ANTHROPIC_MODEL`)
+  * `OPENAI_API_KEY` (default model: `gpt-4.1-mini`, override via `HOSTED_OPENAI_MODEL`)
+  * `GEMINI_API_KEY` (default model: `gemini-2.5-flash`, override via `HOSTED_GEMINI_MODEL`)
 
-Hosted cloud seats require explicit opt-in (`allowPaidCloudSeats: true`), enforce a hard per-council ceiling (default `$10.00`, hard max `$20.00`) with CAS-persisted reservations, support **Quick** (Round 1 -> Draft v1) and **Thorough** (adds Round-2 peer critique -> Draft v2) modes, and support opt-in **Live Web Grounding** (`enableWebGrounding: true`, strictly disabled when `dataClass === 'confidential'`) plus **Verify Crux** on `needs_evidence`. They never silently fall back across providers or from local subscription seats. Verify active providers at [https://councilit.com/api/capabilities](https://councilit.com/api/capabilities), or run `npm run smoke:providers` (add `-- --grounding` to also test live web search) on demand from the repo root.
+Hosted cloud seats require explicit opt-in (`allowPaidCloudSeats: true`), enforce a hard per-council ceiling (default `$10.00`, hard max `$20.00`) with CAS-persisted reservations, support **Quick** (Round 1 -> Draft v1) and **Thorough** (adds Round-2 peer critique -> Draft v2) modes, and support opt-in **Live Web Grounding** (`enableWebGrounding: true`, strictly disabled when `dataClass === 'confidential'`) plus **Verify Crux** on `needs_evidence`. They never silently fall back across providers or from local subscription seats. Verify active provider routing and run live smoke checks from `/settings` (`GET /api/capabilities`), or run `npm run smoke:providers` (add `-- --grounding` to also test live web search) on demand from the repo root.
 
 ---
 

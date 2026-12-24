@@ -5,11 +5,11 @@
 ```bash
 export COUNCIL_HUB_URL="https://councilit.ai"
 export COUNCIL_API_TOKEN="<your-token>" # or COUNCIL_OWNER_KEY with explicit --hub/COUNCIL_HUB_URL
-npm run cli -- --help                   # or `councilit --help` after build
+npm run cli -- --help                   # or `npx -w @councilit/hub councilit --help` after `npm run build`
 ```
 
 - Refuses insecure `http://` for non-loopback hosts unless `--allow-insecure-http` is passed, and refuses sending `COUNCIL_OWNER_KEY` to the default public hub without an explicit hub URL.
-- Zero silent paid spillover: `start` defaults to `allowPaidCloudSeats: false` (`push_runner`); opt in with `--paid` (capped at `$20.00`).
+- Zero silent paid spillover: `start` defaults to `allowPaidCloudSeats: false` (`push_runner`); opt in with `--paid` (defaults `--budget` to `$10.00`, capped at `$20.00`).
 - HTTP 422 `sensitive_data_detected` fails closed (exit `2`) without auto-bypassing; `accept` requires explicit `--hash <draftHash>`.
 
 ```bash
@@ -33,7 +33,7 @@ jobs:
   council-review:
     runs-on: ubuntu-latest
     steps:
-      - uses: jeffhuber/councilit/.github/actions/council-review@<pinned-sha-or-tag>
+      - uses: jeffhuber/councilit/.github/actions/council-review@v0.1.0 # or pin a full commit SHA
         with:
           hub-url: https://councilit.ai
           api-token: ${{ secrets.COUNCIL_API_TOKEN }}

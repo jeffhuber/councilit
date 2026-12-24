@@ -264,7 +264,7 @@ const MCP_TOOLS = [
         projectId: { type: 'string', description: 'Optional workspace-scoped project ID.' },
         title: { type: 'string', description: 'Short council title.' },
         problem: { type: 'string', description: 'Locked problem statement and context.' },
-        category: { type: 'string', enum: ['consumer', 'code_review', 'hardware', 'strategy', 'general'] },
+        category: { type: 'string', enum: ['consumer', 'code_review', 'hardware', 'strategy', 'ui_design', 'general'] },
         dataClass: { type: 'string', enum: ['public', 'personal_nonsensitive', 'confidential'] },
         mode: { type: 'string', enum: ['live', 'overnight'] },
         deliberationDepth: { type: 'string', enum: ['quick', 'thorough'] },

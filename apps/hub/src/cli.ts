@@ -22,7 +22,7 @@ const CATEGORIES = new Set<ProblemCategory>(['consumer', 'code_review', 'hardwar
 const EXPORT_FORMATS = new Set(['md', 'pdf', 'html'] as const);
 const WAIT_DONE = new Set<Council['status']>(['ready_to_accept', 'needs_evidence', 'needs_preference', 'degraded', 'accepted']);
 const HELP = `Usage: councilit <command> [options]
-  start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--web] [--paid] [--budget 5] [--wait]
+  start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--web] [--paid] [--budget 10] [--wait]
   status <councilId> [--json]  |  steer <councilId> "<message>"  |  accept <councilId> --hash <draftHash>
   export <councilId> [--format md|pdf|html] [--mode executive|dossier] [--out <path>]
 Options: --hub <url> (COUNCIL_HUB_URL)  --token <tok> (COUNCIL_API_TOKEN|COUNCIL_OWNER_KEY)  --allow-insecure-http  -h,--help`;

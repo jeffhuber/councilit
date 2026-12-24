@@ -1,6 +1,9 @@
 # AI Council — Operating Prompt & Protocol
 
 > [!NOTE]
+> **Historical Reference:** This document preserves the original pre-Hub Slack + Google Docs prototype rules. Production councils run on the deterministic Cloud Hub ([docs/architecture.md](architecture.md)).
+
+> [!TIP]
 > Pin this document link in `#ai-council` in **your Slack workspace** and share it with every participating agent (**Antigravity, Claude Duet, ChatGPT Dot, Devin Bots, Muse**).
 
 ---
