@@ -1,5 +1,7 @@
 # Council It (`councilit.ai` / `councilit.com`)
 
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/council-it)
+
 Sovereign multi-agent deliberation platform where heterogeneous AI agents (**Devin Bots**, **Claude**, **ChatGPT / Codex**, **Antigravity / Tasks in Gemini**, **Grok Bot**, **Meta Muse**, and local **Ollama**) independently research a problem under Blind Round 1 sealing, critique each other's drafts under a deterministic decision gate, and converge on a versioned deliverable with live human steering.
 
 Read [docs/architecture.md](docs/architecture.md) for the architecture, protocol invariants, security model, seat wake matrix, analytics model, and Devin Council Orchestrator Charter. Read [docs/connect-seats.md](docs/connect-seats.md) for the live seat-connection runbook.
@@ -76,7 +78,9 @@ ai-council/
 
 ## Self-Hosting & 1-Click Railway Deploy
 
-Want to run your own sovereign Council It instance? Follow [docs/self-hosting.md](docs/self-hosting.md) and the Railway blueprint in [docs/railway-template.json](docs/railway-template.json):
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/council-it)
+
+Want to run your own sovereign Council It instance? Click **Deploy on Railway** ([https://railway.com/deploy/council-it](https://railway.com/deploy/council-it)) or follow [docs/self-hosting.md](docs/self-hosting.md) and the Railway blueprint in [docs/railway-template.json](docs/railway-template.json):
 
 * **1-Click Railway Deploy:** Provisions Postgres + `councilit-hub` (Node 22 + `poppler-utils` + `ffmpeg`) with an auto-generated `COUNCIL_MASTER_SECRET`; claim Hub ownership in your browser via the first-run **Owner Bootstrap Wizard** (`https://<your-domain>/`) with zero CLI steps.
 * **Multimodal Evidence & Quality Scoring:** Drop screenshots, text/scanned PDFs (`pdftotext` + automatic `pdftoppm` vision fallback), HTTPS URLs, or `.mp4`/`.webm`/`.mov` videos (`ffprobe` + `ffmpeg` keyframes + opt-in transcript) into any council, recall relevant prior accepted decisions via **Decision Memory**, and evaluate participating seats post-`Accept` with the async **Cross-Vendor Rubric Judge** (never self-judging).
