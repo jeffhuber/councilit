@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs';
-import { writeFile } from 'node:fs/promises';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+import { basename, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { Council, DeliberationDepth, ProblemCategory, SeatConfig, WorkspaceId } from '@councilit/shared';
+import type { AllowedAttachmentMime, Council, DeliberationDepth, ProblemCategory, SeatConfig, WorkspaceId } from '@councilit/shared';
 
 export interface CliDeps {
   env?: Record<string, string | undefined>;
@@ -21,11 +22,40 @@ const DEPTHS = new Set<DeliberationDepth>(['quick', 'thorough']);
 const CATEGORIES = new Set<ProblemCategory>(['consumer', 'code_review', 'hardware', 'strategy', 'ui_design', 'general']);
 const EXPORT_FORMATS = new Set(['md', 'pdf', 'html'] as const);
 const WAIT_DONE = new Set<Council['status']>(['ready_to_accept', 'needs_evidence', 'needs_preference', 'degraded', 'accepted']);
+const MAX_CLI_ATTACHMENTS = 6;
+const MAX_CLI_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const EXT_TO_MIME: Record<string, AllowedAttachmentMime> = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.pdf': 'application/pdf',
+  '.txt': 'text/plain', '.md': 'text/plain', '.markdown': 'text/plain', '.diff': 'text/plain', '.patch': 'text/plain',
+  '.json': 'text/plain', '.csv': 'text/plain', '.log': 'text/plain', '.yaml': 'text/plain', '.yml': 'text/plain',
+  '.ts': 'text/plain', '.tsx': 'text/plain', '.js': 'text/plain', '.mjs': 'text/plain', '.py': 'text/plain', '.sql': 'text/plain', '.sh': 'text/plain',
+};
 const HELP = `Usage: councilit <command> [options]
-  start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--web] [--paid] [--budget 10] [--wait]
+  start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--attach <path>]... [--web] [--paid] [--budget 10] [--wait] [--json]
   status <councilId> [--json]  |  steer <councilId> "<message>"  |  accept <councilId> --hash <draftHash>
   export <councilId> [--format md|pdf|html] [--mode executive|dossier] [--out <path>]
 Options: --hub <url> (COUNCIL_HUB_URL)  --token <tok> (COUNCIL_API_TOKEN|COUNCIL_OWNER_KEY)  --allow-insecure-http  -h,--help`;
+
+async function loadCliAttachments(paths: string[]): Promise<Array<{ filename: string; mimeType: AllowedAttachmentMime; contentBase64: string }>> {
+  if (paths.length > MAX_CLI_ATTACHMENTS) throw new Error(`At most ${MAX_CLI_ATTACHMENTS} --attach files are allowed per council.`);
+  const out: Array<{ filename: string; mimeType: AllowedAttachmentMime; contentBase64: string }> = [];
+  for (const rawPath of paths) {
+    const p = rawPath.trim();
+    if (!p) throw new Error('Empty --attach path.');
+    const ext = extname(p).toLowerCase();
+    const mimeType = EXT_TO_MIME[ext];
+    if (!mimeType) throw new Error(`Unsupported --attach file extension "${ext || '(none)'}" for "${p}".`);
+    const info = await stat(p);
+    if (!info.isFile()) throw new Error(`Attachment "${p}" is not a regular file.`);
+    if (info.size === 0) throw new Error(`Attachment "${p}" is empty.`);
+    if (info.size > MAX_CLI_ATTACHMENT_BYTES) throw new Error(`Attachment "${p}" exceeds ${MAX_CLI_ATTACHMENT_BYTES} bytes.`);
+    const buf = await readFile(p);
+    if (buf.byteLength === 0) throw new Error(`Attachment "${p}" is empty.`);
+    if (buf.byteLength > MAX_CLI_ATTACHMENT_BYTES) throw new Error(`Attachment "${p}" exceeds ${MAX_CLI_ATTACHMENT_BYTES} bytes.`);
+    out.push({ filename: basename(p), mimeType, contentBase64: buf.toString('base64') });
+  }
+  return out;
+}
 
 export function resolveHubUrl(raw: string, allowInsecureHttp: boolean): string {
   let p: URL;
@@ -109,10 +139,10 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       options: {
         hub: { type: 'string' }, token: { type: 'string' }, 'allow-insecure-http': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false }, title: { type: 'string' }, workspace: { type: 'string', default: 'personal' },
-        depth: { type: 'string', default: 'quick' }, category: { type: 'string' }, web: { type: 'boolean', default: false },
-        paid: { type: 'boolean', default: false }, budget: { type: 'string' }, wait: { type: 'boolean', default: false },
-        json: { type: 'boolean', default: false }, hash: { type: 'string' }, format: { type: 'string', default: 'md' },
-        mode: { type: 'string', default: 'executive' }, out: { type: 'string' },
+        depth: { type: 'string', default: 'quick' }, category: { type: 'string' }, attach: { type: 'string', multiple: true },
+        web: { type: 'boolean', default: false }, paid: { type: 'boolean', default: false }, budget: { type: 'string' },
+        wait: { type: 'boolean', default: false }, json: { type: 'boolean', default: false }, hash: { type: 'string' },
+        format: { type: 'string', default: 'md' }, mode: { type: 'string', default: 'executive' }, out: { type: 'string' },
       },
     });
   } catch (e) { err(e instanceof Error ? e.message : 'Invalid CLI arguments.'); return 1; }
@@ -155,18 +185,23 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
           hostedProviders = capRes.json.hostedProviders as { anthropic?: boolean; openai?: boolean; google?: boolean };
         }
       }
+      const attachments = Array.isArray(v.attach) && v.attach.length > 0 ? await loadCliAttachments(v.attach.map(String)) : undefined;
       const derived = (problem.split(/\r?\n/)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80).trim();
       const title = typeof v.title === 'string' && v.title.trim().length >= 2 ? v.title.trim() : derived.length >= 2 ? derived : 'Council Deliberation';
       const { chairSeatId, seats } = buildSeats(allowPaidCloudSeats, hostedProviders);
       const res = await apiRequest(fetchImpl, `${hubUrl}/api/councils`, token, {
         method: 'POST',
-        body: { workspaceId, title, problem, ...(category ? { category } : {}), deliberationDepth, enableWebGrounding: Boolean(v.web), allowPaidCloudSeats, budgetCapUsd, chairSeatId, seats },
+        body: { workspaceId, title, problem, ...(category ? { category } : {}), ...(attachments ? { attachments } : {}), deliberationDepth, enableWebGrounding: Boolean(v.web), allowPaidCloudSeats, budgetCapUsd, chairSeatId, seats },
       });
       if (!res.ok) return fail(res);
       const council = res.json?.council as Council | undefined;
       if (!council?.id) { err('Unexpected server response: missing council.'); return 1; }
-      out(`Council ID: ${council.id}\nStatus: ${council.status}\nWar Room: ${hubUrl}/?council=${encodeURIComponent(council.id)}`);
-      if (!v.wait) return 0;
+      const warRoomUrl = `${hubUrl}/?council=${encodeURIComponent(council.id)}`;
+      if (!v.wait) {
+        out(v.json ? JSON.stringify({ councilId: council.id, status: council.status, warRoomUrl }) : `Council ID: ${council.id}\nStatus: ${council.status}\nWar Room: ${warRoomUrl}`);
+        return 0;
+      }
+      if (!v.json) out(`Council ID: ${council.id}\nStatus: ${council.status}\nWar Room: ${warRoomUrl}`);
       const deadline = Date.now() + (deps.waitTimeoutMs ?? 600_000);
       let current = council;
       while (!WAIT_DONE.has(current.status) && current.status !== 'killed') {
@@ -179,7 +214,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       if (current.status === 'killed') { err(`Council ${council.id} was killed.`); return 1; }
       const expRes = await apiRequest(fetchImpl, `${hubUrl}/api/councils/${encodeURIComponent(council.id)}/export.md?mode=executive`, token);
       if (!expRes.ok) return fail(expRes);
-      out(`\n${expRes.text.trimEnd()}`);
+      const executiveMarkdown = expRes.text.trimEnd();
+      out(v.json ? JSON.stringify({ councilId: council.id, status: current.status, warRoomUrl, executiveMarkdown }) : `\n${executiveMarkdown}`);
       return 0;
     }
     if (cmd === 'status') {

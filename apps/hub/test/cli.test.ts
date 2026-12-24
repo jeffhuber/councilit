@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -120,5 +120,48 @@ describe('CLI Front-Door (councilit)', () => {
     const help = await execCli(['--help']);
     expect(help.code).toBe(0);
     expect(help.stdout).toContain('[--budget 10]');
+    expect(help.stdout).toContain('[--attach <path>]');
+  });
+
+  it('supports repeatable --attach with --json output and rejects invalid or secret-bearing files fail-closed', async () => {
+    await startLocalHub();
+    tempDir = await mkdtemp(path.join(tmpdir(), 'councilit-cli-attach-'));
+    const diffPath = path.join(tempDir, 'pr-42.diff');
+    const notesPath = path.join(tempDir, 'context.md');
+    const badExtPath = path.join(tempDir, 'payload.exe');
+    const secretPath = path.join(tempDir, 'leaked.txt');
+    await writeFile(diffPath, 'diff --git a/app.ts b/app.ts\n+export const ok = true;\n', 'utf8');
+    await writeFile(notesPath, '# Review notes\nCheck edge cases.\n', 'utf8');
+    await writeFile(badExtPath, 'MZ', 'utf8');
+    await writeFile(secretPath, `API_KEY=${FAKE_ANTHROPIC_KEY}\n`, 'utf8');
+
+    const badExt = await execCli(['start', 'Review this binary.', '--attach', badExtPath]);
+    expect(badExt.code).toBe(1);
+    expect(badExt.stderr).toContain('Unsupported --attach file extension');
+
+    const secretBlocked = await execCli(['start', 'Review this attached config file.', '--attach', secretPath]);
+    expect(secretBlocked.code).toBe(2);
+    expect(secretBlocked.stderr).toContain('HTTP 422');
+    expect(secretBlocked.stderr).not.toContain(FAKE_ANTHROPIC_KEY);
+
+    let polls = 0;
+    const okJson = await execCli(['start', 'Review attached PR diff for risks.', '--title', 'PR 42', '--category', 'code_review', '--attach', diffPath, '--attach', notesPath, '--wait', '--json'], {
+      sleep: async () => {
+        if (++polls === 1) {
+          const c = (await store.listCouncils('personal')).find((x) => x.title === 'PR 42')!;
+          expect(c.attachments.map((a) => a.filename)).toEqual(['pr-42.diff', 'context.md']);
+          submitContribution(c, { seatId: 'claude-code', expectedBriefRevision: 1, kind: 'proposal', summary: 'Looks good', body: 'Safe export.' });
+          submitContribution(c, { seatId: 'codex', expectedBriefRevision: 1, kind: 'proposal', summary: 'Clean diff', body: 'No risks found.' });
+          if (c.status === 'round1_blind') closeBlindRound(c);
+          proposeDraft(c, { chairSeatId: c.chairSeatId, expectedBriefRevision: 1, markdown: '### Verdict\n\nShip PR 42.', whatCouldChange: 'New side effects.', versionNote: 'v1', openCritiqueRound: false });
+          await store.saveCouncil(c);
+        }
+      },
+    });
+    expect(okJson.code).toBe(0);
+    const parsed = JSON.parse(okJson.stdout) as { councilId: string; status: string; warRoomUrl: string; executiveMarkdown: string };
+    expect(parsed.status).toBe('ready_to_accept');
+    expect(parsed.warRoomUrl).toContain(parsed.councilId);
+    expect(parsed.executiveMarkdown).toContain('Ship PR 42.');
   });
 });
