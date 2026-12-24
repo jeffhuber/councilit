@@ -1,25 +1,30 @@
 import React, { useEffect, useState } from 'react';
 import type { WorkspaceId } from '@councilit/shared';
 import { Trash2, UserPlus, X } from 'lucide-react';
-import { WORKSPACE_LABELS } from './Sidebar';
+import { formatWorkspaceLabel } from './Sidebar';
 
 interface AdminUserRow { email: string; displayName: string; allowedWorkspaces: WorkspaceId[]; isAdmin: boolean; source: 'db' | 'env'; }
-const ALL_WORKSPACES: WorkspaceId[] = ['personal', 'family', 'angel', 'triatomic'];
 
 export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail }: {
   open: boolean; onClose: () => void; authHeaders: Record<string, string>; currentUserEmail: string;
 }) {
   const [users, setUsers] = useState<AdminUserRow[]>([]);
+  const [availableWorkspaces, setAvailableWorkspaces] = useState<WorkspaceId[]>(['personal']);
+  const [newWorkspaceSlug, setNewWorkspaceSlug] = useState('');
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(['family']);
+  const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(['personal']);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
   const loadUsers = async () => {
     try {
       const res = await fetch('/api/admin/users', { headers: authHeaders, credentials: 'include' });
-      if (res.ok) setUsers(((await res.json()) as { users: AdminUserRow[] }).users);
+      if (res.ok) {
+        const data = (await res.json()) as { users: AdminUserRow[]; workspaces?: WorkspaceId[] };
+        setUsers(data.users);
+        if (Array.isArray(data.workspaces) && data.workspaces.length > 0) setAvailableWorkspaces(data.workspaces);
+      }
       else setStatus('Failed to load access list.');
     } catch { setStatus('Network error loading access list.'); }
   };
@@ -35,11 +40,11 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
 
   if (!open) return null;
   const toggleWs = (ws: WorkspaceId) => setWorkspaces((p) => (p.includes(ws) ? p.filter((w) => w !== ws) : [...p, ws]));
-  const runAction = async (fn: () => Promise<Response>, onOk: (d: { revokedSessions?: number }) => string) => {
+  const runAction = async (fn: () => Promise<Response>, onOk: (d: { revokedSessions?: number; workspace?: { id: WorkspaceId } }) => string) => {
     setBusy(true); setStatus(null);
     try {
       const res = await fn();
-      const data = (await res.json().catch(() => ({}))) as { error?: string; revokedSessions?: number };
+      const data = (await res.json().catch(() => ({}))) as { error?: string; revokedSessions?: number; workspace?: { id: WorkspaceId } };
       if (!res.ok) { setStatus(data.error ?? 'Request failed.'); return; }
       setStatus(onOk(data));
       await loadUsers();
@@ -53,12 +58,30 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
           <div style={{ fontFamily: 'var(--font-serif)', fontSize: 20, fontWeight: 600 }}>People &amp; Workspace Access</div>
           <button type="button" className="btn btn-ghost btn-icon" onClick={onClose} title="Close"><X size={16} /></button>
         </div>
+        <form className="card-subtle" style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10 }} onSubmit={(e) => {
+          e.preventDefault();
+          const slug = newWorkspaceSlug.trim().toLowerCase();
+          if (!slug) return;
+          void runAction(
+            () => fetch('/api/admin/workspaces', { method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify({ id: slug }) }),
+            (d) => {
+              const createdId = d.workspace?.id ?? slug;
+              setNewWorkspaceSlug('');
+              setAvailableWorkspaces((p) => (p.includes(createdId) ? p : [...p, createdId]));
+              setWorkspaces((p) => (p.includes(createdId) ? p : [...p, createdId]));
+              return `Workspace "${createdId}" created.`;
+            },
+          );
+        }}>
+          <input className="input" style={{ flex: 1, fontSize: 12 }} placeholder="New workspace slug (e.g. team, product_eng)" value={newWorkspaceSlug} onChange={(e) => setNewWorkspaceSlug(e.target.value)} />
+          <button type="submit" className="btn btn-sm" disabled={busy || !newWorkspaceSlug.trim()}>Add Workspace</button>
+        </form>
         <form className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }} onSubmit={(e) => {
           e.preventDefault();
           if (!email.trim() || workspaces.length === 0) return;
           void runAction(
             () => fetch('/api/admin/users', { method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify({ email: email.trim(), displayName: displayName.trim(), allowedWorkspaces: workspaces, isAdmin: false }) }),
-            (d) => { setEmail(''); setDisplayName(''); setWorkspaces(['family']); return `Access saved${d.revokedSessions ? ` (${d.revokedSessions} session revoked)` : ''}.`; },
+            (d) => { setEmail(''); setDisplayName(''); setWorkspaces([availableWorkspaces[0] ?? 'personal']); return `Access saved${d.revokedSessions ? ` (${d.revokedSessions} session revoked)` : ''}.`; },
           );
         }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -66,9 +89,9 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
             <input className="input" placeholder="Display name (optional)" value={displayName} onChange={(e) => setDisplayName(e.target.value)} />
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 12.5 }}>
-            {ALL_WORKSPACES.map((ws) => (
+            {availableWorkspaces.map((ws) => (
               <label key={ws} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
-                <input type="checkbox" checked={workspaces.includes(ws)} onChange={() => toggleWs(ws)} /> {WORKSPACE_LABELS[ws]}
+                <input type="checkbox" checked={workspaces.includes(ws)} onChange={() => toggleWs(ws)} /> {formatWorkspaceLabel(ws)}
               </label>
             ))}
           </div>
@@ -94,7 +117,7 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                  <button type="button" className="btn btn-sm" disabled={u.isAdmin} onClick={() => { setEmail(u.email); setDisplayName(u.displayName); setWorkspaces(u.allowedWorkspaces.length ? u.allowedWorkspaces : ['family']); }}>Edit</button>
+                  <button type="button" className="btn btn-sm" disabled={u.isAdmin} onClick={() => { setEmail(u.email); setDisplayName(u.displayName); setWorkspaces(u.allowedWorkspaces.length ? u.allowedWorkspaces : [availableWorkspaces[0] ?? 'personal']); }}>Edit</button>
                   <button type="button" className="btn btn-ghost btn-icon" disabled={busy || isSelf} title={isSelf ? 'Cannot revoke own access' : `Revoke ${u.email}`} onClick={() => void runAction(() => fetch(`/api/admin/users/${encodeURIComponent(u.email)}`, { method: 'DELETE', headers: authHeaders, credentials: 'include' }), (d) => `Revoked ${u.email}${d.revokedSessions ? ` (${d.revokedSessions} session killed)` : ''}.`)}><Trash2 size={13} /></button>
                 </div>
               </div>

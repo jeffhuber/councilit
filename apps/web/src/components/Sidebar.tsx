@@ -2,12 +2,9 @@ import React, { useState } from 'react';
 import type { Council, Project, ProjectColor, WorkspaceId } from '@councilit/shared';
 import { BarChart3, FolderPlus, LogOut, Moon, PanelLeftClose, Plus, Search, Settings, Sun, Trash2, Users } from 'lucide-react';
 
-export const WORKSPACE_LABELS: Record<WorkspaceId, string> = {
-  personal: 'Personal (Jeff)',
-  family: 'Family (Jeff & Angel)',
-  angel: 'Angel (Private)',
-  triatomic: 'Triatomic',
-};
+export function formatWorkspaceLabel(id: WorkspaceId): string {
+  return id.replace(/_+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
 
 const PROJECT_COLORS: ProjectColor[] = ['terracotta', 'slate', 'forest', 'amber', 'plum', 'stone'];
 
@@ -95,7 +92,7 @@ export function Sidebar(props: Props) {
         >
           {props.allowedWorkspaces.map((ws) => (
             <option key={ws} value={ws}>
-              {WORKSPACE_LABELS[ws]}
+              {formatWorkspaceLabel(ws)}
             </option>
           ))}
         </select>

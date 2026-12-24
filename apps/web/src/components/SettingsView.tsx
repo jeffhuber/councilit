@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { HostedProviderSource, ModelCatalogEntry, ModelVendor, WorkspaceId } from '@councilit/shared';
 import { Bell, Check, Copy, Cpu, FileText, KeyRound, Mail, Play, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { PROVIDER_SOURCE_LABELS } from './BootstrapWizard';
-import { WORKSPACE_LABELS } from './Sidebar';
+import { formatWorkspaceLabel } from './Sidebar';
 
 interface Props {
   workspace: WorkspaceId;
@@ -172,7 +172,7 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
       <div style={{ ...ROW, alignItems: 'flex-end' }}>
         <div>
           <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: 26, fontWeight: 500, margin: '0 0 4px', color: 'var(--ink)' }}>Settings &amp; Diagnostics</h1>
-          <div style={{ fontSize: 13.5, color: 'var(--muted)' }}>Workspace: <strong style={{ color: 'var(--ink)' }}>{WORKSPACE_LABELS[workspace]}</strong></div>
+          <div style={{ fontSize: 13.5, color: 'var(--muted)' }}>Workspace: <strong style={{ color: 'var(--ink)' }}>{formatWorkspaceLabel(workspace)}</strong></div>
         </div>
         <button type="button" className="btn btn-ghost btn-sm" disabled={loading} onClick={() => void loadSettings()}><RefreshCw size={13} /> Refresh</button>
       </div>
@@ -355,7 +355,7 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
               <Bell size={14} style={{ color: 'var(--muted)' }} /><strong style={{ fontSize: 13.5 }}>Push Notifications</strong>
               <span className={`pill ${pushEnabled && pushCfg?.configured ? 'pill-ok' : ''}`}>{!pushSupported ? 'Unsupported' : !pushCfg?.configured ? 'Unconfigured' : pushEnabled ? 'Enabled' : 'Off'}</span>
             </div>
-            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{pushCfg?.configured ? `Notify this device when ${WORKSPACE_LABELS[workspace]} councils need attention.` : 'Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the Hub to enable Web Push.'}</div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{pushCfg?.configured ? `Notify this device when ${formatWorkspaceLabel(workspace)} councils need attention.` : 'Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the Hub to enable Web Push.'}</div>
           </div>
           {pushSupported && pushCfg?.configured && <button type="button" className={`btn btn-sm ${pushEnabled ? '' : 'btn-primary'}`} disabled={busy.push} onClick={() => void togglePush()}>{busy.push ? 'Updating...' : pushEnabled ? 'Disable' : 'Enable'}</button>}
         </div>

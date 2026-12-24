@@ -332,10 +332,14 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   );
   const discoveredOllamaKey = discoveredOllamaModels.join('\n');
   const defaultPreset: SeatPreset =
-    hostedAvailable && (workspace === 'angel' || workspace === 'family')
-      ? 'hosted_cloud'
-      : workspace === 'personal'
+    workspace === 'personal'
+      ? isRunnerOnline
         ? 'mac_studio'
+        : hostedAvailable
+          ? 'hosted_cloud'
+          : 'mac_studio'
+      : hostedAvailable
+        ? 'hosted_cloud'
         : 'mcp_connected';
 
   const [title, setTitle] = useState('');
