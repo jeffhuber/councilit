@@ -1,4 +1,4 @@
--- Council It (councilit.ai / councilit.com) — Postgres Schema (Milestone 5b)
+-- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 012_m8_web_push)
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id TEXT PRIMARY KEY CHECK (id IN ('personal', 'family', 'angel', 'triatomic')),

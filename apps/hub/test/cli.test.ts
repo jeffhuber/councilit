@@ -117,5 +117,8 @@ describe('CLI Front-Door (councilit)', () => {
     expect(waited.code).toBe(0);
     expect(polls).toBe(1);
     expect(waited.stdout).toContain('Standardize on OpenTelemetry.');
+    const help = await execCli(['--help']);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain('[--budget 10]');
   });
 });

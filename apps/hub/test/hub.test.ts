@@ -783,6 +783,16 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
     });
     expect(chairBlockedWake.some((w) => w.seatId === 'claude-code' && w.channel === 'sep3415_webhook')).toBe(false);
 
+    // Verify tools/list advertises ui_design on council_start
+    const toolsListRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 98, method: 'tools/list', params: {} }),
+    });
+    const toolsListRpc = (await toolsListRes.json()) as { result?: { tools: Array<{ name: string; inputSchema?: { properties?: { category?: { enum?: string[] } } } }> } };
+    const startTool = toolsListRpc.result?.tools.find((t) => t.name === 'council_start');
+    expect(startTool?.inputSchema?.properties?.category?.enum).toContain('ui_design');
+
     // Verify angel workspace isolation, MCP council_start options, expired pruning, and user_sessions upsert consistency
     const angelStartRes = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',

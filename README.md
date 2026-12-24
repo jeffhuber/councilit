@@ -48,21 +48,29 @@ Read [docs/architecture.md](docs/architecture.md) for the architecture, protocol
 ## Repository Structure
 
 ```text
-ai-council/
+councilit/
 ├── AGENTS.md                        # Non-negotiable architectural invariants & conventions
+├── CONTRIBUTING.md                  # Contributor workflow & Code Mower guidelines
+├── LICENSE                          # MIT License
+├── SECURITY.md                      # Security invariants & vulnerability reporting policy
 ├── .env.example                     # Zero-secret environment variable template (Hub + Runner)
 ├── .code-mower/policy.yml           # Code Mower solo policy (P0/P1 blockers, cross-vendor audits)
+├── .github/
+│   ├── actions/council-review/      # Reusable GitHub PR Review Action (action.yml)
+│   └── workflows/ci.yml             # Node 22 build, typecheck & unit test CI
 ├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
 ├── railway.json                     # Railway build & healthcheck config
 ├── docs/
-│   ├── architecture.md              # Locked-in Council It specification & Milestone plan
+│   ├── architecture.md              # Locked-in Council It specification & Milestone 0-9+ roadmap
+│   ├── cli-and-ci.md                # CLI front-door (`councilit`) & GitHub PR Review Action guide
 │   ├── connect-seats.md             # Live seat connection, runner & offline Ollama runbook
-│   ├── operating_prompt.md          # Shared agent rules mirror
-│   ├── pilot_001_rubiks_robot.md    # Original AC-001 pilot brief
+│   ├── operating_prompt.md          # Historical pre-Hub agent rules reference
+│   ├── pilot_001_rubiks_robot.md    # Historical pre-Hub AC-001 pilot brief
 │   ├── railway-template.json        # 1-Click Railway Template blueprint (Postgres + Hub)
+│   ├── screenshots/                 # War Room, Design Council & Analytics screenshots
 │   └── self-hosting.md              # Turnkey open-source & multi-tenant self-hosting guide
 ├── packages/
-│   └── shared/                      # Protocol engine, Zod schemas, models registry, Quorate merge rules, readouts, design sandbox, PII guard, analytics/ROI
+│   └── shared/                      # Protocol engine, Zod schemas, models registry, Quorate merge rules, readouts, design sandbox, PII guard, analytics/ROI, decision memory
 ├── apps/
 │   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (012), MCP, OAuth 2.1, Google Sign-In, Magic Link & Bootstrap API, single-key gateway providers, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI, /demo, scanned-PDF/video/URL evidence, Google Docs export, Share links, Email intake, WS broker
 │   ├── web/                         # React/TS Editorial Studio War Room PWA (Projects, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin modal, /analytics ROI & Rubric breakdown, /settings diagnostics, Add to Home Screen)

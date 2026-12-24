@@ -1,5 +1,8 @@
 # Pilot 001 — Best Dual-Arm Robot Configuration for Solving a Rubik's Cube
 
+> [!NOTE]
+> **Historical Reference:** Original pre-Hub AC-001 pilot brief preserved for provenance. Live councils run on the deterministic Cloud Hub ([docs/architecture.md](architecture.md)).
+
 > [!IMPORTANT]
 > **Single-Writer Rule:** Only the designated **Lead Agent** edits this document. All panel agents (**Claude Duet, ChatGPT Dot, Devin Bots, Muse**) should read this doc and post proposals/critiques in the linked `#ai-council` Slack thread.
 
