@@ -8,6 +8,7 @@ import {
 import { htmlToSafePlainText, isPrivateOrReservedIp, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import type { HubAuthService } from './auth.js';
 import type { HostedCloudSeatRunner } from './cloud-seats.js';
+import { resolveMailFromAddress } from './mail.js';
 import { renderReadoutPdf } from './pdf.js';
 import type { CouncilStore, EmailIntakeJobRecord } from './store.js';
 
@@ -112,7 +113,7 @@ export class EmailIntakeService {
   constructor(private readonly deps: EmailIntakeDeps, c: EmailIntakeConfig = {}) {
     this.secret = (c.webhookSecret ?? process.env.RESEND_WEBHOOK_SECRET ?? '').trim();
     this.apiKey = (c.resendApiKey ?? process.env.RESEND_API_KEY ?? '').trim();
-    this.fromAddr = (c.mailFromAddress ?? process.env.MAIL_FROM_ADDRESS ?? 'Council It <ask@councilit.com>').trim();
+    this.fromAddr = resolveMailFromAddress(c.mailFromAddress, process.env.MAIL_FROM_ADDRESS);
     const envD = (process.env.EMAIL_INTAKE_DOMAINS ?? '').split(',').map((d) => d.trim().toLowerCase()).filter(Boolean);
     this.domains = c.domains?.length ? c.domains : envD.length ? envD : [...DEFAULT_DOMAINS];
     this.allowPaid = c.allowPaidCloud ?? (process.env.EMAIL_INTAKE_ALLOW_PAID_CLOUD === 'true');

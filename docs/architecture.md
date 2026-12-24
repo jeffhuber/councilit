@@ -264,19 +264,14 @@ override you.
 
 ## 9. Forward Roadmap (Milestone 9+ — Post-`v0.1.0`)
 
-Prioritized around **adoption friction, operational simplicity, and engineering velocity**:
+Guiding discipline: **subtract complexity, duplication, and personal hardcoding first; defer speculative SaaS/infra until real usage pulls for it.**
 
-### Milestone 9A: Zero-Friction Adoption, Dynamic Workspaces & Upgrade Ergonomics (Highest Priority)
-1. **Dynamic User-Defined Workspaces (Remove Legacy Enum):** Replace the hardcoded `('personal', 'family', 'angel', 'triatomic')` workspace enum & SQL `CHECK` constraint with user-managed workspaces in Postgres (seeding neutral `personal` + optional `team` defaults on fresh OSS installs, migrating existing deployments seamlessly, and removing personal legacy env vars like `ANGEL_EMAIL` / `*_TRIATOMIC`).
-2. **Packaged CLI & Runner Distribution (`npx` / Single-Command Install):** Publish `@councilit/cli` and `@councilit/runner` (or release standalone Node bundles) so self-hosters can run `npx councilit` and `npx councilit-runner pair` without cloning or building the monorepo.
-3. **Operational Self-Check & Upgrade Path (`councilit doctor` + Railway IaC):** Add a built-in diagnostic command (`councilit doctor`) and `/settings` version/upgrade banner checking schema migrations, provider/gateway health, VAPID/Slack/Resend config, and migrate `railway.json` to `.railway/railway.ts` ahead of Railway's 2027 Config-as-Code deprecation; unify `MAIL_FROM_ADDRESS` defaults across all mailers.
+### Core Next — Lean Milestone 9 (`v0.2.0`: Clean Core & Neutral OSS)
+1. **Hygiene Guardrails & Operational Consistency (PR #9):** Unify `MAIL_FROM_ADDRESS` defaults (ignoring empty env strings), derive `RUNNER_VERSION` directly from `apps/runner/package.json`, and enforce `.env.example` / version / personal-path hygiene automatically in `npm test`.
+2. **Unify `councilit` CLI (`--attach`) & GitHub Action (PR #10):** Add repeatable `--attach <path>` support to `apps/hub/src/cli.ts` and delegate `.github/actions/council-review/action.yml` to `cli.ts` via Node 22 `--experimental-strip-types`, deleting the duplicated inline HTTP client.
+3. **Neutral Dynamic Workspaces — Slim DB-Backed Slugs (PR #11):** Replace the hardcoded `('personal', 'family', 'angel', 'triatomic')` TypeScript enum and SQL `CHECK` constraint with validated workspace slugs (`^[a-z0-9][a-z0-9_-]{0,31}$`) backed by the existing `workspaces` table, seed neutral `personal` on fresh OSS installs while preserving existing live deployments seamlessly, and drop personal legacy env hardcoding (`ANGEL_EMAIL`, `*_TRIATOMIC`).
+4. **Fast `apps/web` Unit Tests & Targeted `server.ts` Route Extraction (PR #12):** Add fast Vitest + `jsdom` tests for critical War Room flows (PII guard, Bootstrap Wizard, Decision Memory preview, Blind Vote sealing, browser-safe imports) and extract remaining inline route clusters out of `apps/hub/src/server.ts`.
 
-### Milestone 9B: Modularity, Test Depth & Velocity Guardrails
-1. **Decompose `apps/hub/src/server.ts` & Split `apps/web` Bundle:** Extract remaining inline route groups from `server.ts` (~1,900 LOC) into focused `apps/hub/src/routes/*` modules, and lazy-load `/analytics`, `/settings`, `/demo`, and Markdown renderers to shrink the `751 kB` Vite entry bundle.
-2. **Web UI Unit & Playwright E2E Coverage in CI:** Add Vitest + Testing Library tests for critical War Room flows (PII guard redaction, Owner Bootstrap Wizard, Decision Memory preview, Blind Vote sealing) and headless Playwright smoke checks in `.github/workflows/ci.yml`.
-3. **Unify `councilit` CLI & GitHub Action (`--attach`):** Add `--attach <path>` to `apps/hub/src/cli.ts` so `.github/actions/council-review/action.yml` invokes `councilit` directly instead of duplicating an inline HTTP client (preventing budget/422 diagnostic drift).
-4. **Automated Repo-Hygiene CI Check:** Add a fast CI script verifying `.env.example` stays aligned with `process.env.*` usage, `package.json` / `RUNNER_VERSION` stay in sync, and zero personal identifiers or secrets enter tracked files.
-
-### Milestone 9C: Decision Intelligence & Team Governance
-1. **Semantic Decision Memory & Council Lifecycle:** Upgrade Decision Memory from keyword overlap to Postgres `tsvector` + optional `pgvector` embeddings (bundled in Railway's Postgres 18 template), plus council archive/delete/retention controls and cross-council citations.
-2. **Team Quotas, Audit Exports & Optional Adapters:** Per-workspace monthly spend caps with alert webhooks, JSON/CSV audit log export, and optional future seat adapters (`LM Studio`, `Hermes`, `Claude Code Cloud Routine`, `Perplexity` fact-checking tool).
+### Deferred / Out of Scope Unless Real Usage Pulls For It
+* **Deferred (wait for pull):** Publishing `@councilit/cli` / `@councilit/runner` to npm, `councilit doctor` CLI (already covered by `/settings`), Playwright full-browser CI suite, Vite bundle code-splitting (`219 kB` gzipped on cached PWA), Railway `.railway/railway.ts` migration (`railway.json` supported until `2027-01-01`), and council `archived` filtering.
+* **Out of scope for now:** `pgvector` semantic Decision Memory embeddings (deterministic keyword/project recall is zero-cost and zero-leak), org-level monthly spend quotas / Stripe metering / audit exports, and extra seat adapters (`LM Studio`, `Hermes`, `agy acp`, `muse acp`, `Claude Code Cloud Routine`, `Perplexity` tool, Google Sheets analytics export).
