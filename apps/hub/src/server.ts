@@ -46,6 +46,7 @@ import { EmailIntakeService, type EmailIntakeConfig } from './email-intake.js';
 import { getWorkspaceGoogleDocsStatus } from './google-docs.js';
 import { checkRoomScope, mountMcpEndpoint, resolveReadSeat } from './mcp.js';
 import { renderReadoutPdf } from './pdf.js';
+import { resolveMailFromAddress } from './mail.js';
 import { mountAdminRoutes } from './routes/admin.js';
 import { mountLegalRoutes } from './routes/legal.js';
 import { mountBootstrapRoutes } from './routes/bootstrap.js';
@@ -256,7 +257,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     grokWebhookUrl: process.env.GROK_WEBHOOK_URL,
     grokWebhookToken: process.env.GROK_WEBHOOK_TOKEN,
     resendApiKey: process.env.RESEND_API_KEY,
-    mailFromAddress: process.env.MAIL_FROM_ADDRESS ?? 'council@councilit.ai',
+    mailFromAddress: resolveMailFromAddress(process.env.MAIL_FROM_ADDRESS),
     mintTurnToken: async ({ workspaceId, councilId, seatId, vendor, modelId, assignmentId, expiresAt, vendorVerified, isChair }) =>
       (await auth.issueSeatToken({
         workspaceId, councilId, seatId, vendor, modelId, assignmentId, expiresAt,

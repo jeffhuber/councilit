@@ -13,7 +13,16 @@ import { normalizeVendor } from '@councilit/shared';
 import WebSocket from 'ws';
 import { loadPairedRunnerConfig, runPairCommand } from './pair.js';
 
-export const RUNNER_VERSION = '0.2.0';
+function readPackageVersion(): string {
+  try {
+    const pkgPath = join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json');
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.trim()) return parsed.version.trim();
+  } catch { /* fallback below */ }
+  return '0.1.0';
+}
+
+export const RUNNER_VERSION = readPackageVersion();
 
 export interface RunnerJob {
   jobId: string;

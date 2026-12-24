@@ -9,6 +9,7 @@ import {
   type SeatConfig,
   type WorkspaceId,
 } from '@councilit/shared';
+import { resolveMailFromAddress } from './mail.js';
 import type { CouncilStore } from './store.js';
 
 export interface RunnerCapabilities { claude: boolean; agy: boolean; codex: boolean; ollama: boolean; ollamaModels: string[]; }
@@ -264,7 +265,7 @@ export class WakeDispatcher {
               },
               signal: AbortSignal.timeout(timeoutMs),
               body: JSON.stringify({
-                from: this.config.mailFromAddress ?? 'council@councilit.ai',
+                from: resolveMailFromAddress(this.config.mailFromAddress),
                 to: [this.config.seatEmails[seat.seatId]],
                 subject: `[Council It · ${council.id} · Rev ${council.briefRevision}] ${council.title}`,
                 text: `${event.detail}\n\nCall council_read(council_id="${council.id}") on mcp.councilit.ai/mcp to view your assignment.`,

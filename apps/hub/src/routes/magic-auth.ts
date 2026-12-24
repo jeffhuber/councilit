@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import { escapeHtml, hashToken, type HubAuthService } from '../auth.js';
+import { resolveMailFromAddress } from '../mail.js';
 import type { CouncilStore } from '../store.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/, TOKEN_RE = /^[A-Za-z0-9_-]{16,256}$/;
@@ -63,7 +64,7 @@ export function mountMagicAuthRoutes(app: Express, deps: MagicAuthRouteDeps): { 
     if (!access || access.allowedWorkspaces.length === 0) { res.status(200).json({ ok: true, message: GENERIC_SENT_MSG }); return; }
     const rawToken = randomBytes(32).toString('base64url');
     await store.saveMagicLinkToken({ tokenHash: hashToken(rawToken), email, purpose: 'login', expiresAt: new Date(now + tokenTtlMs).toISOString(), createdAt: new Date(now).toISOString() });
-    const from = (options?.fromAddress ?? process.env.MAGIC_LINK_FROM_ADDRESS ?? process.env.MAIL_FROM_ADDRESS ?? 'Council It <login@councilit.ai>').trim();
+    const from = resolveMailFromAddress(options?.fromAddress, process.env.MAGIC_LINK_FROM_ADDRESS, process.env.MAIL_FROM_ADDRESS);
     const verifyUrl = `${cleanBaseUrl}/auth/magic/verify?token=${encodeURIComponent(rawToken)}`;
     const html = `<p>Click below to sign in to <strong>Council It</strong>. This single-use link expires in 15 minutes.</p><p><a href="${escapeHtml(verifyUrl)}" style="display:inline-block;padding:10px 18px;background:#0f172a;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Sign in to Council It</a></p><p style="color:#64748b;font-size:12px;">Or copy this URL: ${escapeHtml(verifyUrl)}</p>`;
     const text = `Sign in to Council It (expires in 15 minutes, single-use):\n\n${verifyUrl}\n`;
