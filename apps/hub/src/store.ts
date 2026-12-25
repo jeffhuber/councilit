@@ -5,7 +5,7 @@ import { Pool } from 'pg';
 import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
-export const CURRENT_SCHEMA_VERSION = '014_m10_council_archived';
+export const CURRENT_SCHEMA_VERSION = '015_m10_member_capabilities';
 
 export interface WorkspaceRecord {
   id: WorkspaceId;
@@ -112,20 +112,36 @@ export interface UserSessionRecord {
   name: string;
   picture: string | null;
   allowedWorkspaces: WorkspaceId[];
+  finalizeWorkspaces?: WorkspaceId[];
   isAdmin: boolean;
   authMethod?: CookieSessionAuthMethod;
   expiresAt: string;
   createdAt: string;
 }
 
-export interface UserAccessOpts { revokeSessions?: boolean; actorAllowedWorkspaces?: WorkspaceId[]; envFallbackWorkspaces?: WorkspaceId[] }
+export interface UserAccessOpts {
+  revokeSessions?: boolean;
+  actorAllowedWorkspaces?: WorkspaceId[];
+  envFallbackWorkspaces?: WorkspaceId[];
+  envFallbackFinalizeWorkspaces?: WorkspaceId[];
+}
 export interface UserAccessRecord {
   email: string;
   displayName: string;
   allowedWorkspaces: WorkspaceId[];
+  finalizeWorkspaces?: WorkspaceId[];
   isAdmin: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+function normalizeFinalizeSubset(finalize: WorkspaceId[] | undefined, allowed: WorkspaceId[]): WorkspaceId[] {
+  if (!Array.isArray(finalize) || finalize.length === 0) return [];
+  const out: WorkspaceId[] = [];
+  for (const ws of finalize) {
+    if (allowed.includes(ws) && !out.includes(ws)) out.push(ws);
+  }
+  return out;
 }
 
 export interface RunnerPairingCodeRecord { codeHash: string; workspaceId: WorkspaceId; createdBy: string; expiresAt: string; createdAt: string; }
@@ -565,20 +581,34 @@ export class MemoryCouncilStore implements CouncilStore {
     return deleted;
   }
   async listUserAccess(): Promise<UserAccessRecord[]> {
-    return [...this.userAccess.values()].sort((a, b) => a.email.localeCompare(b.email)).map((u) => ({ ...u, allowedWorkspaces: [...u.allowedWorkspaces] }));
+    return [...this.userAccess.values()].sort((a, b) => a.email.localeCompare(b.email)).map((u) => ({
+      ...u,
+      allowedWorkspaces: [...u.allowedWorkspaces],
+      finalizeWorkspaces: normalizeFinalizeSubset(u.finalizeWorkspaces, u.allowedWorkspaces),
+    }));
   }
   async countUserAccess(): Promise<number> { return this.userAccess.size; }
   async getUserAccess(email: string): Promise<UserAccessRecord | null> {
     const u = this.userAccess.get(email.trim().toLowerCase());
-    return u ? { ...u, allowedWorkspaces: [...u.allowedWorkspaces] } : null;
+    return u ? { ...u, allowedWorkspaces: [...u.allowedWorkspaces], finalizeWorkspaces: normalizeFinalizeSubset(u.finalizeWorkspaces, u.allowedWorkspaces) } : null;
   }
   async upsertUserAccess(record: UserAccessRecord, opts?: UserAccessOpts): Promise<string[]> {
     const email = record.email.trim().toLowerCase();
     const existing = this.userAccess.get(email);
     const prevWs = existing ? existing.allowedWorkspaces : (opts?.envFallbackWorkspaces ?? []);
+    const prevAdmin = existing ? existing.isAdmin : prevWs.includes('personal');
+    const prevFinalize = existing
+      ? normalizeFinalizeSubset(existing.finalizeWorkspaces, prevWs)
+      : normalizeFinalizeSubset(opts?.envFallbackFinalizeWorkspaces, prevWs);
     if (opts?.actorAllowedWorkspaces && prevWs.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
-    const narrowed = Boolean(opts?.revokeSessions || prevWs.some((w) => !record.allowedWorkspaces.includes(w)) || (existing?.isAdmin && !record.isAdmin));
-    this.userAccess.set(email, { ...record, email, allowedWorkspaces: [...record.allowedWorkspaces], createdAt: existing?.createdAt ?? record.createdAt });
+    const nextFinalize = normalizeFinalizeSubset(record.finalizeWorkspaces, record.allowedWorkspaces);
+    const narrowed = Boolean(
+      opts?.revokeSessions ||
+      prevWs.some((w) => !record.allowedWorkspaces.includes(w)) ||
+      prevFinalize.some((w) => !nextFinalize.includes(w)) ||
+      (prevAdmin && !record.isAdmin),
+    );
+    this.userAccess.set(email, { ...record, email, allowedWorkspaces: [...record.allowedWorkspaces], finalizeWorkspaces: nextFinalize, createdAt: existing?.createdAt ?? record.createdAt });
     return narrowed ? this.deleteUserSessionsByEmail(email) : [];
   }
   async deleteUserAccess(email: string, opts?: UserAccessOpts): Promise<{ deleted: boolean; revokedSessionIds: string[] }> {
@@ -593,7 +623,7 @@ export class MemoryCouncilStore implements CouncilStore {
     if (this.bootstrapState || this.userAccess.size > 0) return null;
     const now = new Date().toISOString(), email = input.ownerEmail.trim().toLowerCase(), name = input.ownerName.trim();
     this.bootstrapState = { ownerEmail: email, ownerName: name, bootstrappedAt: now };
-    this.userAccess.set(email, { email, displayName: name, allowedWorkspaces: ['personal'], isAdmin: true, createdAt: now, updatedAt: now });
+    this.userAccess.set(email, { email, displayName: name, allowedWorkspaces: ['personal'], finalizeWorkspaces: [], isAdmin: true, createdAt: now, updatedAt: now });
     return { ...this.bootstrapState };
   }
   async saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void> {
@@ -1364,21 +1394,25 @@ export class PostgresCouncilStore implements CouncilStore {
     return res.rows.map((r) => String(r.id));
   }
   private mapUserAccessRow(r: Record<string, unknown>): UserAccessRecord {
+    const allowedWorkspaces = Array.isArray(r.allowed_workspaces) ? (r.allowed_workspaces as WorkspaceId[]) : [];
+    const isAdmin = Boolean(r.is_admin);
+    const rawFinalize = Array.isArray(r.finalize_workspaces) ? (r.finalize_workspaces as WorkspaceId[]) : [];
     return {
       email: String(r.email), displayName: String(r.display_name ?? ''),
-      allowedWorkspaces: Array.isArray(r.allowed_workspaces) ? (r.allowed_workspaces as WorkspaceId[]) : [],
-      isAdmin: Boolean(r.is_admin),
+      allowedWorkspaces,
+      finalizeWorkspaces: normalizeFinalizeSubset(rawFinalize, allowedWorkspaces),
+      isAdmin,
       createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
       updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
     };
   }
   async listUserAccess(): Promise<UserAccessRecord[]> {
-    const res = await this.pool.query('SELECT email, display_name, allowed_workspaces, is_admin, created_at, updated_at FROM user_workspace_access ORDER BY email ASC');
+    const res = await this.pool.query('SELECT email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at FROM user_workspace_access ORDER BY email ASC');
     return res.rows.map((r) => this.mapUserAccessRow(r as Record<string, unknown>));
   }
   async countUserAccess(): Promise<number> { return Number((await this.pool.query('SELECT COUNT(*)::int AS cnt FROM user_workspace_access')).rows[0]?.cnt ?? 0); }
   async getUserAccess(email: string): Promise<UserAccessRecord | null> {
-    const res = await this.pool.query('SELECT email, display_name, allowed_workspaces, is_admin, created_at, updated_at FROM user_workspace_access WHERE email = $1', [email.trim().toLowerCase()]);
+    const res = await this.pool.query('SELECT email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at FROM user_workspace_access WHERE email = $1', [email.trim().toLowerCase()]);
     return res.rowCount ? this.mapUserAccessRow(res.rows[0] as Record<string, unknown>) : null;
   }
   private async runAccessTx<T>(fn: (client: { query: Pool['query'] }) => Promise<T>): Promise<T> {
@@ -1397,16 +1431,25 @@ export class PostgresCouncilStore implements CouncilStore {
     const norm = record.email.trim().toLowerCase();
     return this.runAccessTx(async (c) => {
       await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [norm]);
-      const cur = await c.query('SELECT allowed_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
+      const cur = await c.query('SELECT allowed_workspaces, finalize_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
       const prevWs: WorkspaceId[] = cur.rowCount ? ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []) : (opts?.envFallbackWorkspaces ?? []);
       const prevAdmin = cur.rowCount ? Boolean(cur.rows[0].is_admin) : prevWs.includes('personal');
+      const prevFinalize = cur.rowCount
+        ? normalizeFinalizeSubset((cur.rows[0].finalize_workspaces as WorkspaceId[]) ?? [], prevWs)
+        : normalizeFinalizeSubset(opts?.envFallbackFinalizeWorkspaces, prevWs);
       if (opts?.actorAllowedWorkspaces && prevWs.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
+      const nextFinalize = normalizeFinalizeSubset(record.finalizeWorkspaces, record.allowedWorkspaces);
       await c.query(
-        `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6)
-         ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, is_admin = EXCLUDED.is_admin, updated_at = EXCLUDED.updated_at`,
-        [norm, record.displayName, record.allowedWorkspaces, record.isAdmin, record.createdAt, record.updatedAt],
+        `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, finalize_workspaces = EXCLUDED.finalize_workspaces, is_admin = EXCLUDED.is_admin, updated_at = EXCLUDED.updated_at`,
+        [norm, record.displayName, record.allowedWorkspaces, nextFinalize, record.isAdmin, record.createdAt, record.updatedAt],
       );
-      const narrowed = Boolean(opts?.revokeSessions || prevWs.some((w) => !record.allowedWorkspaces.includes(w)) || (prevAdmin && !record.isAdmin));
+      const narrowed = Boolean(
+        opts?.revokeSessions ||
+        prevWs.some((w) => !record.allowedWorkspaces.includes(w)) ||
+        prevFinalize.some((w) => !nextFinalize.includes(w)) ||
+        (prevAdmin && !record.isAdmin),
+      );
       return narrowed ? (await c.query('DELETE FROM user_sessions WHERE LOWER(email) = $1 RETURNING id', [norm])).rows.map((r) => String(r.id)) : [];
     });
   }
@@ -1436,7 +1479,7 @@ export class PostgresCouncilStore implements CouncilStore {
       await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
       const ins = await c.query(`INSERT INTO hub_bootstrap_state (id, owner_email, owner_name) SELECT 1, $1, $2 WHERE NOT EXISTS (SELECT 1 FROM user_workspace_access) ON CONFLICT (id) DO NOTHING RETURNING owner_email, owner_name, bootstrapped_at`, [email, name]);
       if ((ins.rowCount ?? 0) === 0) return null;
-      await c.query(`INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,TRUE,NOW(),NOW()) ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, is_admin = TRUE, updated_at = NOW()`, [email, name, ['personal']]);
+      await c.query(`INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,ARRAY[]::TEXT[],TRUE,NOW(),NOW()) ON CONFLICT (email) DO UPDATE SET display_name = EXCLUDED.display_name, allowed_workspaces = EXCLUDED.allowed_workspaces, finalize_workspaces = ARRAY[]::TEXT[], is_admin = TRUE, updated_at = NOW()`, [email, name, ['personal']]);
       return this.mapBootRow(ins.rows[0] as Record<string, unknown>);
     });
   }
@@ -1705,9 +1748,9 @@ export class PostgresCouncilStore implements CouncilStore {
       if ((res.rowCount ?? 0) === 0) return false;
       if (ownerGrant) {
         await c.query(
-          `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, is_admin, created_at, updated_at)
-           VALUES ($1,$2,$3,TRUE,NOW(),NOW())
-           ON CONFLICT (email) DO UPDATE SET allowed_workspaces = EXCLUDED.allowed_workspaces, updated_at = NOW()`,
+          `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at)
+           VALUES ($1,$2,$3,ARRAY[]::TEXT[],TRUE,NOW(),NOW())
+           ON CONFLICT (email) DO UPDATE SET allowed_workspaces = EXCLUDED.allowed_workspaces, finalize_workspaces = ARRAY[]::TEXT[], updated_at = NOW()`,
           [ownerGrant.norm, ownerGrant.ownerName, ownerGrant.nextWs],
         );
       }

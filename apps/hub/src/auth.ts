@@ -22,6 +22,7 @@ export interface WarRoomUser {
   name: string;
   picture: string | null;
   allowedWorkspaces: WorkspaceId[];
+  finalizeWorkspaces: WorkspaceId[];
   isAdmin: boolean;
   authMethod: CookieSessionAuthMethod | 'owner_key' | 'dev_open';
   sessionId?: string;
@@ -32,6 +33,10 @@ export function isCookieSessionAuth(method: WarRoomUser['authMethod']): boolean 
   return method === 'google' || method === 'magic_link' || method === 'bootstrap';
 }
 
+export type UserWorkspaceGrantInput =
+  | WorkspaceId[]
+  | { workspaces: WorkspaceId[]; finalizeWorkspaces?: WorkspaceId[] };
+
 export interface GoogleAuthOptions {
   clientId?: string;
   clientSecret?: string;
@@ -39,7 +44,7 @@ export interface GoogleAuthOptions {
   sessionVerifySecrets?: string[];
   ownerAdminKeys?: string[];
   sessionCookieDomain?: string;
-  userWorkspaces?: Record<string, WorkspaceId[]>;
+  userWorkspaces?: Record<string, UserWorkspaceGrantInput>;
   angelEmail?: string;
   allowedPublicHosts?: string[];
   fetchImpl?: typeof fetch;
@@ -93,15 +98,37 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
   return out;
 }
 
-function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, WorkspaceId[]> {
-  const map: Record<string, WorkspaceId[]> = {};
+interface EnvUserWorkspaceGrant {
+  workspaces: WorkspaceId[];
+  finalizeWorkspaces: WorkspaceId[];
+}
+
+function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, EnvUserWorkspaceGrant> {
+  const map: Record<string, EnvUserWorkspaceGrant> = {};
   const applyEntries = (src: Record<string, unknown>) => {
-    for (const [email, list] of Object.entries(src)) {
+    for (const [email, rawEntry] of Object.entries(src)) {
       const normEmail = email.trim().toLowerCase();
-      if (!normEmail || !Array.isArray(list)) continue;
-      const valid = normalizeWorkspaces(list);
-      if (valid.length > 0) map[normEmail] = valid;
-      else delete map[normEmail];
+      if (!normEmail) continue;
+      let rawWs: unknown[] | null = null;
+      let rawFinalize: unknown[] | null = null;
+      if (Array.isArray(rawEntry)) {
+        rawWs = rawEntry;
+      } else if (rawEntry && typeof rawEntry === 'object' && Array.isArray((rawEntry as { workspaces?: unknown }).workspaces)) {
+        rawWs = (rawEntry as { workspaces: unknown[] }).workspaces;
+        if (Array.isArray((rawEntry as { finalizeWorkspaces?: unknown }).finalizeWorkspaces)) {
+          rawFinalize = (rawEntry as { finalizeWorkspaces: unknown[] }).finalizeWorkspaces;
+        }
+      }
+      if (!rawWs) continue;
+      const valid = normalizeWorkspaces(rawWs);
+      if (valid.length > 0) {
+        const finalizeWorkspaces = valid.includes('personal')
+          ? []
+          : normalizeWorkspaces(rawFinalize ?? []).filter((w) => valid.includes(w));
+        map[normEmail] = { workspaces: valid, finalizeWorkspaces };
+      } else {
+        delete map[normEmail];
+      }
     }
   };
 
@@ -130,12 +157,13 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, Work
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
   for (const email of ownerEmails) {
-    map[email] = [...ownerWs];
+    map[email] = { workspaces: [...ownerWs], finalizeWorkspaces: [] };
   }
 
+  // Deprecated shortcut kept only for existing deployments migrating to People & Workspace Access / COUNCIL_USER_WORKSPACES.
   const angelEmail = (options?.angelEmail ?? process.env.ANGEL_EMAIL ?? '').trim().toLowerCase();
   if (angelEmail && !map[angelEmail]) {
-    map[angelEmail] = ['angel', 'family'];
+    map[angelEmail] = { workspaces: ['angel', 'family'], finalizeWorkspaces: ['angel'] };
   }
   return map;
 }
@@ -186,7 +214,7 @@ export class HubAuthService {
   private readonly sessionVerifySecrets: string[];
   private readonly ownerAdminKeys: string[];
   private readonly configuredCookieDomain: string;
-  private readonly userWorkspaces: Record<string, WorkspaceId[]>;
+  private readonly userWorkspaces: Record<string, EnvUserWorkspaceGrant>;
   private readonly hasEnvSeededUsersConfigured: boolean;
   private readonly allowedPublicHosts: Set<string>;
   private readonly isLocalDevHub: boolean;
@@ -231,7 +259,11 @@ export class HubAuthService {
   }
 
   getEnvUserWorkspaces(): Record<string, WorkspaceId[]> {
-    return Object.fromEntries(Object.entries(this.userWorkspaces).map(([k, v]) => [k, [...v]]));
+    return Object.fromEntries(Object.entries(this.userWorkspaces).map(([k, v]) => [k, [...v.workspaces]]));
+  }
+
+  getEnvUserFinalizeWorkspaces(): Record<string, WorkspaceId[]> {
+    return Object.fromEntries(Object.entries(this.userWorkspaces).map(([k, v]) => [k, [...v.finalizeWorkspaces]]));
   }
 
   isEnvSeededUser(email: string): boolean {
@@ -239,8 +271,8 @@ export class HubAuthService {
   }
 
   isEnvSeededOwner(email: string): boolean {
-    const ws = this.userWorkspaces[email.trim().toLowerCase()];
-    return Boolean(ws && ws.includes('personal'));
+    const entry = this.userWorkspaces[email.trim().toLowerCase()];
+    return Boolean(entry && entry.workspaces.includes('personal'));
   }
 
   async needsBootstrap(): Promise<boolean> {
@@ -257,7 +289,7 @@ export class HubAuthService {
     return user.isAdmin && (!isCookieSessionAuth(user.authMethod) || (await this.isHubOwnerEmail(user.email)));
   }
 
-  async resolveUserAccess(email: string): Promise<{ allowedWorkspaces: WorkspaceId[]; isAdmin: boolean } | null> {
+  async resolveUserAccess(email: string): Promise<{ allowedWorkspaces: WorkspaceId[]; finalizeWorkspaces: WorkspaceId[]; isAdmin: boolean } | null> {
     const normEmail = email.trim().toLowerCase();
     if (!normEmail) return null;
     const dbRecord = await this.store.getUserAccess(normEmail);
@@ -265,11 +297,22 @@ export class HubAuthService {
       const allowedWorkspaces = normalizeWorkspaces(dbRecord.allowedWorkspaces);
       // Fail closed: only env-seeded Hub owners or the single bootstrapped owner retain global admin privileges.
       const isOwner = await this.isHubOwnerEmail(normEmail);
-      return { allowedWorkspaces, isAdmin: allowedWorkspaces.length > 0 && isOwner && Boolean(dbRecord.isAdmin) };
+      const isAdmin = allowedWorkspaces.length > 0 && isOwner && Boolean(dbRecord.isAdmin);
+      // If a stale non-owner row still has is_admin=true in DB, drop any finalize grants fail-closed.
+      const finalizeWorkspaces = isAdmin
+        ? [...allowedWorkspaces]
+        : dbRecord.isAdmin
+          ? []
+          : normalizeWorkspaces(dbRecord.finalizeWorkspaces ?? []).filter((w) => allowedWorkspaces.includes(w));
+      return { allowedWorkspaces, finalizeWorkspaces, isAdmin };
     }
-    const envWorkspaces = this.userWorkspaces[normEmail];
-    if (!envWorkspaces || envWorkspaces.length === 0) return null;
-    return { allowedWorkspaces: [...envWorkspaces], isAdmin: envWorkspaces.includes('personal') };
+    const envEntry = this.userWorkspaces[normEmail];
+    if (!envEntry || envEntry.workspaces.length === 0) return null;
+    const isAdmin = envEntry.workspaces.includes('personal');
+    const finalizeWorkspaces = isAdmin
+      ? [...envEntry.workspaces]
+      : envEntry.finalizeWorkspaces.filter((w) => envEntry.workspaces.includes(w));
+    return { allowedWorkspaces: [...envEntry.workspaces], finalizeWorkspaces, isAdmin };
   }
 
   notifySessionsRevoked(sessionIds: string[]): void {
@@ -446,16 +489,19 @@ export class HubAuthService {
 
   async createSessionForUser(
     req: Request, res: Response,
-    p: { email: string; name: string; picture?: string | null; allowedWorkspaces: WorkspaceId[]; isAdmin: boolean; authMethod: CookieSessionAuthMethod; extraCookies?: string[] },
+    p: { email: string; name: string; picture?: string | null; allowedWorkspaces: WorkspaceId[]; finalizeWorkspaces?: WorkspaceId[]; isAdmin: boolean; authMethod: CookieSessionAuthMethod; extraCookies?: string[] },
   ): Promise<WarRoomUser> {
     const id = `sess_${randomBytes(24).toString('base64url')}`, now = new Date();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
     const email = p.email.trim().toLowerCase(), name = p.name.trim() || email, picture = p.picture ?? null;
-    await this.store.saveUserSession({ id, email, name, picture, allowedWorkspaces: p.allowedWorkspaces, isAdmin: p.isAdmin, authMethod: p.authMethod, expiresAt, createdAt: now.toISOString() });
+    const finalizeWorkspaces = p.isAdmin
+      ? [...p.allowedWorkspaces]
+      : normalizeWorkspaces(p.finalizeWorkspaces ?? []).filter((w) => p.allowedWorkspaces.includes(w));
+    await this.store.saveUserSession({ id, email, name, picture, allowedWorkspaces: p.allowedWorkspaces, finalizeWorkspaces, isAdmin: p.isAdmin, authMethod: p.authMethod, expiresAt, createdAt: now.toISOString() });
     const origin = this.getRequestOrigin(req);
     const cookie = this.formatCookie(SESSION_COOKIE, this.signSessionId(id), Math.floor(SESSION_TTL_MS / 1000), origin.startsWith('https://'), this.getSessionCookieDomain(origin));
     res.setHeader('Set-Cookie', [...(p.extraCookies ?? []), cookie]);
-    return { actorId: email, email, name, picture, allowedWorkspaces: [...p.allowedWorkspaces], isAdmin: p.isAdmin, authMethod: p.authMethod, sessionId: id, sessionExpiresAt: expiresAt };
+    return { actorId: email, email, name, picture, allowedWorkspaces: [...p.allowedWorkspaces], finalizeWorkspaces, isAdmin: p.isAdmin, authMethod: p.authMethod, sessionId: id, sessionExpiresAt: expiresAt };
   }
 
   async authenticateSession(req: Request): Promise<UserSessionRecord | null> {
@@ -473,10 +519,14 @@ export class HubAuthService {
     if (!live || live.allowedWorkspaces.length === 0) return null;
     const effectiveWorkspaces = session.allowedWorkspaces.filter((w) => live.allowedWorkspaces.includes(w));
     if (effectiveWorkspaces.length === 0) return null;
+    const effectiveAdmin = session.isAdmin && live.isAdmin;
     return {
       ...session,
       allowedWorkspaces: effectiveWorkspaces,
-      isAdmin: session.isAdmin && live.isAdmin,
+      finalizeWorkspaces: effectiveAdmin
+        ? [...effectiveWorkspaces]
+        : live.finalizeWorkspaces.filter((w) => effectiveWorkspaces.includes(w)),
+      isAdmin: effectiveAdmin,
     };
   }
 
@@ -492,7 +542,7 @@ export class HubAuthService {
       if (parsed.success && !out.includes(parsed.data)) out.push(parsed.data);
     };
     for (const row of await this.store.listWorkspaces()) add(row.id);
-    for (const list of Object.values(this.userWorkspaces)) for (const ws of list) add(ws);
+    for (const entry of Object.values(this.userWorkspaces)) for (const ws of entry.workspaces) add(ws);
     for (const row of await this.store.listUserAccess()) for (const ws of row.allowedWorkspaces) add(ws);
     if (req) {
       add(req.query?.workspace);
@@ -509,12 +559,14 @@ export class HubAuthService {
 
   async authenticateWarRoom(req: Request): Promise<WarRoomUser | null> {
     if (this.isLocalDevHub && process.env.COUNCIL_DEV_OPEN_UI === 'true') {
+      const allowedWorkspaces = await this.listKnownWorkspaces(req);
       return {
         actorId: 'owner',
         email: 'dev@localhost',
         name: 'Local Dev Owner',
         picture: null,
-        allowedWorkspaces: await this.listKnownWorkspaces(req),
+        allowedWorkspaces,
+        finalizeWorkspaces: [...allowedWorkspaces],
         isAdmin: true,
         authMethod: 'dev_open',
       };
@@ -524,12 +576,14 @@ export class HubAuthService {
     if (header && header.startsWith('Bearer ')) {
       const raw = header.slice('Bearer '.length).trim();
       if (this.matchesOwnerAdminKey(raw)) {
+        const allowedWorkspaces = await this.listKnownWorkspaces(req);
         return {
           actorId: 'owner',
           email: 'owner@councilit.ai',
           name: 'Owner Key',
           picture: null,
-          allowedWorkspaces: await this.listKnownWorkspaces(req),
+          allowedWorkspaces,
+          finalizeWorkspaces: [...allowedWorkspaces],
           isAdmin: true,
           authMethod: 'owner_key',
         };
@@ -544,6 +598,7 @@ export class HubAuthService {
       name: session.name,
       picture: session.picture,
       allowedWorkspaces: session.allowedWorkspaces,
+      finalizeWorkspaces: session.finalizeWorkspaces ?? (session.isAdmin ? [...session.allowedWorkspaces] : []),
       isAdmin: session.isAdmin,
       authMethod: session.authMethod ?? 'google',
       sessionId: session.id,
@@ -752,7 +807,7 @@ export class HubAuthService {
         }
         await this.createSessionForUser(req, res, {
           email, name: profile.name?.trim() || email, picture: profile.picture ?? null,
-          allowedWorkspaces: access.allowedWorkspaces, isAdmin: access.isAdmin, authMethod: 'google',
+          allowedWorkspaces: access.allowedWorkspaces, finalizeWorkspaces: access.finalizeWorkspaces, isAdmin: access.isAdmin, authMethod: 'google',
           extraCookies: [clearStateCookie],
         });
         const safeReturn = this.sanitizeOAuthReturnTo(stateRecord.returnTo, req);

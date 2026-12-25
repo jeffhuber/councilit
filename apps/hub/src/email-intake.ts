@@ -17,7 +17,7 @@ export interface EmailIntakeDeps { store: CouncilStore; auth: HubAuthService; cl
 export interface InboundWebhookResult { status: number; body: Record<string, unknown>; }
 
 const DEFAULT_DOMAINS = ['councilit.com', 'councilit.ai'];
-const DEFAULT_KNOWN_WORKSPACES = new Set<WorkspaceId>(['personal', 'family', 'angel', 'triatomic']);
+const DEFAULT_KNOWN_WORKSPACES = new Set<WorkspaceId>(['personal']);
 const DEFAULT_DISPLAY_ALIASES = ['ask', 'personal'] as const;
 const SUPPORTED_MIMES = new Set<AllowedAttachmentMime>(['application/pdf', 'text/plain', 'text/markdown', 'text/html']);
 const DONE_STATUSES = new Set<Council['status']>(['ready_to_accept', 'needs_evidence', 'needs_preference', 'degraded', 'accepted']);

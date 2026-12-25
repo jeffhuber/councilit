@@ -82,11 +82,11 @@ describe('Milestone 8A: Web Push Notifications & Voice-to-Council Intake', () =>
 
   it('enforces auth, confidential block, 6 MB limit, 503 unconfigured, Whisper success, and 10/min rate limit on transcribe-audio', async () => {
     const whisperSpy = vi.fn(async () => new Response(JSON.stringify({ text: '  Should we buy the studio monitor?  ' }), { status: 200 }));
-    hub = createHubApp({ publicBaseUrl: 'http://127.0.0.1:0', ownerAdminKey: 'owner-secret', googleAuth: { sessionSecret: 'test-sec', userWorkspaces: { 'fam@example.com': ['family'], 'angel@example.com': ['angel'] } }, cloudProviders: { openaiApiKey: 'sk-test', fetchImpl: whisperSpy as unknown as typeof fetch } });
+    hub = createHubApp({ publicBaseUrl: 'http://127.0.0.1:0', ownerAdminKey: 'owner-secret', googleAuth: { sessionSecret: 'test-sec', userWorkspaces: { 'fam@example.com': ['family'], 'member@example.com': { workspaces: ['team', 'family'], finalizeWorkspaces: ['team'] } } }, cloudProviders: { openaiApiKey: 'sk-test', fetchImpl: whisperSpy as unknown as typeof fetch } });
     await new Promise<void>((r) => hub!.server.listen(0, '127.0.0.1', r));
     const base = `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`;
     await hub.store.saveUserSession({ id: 's-fam', email: 'fam@example.com', name: 'Fam', picture: null, allowedWorkspaces: ['family'], isAdmin: false, expiresAt: new Date(Date.now() + 60_000).toISOString(), createdAt: new Date().toISOString() });
-    await hub.store.saveUserSession({ id: 's-ang', email: 'angel@example.com', name: 'Angel', picture: null, allowedWorkspaces: ['angel'], isAdmin: false, expiresAt: new Date(Date.now() + 60_000).toISOString(), createdAt: new Date().toISOString() });
+    await hub.store.saveUserSession({ id: 's-mem', email: 'member@example.com', name: 'Member', picture: null, allowedWorkspaces: ['team', 'family'], isAdmin: false, expiresAt: new Date(Date.now() + 60_000).toISOString(), createdAt: new Date().toISOString() });
     const b64 = Buffer.from('fake-webm-audio').toString('base64');
     const post = (headers: Record<string, string>, body: unknown) => fetch(`${base}/api/attachments/transcribe-audio`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
 
@@ -96,7 +96,7 @@ describe('Milestone 8A: Web Push Notifications & Voice-to-Council Intake', () =>
     expect((await post({ Authorization: 'Bearer owner-secret' }, { mimeType: 'audio/webm', contentBase64: Buffer.alloc(6 * 1024 * 1024 + 16, 1).toString('base64') })).status).toBe(413);
     expect(whisperSpy).not.toHaveBeenCalled();
 
-    const ok = await post({ Origin: base, Cookie: cookie('s-ang') }, { mimeType: 'audio/webm;codecs=opus', contentBase64: b64, dataClass: 'personal_nonsensitive' });
+    const ok = await post({ Origin: base, Cookie: cookie('s-mem') }, { mimeType: 'audio/webm;codecs=opus', contentBase64: b64, dataClass: 'personal_nonsensitive' });
     expect([ok.status, (await ok.json()).transcript, whisperSpy.mock.calls.length]).toEqual([200, 'Should we buy the studio monitor?', 1]);
     for (let i = 0; i < 10; i += 1) expect((await post({ Authorization: 'Bearer owner-secret' }, { mimeType: 'audio/wav', contentBase64: b64 })).status).toBe(200);
     expect((await post({ Authorization: 'Bearer owner-secret' }, { mimeType: 'audio/wav', contentBase64: b64 })).status).toBe(429);

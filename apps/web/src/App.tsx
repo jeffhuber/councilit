@@ -28,6 +28,7 @@ interface SessionUser {
   name: string;
   picture: string | null;
   allowedWorkspaces: WorkspaceId[];
+  finalizeWorkspaces?: WorkspaceId[];
   isAdmin: boolean;
   authMethod: 'google' | 'magic_link' | 'bootstrap' | 'owner_key' | 'dev_open';
 }

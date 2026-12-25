@@ -3,7 +3,7 @@ import type { WorkspaceId } from '@councilit/shared';
 import { Trash2, UserPlus, X } from 'lucide-react';
 import { formatWorkspaceLabel } from './Sidebar';
 
-interface AdminUserRow { email: string; displayName: string; allowedWorkspaces: WorkspaceId[]; isAdmin: boolean; source: 'db' | 'env'; }
+interface AdminUserRow { email: string; displayName: string; allowedWorkspaces: WorkspaceId[]; finalizeWorkspaces?: WorkspaceId[]; isAdmin: boolean; source: 'db' | 'env'; }
 
 export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail }: {
   open: boolean; onClose: () => void; authHeaders: Record<string, string>; currentUserEmail: string;
@@ -14,6 +14,7 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [workspaces, setWorkspaces] = useState<WorkspaceId[]>(['personal']);
+  const [finalizeWorkspaces, setFinalizeWorkspaces] = useState<WorkspaceId[]>([]);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
 
@@ -39,7 +40,12 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
   }, [open]);
 
   if (!open) return null;
-  const toggleWs = (ws: WorkspaceId) => setWorkspaces((p) => (p.includes(ws) ? p.filter((w) => w !== ws) : [...p, ws]));
+  const toggleWs = (ws: WorkspaceId) => {
+    const removing = workspaces.includes(ws);
+    setWorkspaces((p) => (p.includes(ws) ? p.filter((w) => w !== ws) : [...p, ws]));
+    if (removing) setFinalizeWorkspaces((f) => f.filter((w) => w !== ws));
+  };
+  const toggleFinalizeWs = (ws: WorkspaceId) => setFinalizeWorkspaces((p) => (p.includes(ws) ? p.filter((w) => w !== ws) : [...p, ws]));
   const runAction = async (fn: () => Promise<Response>, onOk: (d: { revokedSessions?: number; workspace?: { id: WorkspaceId } }) => string) => {
     setBusy(true); setStatus(null);
     try {
@@ -80,8 +86,8 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
           e.preventDefault();
           if (!email.trim() || workspaces.length === 0) return;
           void runAction(
-            () => fetch('/api/admin/users', { method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify({ email: email.trim(), displayName: displayName.trim(), allowedWorkspaces: workspaces, isAdmin: false }) }),
-            (d) => { setEmail(''); setDisplayName(''); setWorkspaces([availableWorkspaces[0] ?? 'personal']); return `Access saved${d.revokedSessions ? ` (${d.revokedSessions} session revoked)` : ''}.`; },
+            () => fetch('/api/admin/users', { method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify({ email: email.trim(), displayName: displayName.trim(), allowedWorkspaces: workspaces, finalizeWorkspaces: finalizeWorkspaces.filter((w) => workspaces.includes(w)), isAdmin: false }) }),
+            (d) => { setEmail(''); setDisplayName(''); setWorkspaces([availableWorkspaces[0] ?? 'personal']); setFinalizeWorkspaces([]); return `Access saved${d.revokedSessions ? ` (${d.revokedSessions} session revoked)` : ''}.`; },
           );
         }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
@@ -95,6 +101,16 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
               </label>
             ))}
           </div>
+          {workspaces.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--muted)' }}>
+              <span>Can finalize / accept drafts:</span>
+              {workspaces.map((ws) => (
+                <label key={`fin-${ws}`} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                  <input type="checkbox" checked={finalizeWorkspaces.includes(ws)} onChange={() => toggleFinalizeWs(ws)} /> {formatWorkspaceLabel(ws)}
+                </label>
+              ))}
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !email.trim() || workspaces.length === 0}><UserPlus size={13} /> Save Access</button>
           </div>
@@ -113,11 +129,15 @@ export function AdminAccessModal({ open, onClose, authHeaders, currentUserEmail 
                     {u.isAdmin && <span className="pill pill-accent" style={{ fontSize: 10.5 }}>Admin</span>}
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
-                    {u.allowedWorkspaces.length === 0 ? <span className="pill pill-danger" style={{ fontSize: 10.5 }}>Revoked</span> : u.allowedWorkspaces.map((ws) => <span key={ws} className="pill" style={{ fontSize: 10.5 }}>{ws}</span>)}
+                    {u.allowedWorkspaces.length === 0 ? <span className="pill pill-danger" style={{ fontSize: 10.5 }}>Revoked</span> : u.allowedWorkspaces.map((ws) => (
+                      <span key={ws} className={`pill ${!u.isAdmin && u.finalizeWorkspaces?.includes(ws) ? 'pill-ok' : ''}`} style={{ fontSize: 10.5 }}>
+                        {ws}{!u.isAdmin && u.finalizeWorkspaces?.includes(ws) ? ' · finalize' : ''}
+                      </span>
+                    ))}
                   </div>
                 </div>
                 <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
-                  <button type="button" className="btn btn-sm" disabled={u.isAdmin} onClick={() => { setEmail(u.email); setDisplayName(u.displayName); setWorkspaces(u.allowedWorkspaces.length ? u.allowedWorkspaces : [availableWorkspaces[0] ?? 'personal']); }}>Edit</button>
+                  <button type="button" className="btn btn-sm" disabled={u.isAdmin} onClick={() => { setEmail(u.email); setDisplayName(u.displayName); setWorkspaces(u.allowedWorkspaces.length ? u.allowedWorkspaces : [availableWorkspaces[0] ?? 'personal']); setFinalizeWorkspaces(u.finalizeWorkspaces ?? []); }}>Edit</button>
                   <button type="button" className="btn btn-ghost btn-icon" disabled={busy || isSelf} title={isSelf ? 'Cannot revoke own access' : `Revoke ${u.email}`} onClick={() => void runAction(() => fetch(`/api/admin/users/${encodeURIComponent(u.email)}`, { method: 'DELETE', headers: authHeaders, credentials: 'include' }), (d) => `Revoked ${u.email}${d.revokedSessions ? ` (${d.revokedSessions} session killed)` : ''}.`)}><Trash2 size={13} /></button>
                 </div>
               </div>

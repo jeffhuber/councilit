@@ -1237,9 +1237,9 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     const councilId = String(req.params.id);
     try {
       const locked = await mutateAuthorizedCouncilCas(user, councilId, 'council.accepted', (council) => {
-        // Admin may accept in any permitted workspace; non-admin users may only finalize drafts in their private 'angel' workspace.
-        if (!user.isAdmin && council.workspaceId !== 'angel') {
-          throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins can finalize shared workspace drafts.');
+        // Admin may accept in any permitted workspace; non-admin members require explicit finalize capability for that workspace.
+        if (!user.isAdmin && !user.finalizeWorkspaces.includes(council.workspaceId)) {
+          throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins or members with finalize permission can accept drafts.');
         }
         return acceptDraft(council, user.actorId, String(req.body?.draftHash ?? ''), undefined, {
           actorName: user.name || user.email,
@@ -1275,8 +1275,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.status(403).json({ error: 'forbidden_workspace' });
       return;
     }
-    if (!user.isAdmin && existing.workspaceId !== 'angel') {
-      res.status(403).json({ error: 'admin_required', message: 'Only workspace admins can trigger the rubric judge on shared workspaces.' });
+    if (!user.isAdmin && !user.finalizeWorkspaces.includes(existing.workspaceId)) {
+      res.status(403).json({ error: 'admin_required', message: 'Only workspace admins or members with finalize permission can trigger the rubric judge.' });
       return;
     }
     if (existing.status !== 'accepted') {

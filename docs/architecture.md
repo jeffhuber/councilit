@@ -273,12 +273,13 @@ Guiding discipline: **subtract complexity, duplication, and personal hardcoding 
 4. **Neutral Web UI, Fast `apps/web` Unit Tests & `server.ts` Route Extraction (#12–#13):** Removed remaining personal workspace labels from `Sidebar`/`SettingsView`/`AdminAccessModal`, added fast zero-dependency `apps/web/test/web-smoke.test.tsx` (wired into root `npm test`), and extracted attachment/export routes into `apps/hub/src/routes/exports.ts`.
 5. **Railway Native Config Cutover (#14):** Persisted `Dockerfile`, `/health` healthcheck, and restart policy natively on Railway service config + the `council-it` Marketplace template and removed deprecated `railway.json` ahead of Railway's `2027-01-01` Config-as-Code sunset.
 
-### Post-`v0.2.0` Polish (Completed 2026-12-23, public PR #15)
+### Post-`v0.2.0` Polish (Completed 2026-12-23–24, public PRs #15+)
 * **Simple Council `archived` Flag (`014_m10_council_archived`):** Boolean `archived` column + index, `PATCH /api/councils/:id/archive`, optional `GET /api/councils?archived=true|false` filtering, War Room Archive/Unarchive button, and Sidebar Active/Archived toggle (keeping direct URLs, Command Palette search, and Decision Memory intact).
+* **Generic Member `finalizeWorkspaces` Capability (`015_m10_member_capabilities`):** Replaced hardcoded `'angel'` workspace-name permission checks across `server.ts`, `routes/push.ts`, and `email-intake.ts` with per-workspace `finalizeWorkspaces` stored in `user_workspace_access` (and configurable via `COUNCIL_USER_WORKSPACES` or the **People & Workspace Access** modal), keeping only a deprecated `ANGEL_EMAIL` env fallback until live deployments finish migrating off `ANGEL_EMAIL`.
 
 ### Near-Term Next (Post-Dogfooding)
 * **Dogfooding-Driven Polish:** Pause speculative feature work while dogfooding `councilit.ai` daily; let real friction drive the next lean slice.
-* **Optional Legacy Cleanup (When Ready):** Replace remaining legacy `'angel'` / `ANGEL_EMAIL` member-permission special-casing (`auth.ts`, `server.ts`, `routes/push.ts`, `email-intake.ts`) with a generic workspace-member capability flag once existing live deployments migrate off `ANGEL_EMAIL`, and keep extracting bulky route/component modules (`server.ts`, `NewCouncilComposer.tsx`) opportunistically when touching them.
+* **Final Legacy Env Removal (When Ready):** Drop the deprecated `ANGEL_EMAIL` env fallback in `auth.ts` once live Railway deployments migrate that user into **People & Workspace Access** or `COUNCIL_USER_WORKSPACES`.
 
 ### Deferred / Out of Scope Unless Real Usage Pulls For It
 * **Deferred (wait for pull):** Publishing `@councilit/cli` / `@councilit/runner` to npm, `councilit doctor` CLI (already covered by `/settings`), Playwright full-browser CI suite, and Vite bundle code-splitting (`219 kB` gzipped on cached PWA).

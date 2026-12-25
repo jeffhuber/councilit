@@ -85,7 +85,7 @@ export function mountPushAndVoiceRoutes(app: Express, deps: PushAndVoiceRouteDep
   app.post('/api/attachments/transcribe-audio', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const user = await deps.requireWarRoomUser(req, res, true); if (!user) return;
-    if (!user.isAdmin && !user.allowedWorkspaces.includes('angel')) { res.status(403).json({ error: 'Voice transcription requires admin or authorized workspace access.' }); return; }
+    if (!user.isAdmin && user.finalizeWorkspaces.length === 0) { res.status(403).json({ error: 'Voice transcription requires admin or authorized workspace finalize access.' }); return; }
     if (!(await runJsonParser(voiceJsonParser, req, res))) return;
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
     const parsedClass = DataClassSchema.safeParse(body.dataClass === undefined || body.dataClass === null || body.dataClass === '' ? 'personal_nonsensitive' : body.dataClass);
