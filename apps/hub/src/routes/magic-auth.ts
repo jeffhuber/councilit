@@ -116,7 +116,7 @@ export function mountMagicAuthRoutes(app: Express, deps: MagicAuthRouteDeps): { 
     if (!access || access.allowedWorkspaces.length === 0) { sendErr(403, 'access_revoked', 'Access Disabled', 'Your workspace access has been revoked.'); return; }
     const dbUser = await store.getUserAccess(record.email);
     const clearVerify = magicVerifyCookie('', 0, auth.getRequestOrigin(req).startsWith('https://'));
-    const user = await auth.createSessionForUser(req, res, { email: record.email, name: dbUser?.displayName || record.email, allowedWorkspaces: access.allowedWorkspaces, isAdmin: access.isAdmin, authMethod: 'magic_link', extraCookies: [clearVerify] });
+    const user = await auth.createSessionForUser(req, res, { email: record.email, name: dbUser?.displayName || record.email, allowedWorkspaces: access.allowedWorkspaces, finalizeWorkspaces: access.finalizeWorkspaces, isAdmin: access.isAdmin, authMethod: 'magic_link', extraCookies: [clearVerify] });
     if (wantsJson) { res.status(200).json({ ok: true, user }); return; }
     res.redirect(303, '/');
   });

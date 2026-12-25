@@ -174,6 +174,7 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     );
     expect(html).toContain('People &amp; Workspace Access');
     expect(html).toContain('Add Workspace');
+    expect(html).toContain('Can finalize / accept drafts:');
     expect(html).toContain('Personal');
     expect(html).not.toContain('Triatomic');
   });

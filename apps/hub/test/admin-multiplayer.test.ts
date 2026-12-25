@@ -143,9 +143,40 @@ describe('Admin Access Control & Multiplayer Human Rooms', () => {
     expect([createWs1.status, createWs2.status].sort()).toEqual([201, 409]);
     const engCouncil = await req('POST', '/api/councils', jeff.cookie, {
       id: 'CI-ENG-1', workspaceId: 'engineering', title: 'Eng Architecture', problem: 'Compare two queues.', chairSeatId: 'chair',
-      seats: [{ seatId: 'chair', displayName: 'Chair', vendor: 'anthropic', modelId: 'm', wakeMode: 'manual', role: 'chair', leaseSeconds: 300 }],
+      seats: [
+        { seatId: 'chair', displayName: 'Chair', vendor: 'anthropic', modelId: 'm', wakeMode: 'manual', role: 'chair', leaseSeconds: 300 },
+        { seatId: 'seat-a', displayName: 'Claude', vendor: 'anthropic', modelId: 'm', wakeMode: 'manual', role: 'proposer', leaseSeconds: 300 },
+      ],
     });
     expect(engCouncil.status).toBe(201);
     expect(((await engCouncil.json()) as { council: Council }).council.workspaceId).toBe('engineering');
+
+    // Generic per-workspace finalizeWorkspaces capability: non-admin can finalize/rubric-judge in granted workspace, blocked in others, and narrowing revokes sessions
+    expect((await req('POST', '/api/admin/users', jeff.cookie, { email: 'lead@example.com', displayName: 'Lead', allowedWorkspaces: ['engineering', 'family'], finalizeWorkspaces: ['personal'], isAdmin: false })).status).toBe(400);
+    const grantLead = await req('POST', '/api/admin/users', jeff.cookie, { email: 'lead@example.com', displayName: 'Lead', allowedWorkspaces: ['engineering', 'family'], finalizeWorkspaces: ['engineering'], isAdmin: false });
+    expect(grantLead.status).toBe(200);
+    expect(((await grantLead.json()) as { user: { finalizeWorkspaces: string[] } }).user.finalizeWorkspaces).toEqual(['engineering']);
+    const lead = await signIn('lead@example.com', 'Lead');
+    expect(lead.status).toBe(302);
+    expect((await req('POST', '/api/councils/CI-FAM-MP/rubric-judge', lead.cookie, { allowPaidCloudSeats: true })).status).toBe(403);
+    const engLive = (await hub.store.getCouncil('CI-ENG-1'))!;
+    submitContribution(engLive, { seatId: 'seat-a', expectedBriefRevision: engLive.briefRevision, kind: 'proposal', summary: 'Queue A', body: 'Use Postgres queue.' });
+    if (engLive.status === 'round1_blind') closeBlindRound(engLive);
+    const engDraft = proposeDraft(engLive, { chairSeatId: 'chair', expectedBriefRevision: engLive.briefRevision, markdown: '# Queue Pick', whatCouldChange: 'Benchmarks', versionNote: 'v1' });
+    await hub.store.saveCouncil(engLive);
+    expect((await req('POST', '/api/councils/CI-ENG-1/accept', lead.cookie, { draftHash: engDraft.draftHash })).status).toBe(200);
+    expect((await req('POST', '/api/councils/CI-ENG-1/rubric-judge', lead.cookie, {})).status).toBe(400);
+    const narrowFin = await req('POST', '/api/admin/users', jeff.cookie, { email: 'lead@example.com', displayName: 'Lead', allowedWorkspaces: ['engineering', 'family'], finalizeWorkspaces: [], isAdmin: false });
+    expect(((await narrowFin.json()) as { revokedSessions: number }).revokedSessions).toBe(1);
+    expect(((await (await req('GET', '/auth/me', lead.cookie)).json()) as { authenticated: boolean }).authenticated).toBe(false);
+
+    // Regression: stale isAdmin=true on a non-owner DB row must NOT grant finalizeWorkspaces even if finalizeWorkspaces was populated
+    await hub.store.upsertUserAccess({
+      email: 'stale-admin@example.com', displayName: 'Stale', allowedWorkspaces: ['engineering', 'family'], finalizeWorkspaces: ['engineering'], isAdmin: true,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    });
+    expect(await hub.auth.resolveUserAccess('stale-admin@example.com')).toEqual({
+      allowedWorkspaces: ['engineering', 'family'], finalizeWorkspaces: [], isAdmin: false,
+    });
   });
 });

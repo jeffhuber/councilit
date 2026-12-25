@@ -1,4 +1,4 @@
--- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 014_m10_council_archived)
+-- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 015_m10_member_capabilities)
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id TEXT PRIMARY KEY CHECK (id ~ '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$' AND char_length(id) <= 32),
@@ -133,10 +133,12 @@ CREATE TABLE IF NOT EXISTS user_workspace_access (
   email TEXT PRIMARY KEY,
   display_name TEXT NOT NULL DEFAULT '',
   allowed_workspaces TEXT[] NOT NULL,
+  finalize_workspaces TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
   is_admin BOOLEAN NOT NULL DEFAULT FALSE,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE user_workspace_access ADD COLUMN IF NOT EXISTS finalize_workspaces TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[];
 
 CREATE TABLE IF NOT EXISTS sep3415_subscriptions (
   id TEXT PRIMARY KEY,
@@ -413,4 +415,17 @@ ON CONFLICT (version) DO NOTHING;
 
 INSERT INTO schema_migrations (version, description)
 VALUES ('014_m10_council_archived', 'Simple council archived boolean flag for keeping active workspace sidebars tidy')
+ON CONFLICT (version) DO NOTHING;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = '015_m10_member_capabilities') THEN
+    UPDATE user_workspace_access
+    SET finalize_workspaces = ARRAY['angel']::TEXT[]
+    WHERE NOT is_admin AND 'angel' = ANY(allowed_workspaces) AND cardinality(finalize_workspaces) = 0;
+  END IF;
+END $$;
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('015_m10_member_capabilities', 'Per-workspace member finalizeWorkspaces capability replacing hardcoded workspace-name checks')
 ON CONFLICT (version) DO NOTHING;

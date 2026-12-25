@@ -23,15 +23,29 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
 
   app.get('/api/admin/users', async (req: Request, res: Response) => {
     if (!(await requireAdminUser(req, res))) return;
-    const merged = new Map<string, { email: string; displayName: string; allowedWorkspaces: WorkspaceId[]; isAdmin: boolean; source: 'db' | 'env' }>();
+    const merged = new Map<string, { email: string; displayName: string; allowedWorkspaces: WorkspaceId[]; finalizeWorkspaces: WorkspaceId[]; isAdmin: boolean; source: 'db' | 'env' }>();
+    const envFinalize = auth.getEnvUserFinalizeWorkspaces();
     for (const [email, allowedWorkspaces] of Object.entries(auth.getEnvUserWorkspaces())) {
-      merged.set(email, { email, displayName: '', allowedWorkspaces, isAdmin: allowedWorkspaces.includes('personal'), source: 'env' });
+      const isAdmin = allowedWorkspaces.includes('personal');
+      merged.set(email, {
+        email,
+        displayName: '',
+        allowedWorkspaces,
+        finalizeWorkspaces: isAdmin ? [...allowedWorkspaces] : (envFinalize[email] ?? []).filter((w) => allowedWorkspaces.includes(w)),
+        isAdmin,
+        source: 'env',
+      });
     }
     const bootOwner = (await store.getBootstrapState())?.ownerEmail.trim().toLowerCase() ?? '';
     for (const row of await store.listUserAccess()) {
       const isOwner = auth.isEnvSeededOwner(row.email) || (Boolean(bootOwner) && row.email === bootOwner);
       const effectiveAdmin = row.allowedWorkspaces.length > 0 && isOwner && Boolean(row.isAdmin);
-      merged.set(row.email, { email: row.email, displayName: row.displayName, allowedWorkspaces: row.allowedWorkspaces, isAdmin: effectiveAdmin, source: 'db' });
+      const finalizeWorkspaces = effectiveAdmin
+        ? [...row.allowedWorkspaces]
+        : row.isAdmin
+          ? []
+          : (row.finalizeWorkspaces ?? []).filter((w) => row.allowedWorkspaces.includes(w));
+      merged.set(row.email, { email: row.email, displayName: row.displayName, allowedWorkspaces: row.allowedWorkspaces, finalizeWorkspaces, isAdmin: effectiveAdmin, source: 'db' });
     }
     const workspaces = await auth.listKnownWorkspaces();
     res.json({ users: [...merged.values()].sort((a, b) => a.email.localeCompare(b.email)), workspaces });
@@ -98,6 +112,19 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     if (body.isAdmin !== undefined && typeof body.isAdmin !== 'boolean') { res.status(400).json({ error: 'isAdmin must be a boolean' }); return; }
     const isAdmin = body.isAdmin === true;
     if (isAdmin && !(await auth.isHubOwnerEmail(email))) { res.status(400).json({ error: 'admin_grant_owner_only' }); return; }
+    let finalizeWorkspaces: WorkspaceId[] = [];
+    if (body.finalizeWorkspaces !== undefined) {
+      if (!Array.isArray(body.finalizeWorkspaces)) { res.status(400).json({ error: 'finalizeWorkspaces must be an array' }); return; }
+      for (const raw of body.finalizeWorkspaces) {
+        const parsed = WorkspaceIdSchema.safeParse(raw);
+        if (!parsed.success) { res.status(400).json({ error: `invalid_workspace: ${String(raw)}` }); return; }
+        if (!allowedWorkspaces.includes(parsed.data)) { res.status(400).json({ error: 'finalizeWorkspaces must be a subset of allowedWorkspaces' }); return; }
+        if (!finalizeWorkspaces.includes(parsed.data)) finalizeWorkspaces.push(parsed.data);
+      }
+    }
+    // Admins derive finalize rights dynamically from verified owner+admin status; never persist implicit admin grants in finalize_workspaces.
+    const storedFinalizeWorkspaces = isAdmin ? [] : finalizeWorkspaces;
+    const effectiveFinalizeWorkspaces = isAdmin ? [...allowedWorkspaces] : finalizeWorkspaces;
     const isSelf = isCookieSessionAuth(admin.authMethod) && email === admin.email.trim().toLowerCase();
     if (isSelf && !isAdmin) { res.status(400).json({ error: 'cannot_demote_self' }); return; }
     if (allowedWorkspaces.some((w) => !admin.allowedWorkspaces.includes(w))) { res.status(403).json({ error: 'forbidden_workspace' }); return; }
@@ -106,14 +133,15 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     const now = new Date().toISOString();
     const actorAllowedWorkspaces = isCookieSessionAuth(admin.authMethod) ? admin.allowedWorkspaces : undefined;
     const envFallbackWorkspaces = auth.getEnvUserWorkspaces()[email];
+    const envFallbackFinalizeWorkspaces = auth.getEnvUserFinalizeWorkspaces()[email];
     try {
       await store.ensureWorkspaces(allowedWorkspaces);
       const revokedSessions = await store.upsertUserAccess(
-        { email, displayName, allowedWorkspaces, isAdmin, createdAt: now, updatedAt: now },
-        { actorAllowedWorkspaces, envFallbackWorkspaces },
+        { email, displayName, allowedWorkspaces, finalizeWorkspaces: storedFinalizeWorkspaces, isAdmin, createdAt: now, updatedAt: now },
+        { actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces },
       );
       auth.notifySessionsRevoked(revokedSessions);
-      res.json({ user: { email, displayName, allowedWorkspaces, isAdmin, source: 'db' as const }, revokedSessions: revokedSessions.length });
+      res.json({ user: { email, displayName, allowedWorkspaces, finalizeWorkspaces: effectiveFinalizeWorkspaces, isAdmin, source: 'db' as const }, revokedSessions: revokedSessions.length });
     } catch (err) {
       if (err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE') { res.status(403).json({ error: 'forbidden_workspace' }); return; }
       throw err;
@@ -128,14 +156,15 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     if (email === admin.email.trim().toLowerCase()) { res.status(400).json({ error: 'cannot_revoke_self' }); return; }
     const actorAllowedWorkspaces = isCookieSessionAuth(admin.authMethod) ? admin.allowedWorkspaces : undefined;
     const envFallbackWorkspaces = auth.getEnvUserWorkspaces()[email];
+    const envFallbackFinalizeWorkspaces = auth.getEnvUserFinalizeWorkspaces()[email];
     try {
       let revokedSessions: string[] = [];
       if (auth.isEnvSeededUser(email)) {
         const existing = await store.getUserAccess(email);
         const now = new Date().toISOString();
         revokedSessions = await store.upsertUserAccess(
-          { email, displayName: existing?.displayName ?? '', allowedWorkspaces: [], isAdmin: false, createdAt: existing?.createdAt ?? now, updatedAt: now },
-          { revokeSessions: true, actorAllowedWorkspaces, envFallbackWorkspaces },
+          { email, displayName: existing?.displayName ?? '', allowedWorkspaces: [], finalizeWorkspaces: [], isAdmin: false, createdAt: existing?.createdAt ?? now, updatedAt: now },
+          { revokeSessions: true, actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces },
         );
       } else {
         const del = await store.deleteUserAccess(email, { revokeSessions: true, actorAllowedWorkspaces });
