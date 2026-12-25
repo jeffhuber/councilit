@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
 import { AdminAccessModal } from '../src/components/AdminAccessModal';
 import { BootstrapWizard } from '../src/components/BootstrapWizard';
+import { buildSeats, getHostedGatewayNote, pickDefaultOllamaModels, validateLocalOllamaSlug } from '../src/components/composerConfig';
 import { formatWorkspaceLabel, Sidebar } from '../src/components/Sidebar';
 
 const WEB_SRC_DIR = resolve(import.meta.dirname, '../src');
@@ -187,5 +188,24 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     const { redacted, count } = redactSensitiveData(text);
     expect(count).toBe(1);
     expect(redacted).not.toContain(fakeKey);
+  });
+
+  it('validates offline Ollama slugs, picks diverse families, and builds composer seat presets safely', () => {
+    expect(validateLocalOllamaSlug('qwen2.5:14b')).toBeNull();
+    expect(validateLocalOllamaSlug('llama3.3:cloud')).toContain('not allowed');
+    expect(validateLocalOllamaSlug('default')).toContain('concrete');
+    expect(pickDefaultOllamaModels(['qwen2.5:7b', 'qwen2.5:14b', 'llama3.3:70b', 'mistral:cloud'])).toEqual([
+      'qwen2.5:7b',
+      'llama3.3:70b',
+    ]);
+    expect(getHostedGatewayNote({ anthropic: 'vercel_ai_gateway', openai: 'openrouter', google: 'direct' })).toBe(
+      'Routed via Vercel AI Gateway & OpenRouter',
+    );
+    const offline = buildSeats('offline_ollama', { ollamaModels: ['qwen2.5:14b', 'llama3.3:70b'], ollamaChairModel: 'llama3.3:70b' });
+    expect(offline).toMatchObject({ chairSeatId: 'ollama-chair', allowPaidCloudSeats: false, budgetCapUsd: 0 });
+    expect(offline.seats.map((s) => s.seatId)).toEqual(['ollama-chair', 'ollama-1', 'ollama-2']);
+    const hosted = buildSeats('hosted_cloud', { hostedProviders: { anthropic: false, openai: true, google: true } });
+    expect(hosted.seats[0]?.vendor).toBe('openai');
+    expect(hosted.seats.map((s) => s.seatId)).toEqual(['hub-chair', 'cloud-openai', 'cloud-gemini']);
   });
 });
