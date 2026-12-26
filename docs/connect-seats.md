@@ -75,7 +75,7 @@ npx -w @councilit/runner councilit-runner pair <6-digit-code> --hub https://<you
 /path/to/councilit/scripts/install-runner-launchd.sh
 ```
 
-Verify `"schemaVersion": "014_m10_council_archived"` at [https://councilit.ai/health](https://councilit.ai/health), confirm the runner shows online in the signed-in War Room (`/settings` or authenticated `GET /api/capabilities?workspace=<ws>`), and inspect logs at `~/Library/Logs/councilit-runner.log`.
+Verify `"schemaVersion": "015_m10_member_capabilities"` at [https://councilit.ai/health](https://councilit.ai/health), confirm the runner shows online in the signed-in War Room (`/settings` or authenticated `GET /api/capabilities?workspace=<ws>`), and inspect logs at `~/Library/Logs/councilit-runner.log`.
 
 * **Optional Local Ollama Seats (Mac Studio Runner):** Set `COUNCIL_OLLAMA_HOST=http://127.0.0.1:11434` (strictly numeric loopback `127.0.0.1` or `[::1]`; bypasses HTTP/HTTPS proxies) and `COUNCIL_OLLAMA_MODEL=qwen2.5:14b` in `.env.local`. The runner validates `/api/show` before each turn and fails closed on cloud-routed tags or remote aliases.
 

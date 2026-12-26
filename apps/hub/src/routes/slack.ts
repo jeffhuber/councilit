@@ -93,6 +93,7 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       if (cleanStr(body.command, 64).toLowerCase() !== '/council') { res.status(400).json({ error: 'unsupported_slack_command' }); return; }
 
       const rawText = typeof body.text === 'string' ? body.text : '';
+      const rateLimitedBody = { response_type: 'ephemeral', error: 'slack_rate_limited', text: `Rate limit reached: at most ${commandsPerUserPerHour} \`/council\` commands per hour. Try again later.` };
       const piiBlocked = () => { res.status(200).json({ response_type: 'ephemeral', text: 'Blocked: potential secret or PII detected. Redact sensitive values before running `/council`.' }); };
       if (deps.scanFields([{ field: 'Command', text: rawText }]).length > 0) { piiBlocked(); return; }
       const parsed = parseSlackCouncilCommand(rawText);
@@ -107,14 +108,15 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       const dedupeKey = triggerId ? `trig:${triggerId}` : `sig:${createHash('sha256').update(`${req.header('x-slack-request-timestamp') ?? ''}:${(req as SlackRequest).rawBody ?? ''}`).digest('hex')}`;
       const existing = recentCommands.get(dedupeKey);
       if (existing) { const out = await existing.replyPromise; res.status(out.status).json(out.body); return; }
+      const actor = userId ? `slack:${userId}` : 'slack:unknown';
       pruneMap(userCommandWindows, 5000);
-      const rateKey = `${cleanStr(body.team_id, 64)}:${userId || 'unknown'}`;
-      const window = userCommandWindows.get(rateKey) ?? { count: 0, expiresAtMs: nowMs() + 60 * 60_000 };
-      if (window.count >= commandsPerUserPerHour) { res.status(429).json({ error: 'slack_rate_limited' }); return; }
+      const window = userCommandWindows.get(actor) ?? { count: 0, expiresAtMs: nowMs() + 60 * 60_000 };
+      if (window.count >= commandsPerUserPerHour) { res.status(200).json(rateLimitedBody); return; }
       window.count += 1;
-      userCommandWindows.set(rateKey, window);
+      userCommandWindows.set(actor, window);
 
       const replyPromise = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+        if ((await deps.store.countCouncilsCreatedBySince(actor, new Date(nowMs() - 60 * 60_000).toISOString())) >= commandsPerUserPerHour) return { status: 200, body: rateLimitedBody };
         const [models, providers] = [await deps.cloudSeats.getEffectiveModels(workspaceId), deps.cloudSeats.getConfiguredProviders()];
         const hosted: SeatConfig[] = ([
           providers.anthropic && ['cloud-claude', 'Claude', 'anthropic', models.anthropic],
@@ -138,7 +140,7 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
           deliberationDepth: parsed.deliberationDepth, enableWebGrounding: parsed.enableWebGrounding,
           allowPaidCloudSeats: usePaidCloud, budgetCapUsd, chairSeatId: 'hub-chair', seats,
         });
-        if (!(await deps.store.createCouncilIfAbsent(council, 'council.created', userId ? `slack:${userId}` : 'slack:unknown'))) return { status: 409, body: { error: 'council_id_collision' } };
+        if (!(await deps.store.createCouncilIfAbsent(council, 'council.created', actor))) return { status: 409, body: { error: 'council_id_collision' } };
         const responseUrl = typeof body.response_url === 'string' ? body.response_url.trim() : '';
         if (responseUrl && isValidSlackResponseUrl(responseUrl)) { pruneMap(pendingResponses, 500); pendingResponses.set(council.id, { responseUrl, expiresAtMs: nowMs() + 30 * 60_000 }); }
         void deps.onCouncilCreated(council).catch((e) => console.error(`[councilit-hub] slack onCouncilCreated error on ${council.id}:`, e));

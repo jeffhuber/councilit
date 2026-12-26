@@ -179,9 +179,14 @@ describe('Milestone 8B: Native Slack /council & Interactive Block Kit', () => {
     expect((await postTo(url, 'commands', { ...cmd, channel_id: 'C_ANY', trigger_id: 't1' })).status).toBe(200);
     expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't1' })).status).toBe(200);
     expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't2' })).status).toBe(200);
-    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't3' })).status).toBe(429);
+    const limitedJson = async (res: Response) => ((await res.json()) as { error?: string }).error;
+    expect(await limitedJson(await postTo(url, 'commands', { ...cmd, trigger_id: 't3' }))).toBe('slack_rate_limited');
     expect((await postTo(url, 'commands', { ...cmd, user_id: 'U2', trigger_id: 't4' })).status).toBe(200);
     expect((await postTo(url, 'commands', { ...cmd, user_id: 'U3', trigger_id: 't5' })).status).toBe(403);
+    expect(await store.listCouncils()).toHaveLength(3);
+    // Quota is durable: a fresh Hub process sharing the store still enforces it.
+    const restarted = await listen(createHubApp({ store, ownerAdminKey: 'owner-k', slack: { signingSecret: SIGNING_SECRET, allowedTeamIds: ['T_OK'], allowedUserIds: ['U1', 'U2'], commandsPerUserPerHour: 2 } }));
+    expect(await limitedJson(await postTo(restarted, 'commands', { ...cmd, trigger_id: 't6' }))).toBe('slack_rate_limited');
     expect(await store.listCouncils()).toHaveLength(3);
   });
 });
