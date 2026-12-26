@@ -147,7 +147,9 @@ describe('Milestone 8B: Native Slack /council & Interactive Block Kit', () => {
     expect((await fetch(`${noApproverUrl}/api/integrations/slack/interactions`, { method: 'POST', headers: signSlack(naRaw), body: naRaw })).status).toBe(403);
     expect((await postAction(mkPayload('U99', 'CI-OTHER1', 'sha256:x'))).status).toBe(403);
 
-    const staleRes = await postAction(mkPayload('U99', 'CI-SLACK1', 'sha256:stale'));
+    const orgInstall = (teamId: string) => ({ team: null, user: { id: 'U99', team_id: teamId } });
+    expect((await postAction(mkPayload('U99', 'CI-SLACK1', 'sha256:stale', orgInstall('T_BAD')))).status).toBe(403);
+    const staleRes = await postAction(mkPayload('U99', 'CI-SLACK1', 'sha256:stale', orgInstall('T_OK')));
     expect([staleRes.status, (await staleRes.json()).error]).toEqual([200, 'stale_draft_hash']);
 
     const okRes = await postAction(mkPayload('U99', 'CI-SLACK1', draft.draftHash, { response_url: 'https://hooks.slack.com/actions/T_OK/1/xyz' }));

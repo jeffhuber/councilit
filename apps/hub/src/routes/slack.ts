@@ -168,7 +168,7 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       } catch { res.status(400).json({ error: 'invalid_interaction_payload' }); return; }
 
       const user = asObj(payload.user), userId = cleanStr(user.id, 64).replace(/[^A-Za-z0-9._-]/g, '');
-      if (!allowCaller(res, cleanStr(asObj(payload.team).id, 64), cleanStr(asObj(payload.channel).id, 64), userId)) return;
+      if (!allowCaller(res, cleanStr(asObj(payload.team).id ?? user.team_id, 64), cleanStr(asObj(payload.channel).id, 64), userId)) return;
       if (payload.type !== 'block_actions' || !Array.isArray(payload.actions)) { res.status(200).json({ ok: true, ignored: true }); return; }
       const action = payload.actions.find((a) => a && typeof a === 'object' && (a as Record<string, unknown>).action_id === 'council_accept_draft') as Record<string, unknown> | undefined;
       if (!action) { res.status(200).json({ ok: true }); return; }
