@@ -138,7 +138,7 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_name: 'Gemini Connector', redirect_uris: ['https://gemini.google.com/oauth/callback'] }),
       })).json()) as { client_id: string };
-      const verifier = 'pkce-verifier-m5a-test-1234567890';
+      const verifier = 'pkce-verifier-m5a-test-1234567890-abcdefghij';
       const challenge = createHash('sha256').update(verifier).digest('base64url');
       const authQuery = new URLSearchParams({ client_id: reg.client_id, redirect_uri: 'https://gemini.google.com/oauth/callback', state: 'st_m5a', code_challenge: challenge }).toString();
 

@@ -35,6 +35,11 @@ describe('OAuth authorize requires PKCE', () => {
       });
       expect(post.status, challenge).toBe(400);
     }
+    const plainPost = await fetch(`${baseUrl}/oauth/authorize`, {
+      method: 'POST', redirect: 'manual', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, code_challenge: good, code_challenge_method: 'plain', seat_id: 'pkce-seat', owner_key: ownerKey }),
+    });
+    expect(plainPost.status).toBe(400);
     const plain = await fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, code_challenge: good, code_challenge_method: 'plain' })}`);
     expect(plain.status).toBe(400);
     const ok = await fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, code_challenge: good, code_challenge_method: 'S256' })}`);
@@ -45,6 +50,8 @@ describe('OAuth authorize requires PKCE', () => {
     const store = new MemoryCouncilStore();
     await store.saveOAuthCode({ code: 'ci_code_empty', clientId: 'c', redirectUri: redirectUri, codeChallenge: '', seatId: 's', vendor: 'custom', workspaceId: 'personal', scopes: ['council:read'], expiresAt: new Date(Date.now() + 60_000).toISOString() });
     const anyVerifier = createHash('sha256').update('attacker').digest('base64url');
+    const noVerifier = await fetch(`${baseUrl}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'authorization_code', code: 'ci_code_x', client_id: clientId, redirect_uri: redirectUri }) });
+    expect(noVerifier.status).toBe(400);
     expect(await store.consumeOAuthCode('ci_code_empty', { clientId: 'c', redirectUri: redirectUri, codeChallenge: anyVerifier })).toBeNull();
   });
 });

@@ -7,7 +7,7 @@ describe('OAuth DCR redirect URI hardening', () => {
   let hub: HubInstance;
   let baseUrl: string;
   const ownerKey = 'test-owner-secret';
-  const verifier = 'dcr-hardening-verifier-1234567890abcdef';
+  const verifier = 'dcr-hardening-verifier-1234567890abcdef-ghij';
   const challenge = createHash('sha256').update(verifier).digest('base64url');
 
   beforeAll(async () => {

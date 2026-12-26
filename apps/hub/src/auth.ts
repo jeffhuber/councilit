@@ -1060,7 +1060,7 @@ export class HubAuthService {
     });
 
     app.post('/oauth/authorize', async (req: Request, res: Response) => {
-      const { client_id, redirect_uri, state, code_challenge, seat_id, vendor, workspace_id, owner_key, csrf_token, grant_owner } = req.body ?? {};
+      const { client_id, redirect_uri, state, code_challenge, code_challenge_method, seat_id, vendor, workspace_id, owner_key, csrf_token, grant_owner } = req.body ?? {};
       const keyValid = typeof owner_key === 'string' && this.matchesOwnerAdminKey(owner_key);
       const session = keyValid ? null : await this.authenticateSession(req);
       // Only global admin key or admin Google session may mint persistent MCP OAuth Bearer tokens.
@@ -1090,7 +1090,7 @@ export class HubAuthService {
         res.status(400).send('Invalid OAuth client or redirect URI.');
         return;
       }
-      if (!isValidPkceChallenge(code_challenge)) {
+      if (!isValidPkceChallenge(code_challenge, code_challenge_method)) {
         res.status(400).send(PKCE_REQUIRED_MESSAGE);
         return;
       }
@@ -1140,7 +1140,11 @@ export class HubAuthService {
         res.status(400).json({ error: 'unsupported_grant_type' });
         return;
       }
-      const expectedChallenge = createHash('sha256').update(String(code_verifier ?? '')).digest('base64url');
+      if (typeof code_verifier !== 'string' || !/^[A-Za-z0-9._~-]{43,128}$/.test(code_verifier)) {
+        res.status(400).json({ error: 'invalid_request', error_description: 'code_verifier (43-128 chars, RFC 7636) is required.' });
+        return;
+      }
+      const expectedChallenge = createHash('sha256').update(code_verifier).digest('base64url');
       const entry = await this.store.consumeOAuthCode(String(code ?? ''), {
         clientId: String(client_id ?? ''),
         redirectUri: String(redirect_uri ?? ''),

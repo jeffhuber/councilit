@@ -48,23 +48,26 @@ export async function postWebhookNoRedirect(
   }
   const { url, resolvedIp } = target;
   return new Promise<number>((resolve, reject) => {
+    const deadline = setTimeout(() => req.destroy(new Error(`webhook timed out after ${timeoutMs}ms`)), timeoutMs);
     const req = httpsRequest(
       {
         host: resolvedIp,
         port: url.port ? Number(url.port) : 443,
         path: `${url.pathname}${url.search}`,
         method: 'POST',
-        servername: isIP(url.hostname) ? undefined : url.hostname,
+        servername: isIP(url.hostname.replace(/^\[|\]$/g, '')) ? undefined : url.hostname,
         headers: { ...headers, Host: url.host, 'Content-Length': String(Buffer.byteLength(body)) },
-        timeout: timeoutMs,
       },
       (res) => {
-        res.resume();
+        clearTimeout(deadline);
+        res.destroy();
         resolve(res.statusCode ?? 0);
       },
     );
-    req.on('timeout', () => req.destroy(new Error(`webhook timed out after ${timeoutMs}ms`)));
-    req.on('error', reject);
+    req.on('error', (err) => {
+      clearTimeout(deadline);
+      reject(err);
+    });
     req.end(body);
   });
 }

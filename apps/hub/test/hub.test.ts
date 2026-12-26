@@ -58,7 +58,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
     const { client_id } = (await regRes.json()) as { client_id: string };
 
     // Authorize with PKCE S256
-    const verifier = 'test-pkce-verifier-string-1234567890';
+    const verifier = 'test-pkce-verifier-string-1234567890-abcdefgh';
     const challenge = createHash('sha256').update(verifier).digest('base64url');
     const authRes = await fetch(`${baseUrl}/oauth/authorize`, {
       method: 'POST',
