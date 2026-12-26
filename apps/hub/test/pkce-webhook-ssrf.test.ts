@@ -50,8 +50,11 @@ describe('OAuth authorize requires PKCE', () => {
     const store = new MemoryCouncilStore();
     await store.saveOAuthCode({ code: 'ci_code_empty', clientId: 'c', redirectUri: redirectUri, codeChallenge: '', seatId: 's', vendor: 'custom', workspaceId: 'personal', scopes: ['council:read'], expiresAt: new Date(Date.now() + 60_000).toISOString() });
     const anyVerifier = createHash('sha256').update('attacker').digest('base64url');
-    const noVerifier = await fetch(`${baseUrl}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'authorization_code', code: 'ci_code_x', client_id: clientId, redirect_uri: redirectUri }) });
+    const emptyHash = createHash('sha256').update('').digest('base64url');
+    await hub.store.saveOAuthCode({ code: 'ci_code_nov', clientId, redirectUri, codeChallenge: emptyHash, seatId: 's', vendor: 'custom', workspaceId: 'personal', scopes: ['council:read'], expiresAt: new Date(Date.now() + 60_000).toISOString() });
+    const noVerifier = await fetch(`${baseUrl}/oauth/token`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ grant_type: 'authorization_code', code: 'ci_code_nov', client_id: clientId, redirect_uri: redirectUri }) });
     expect(noVerifier.status).toBe(400);
+    expect(((await noVerifier.json()) as { error: string }).error).toBe('invalid_request');
     expect(await store.consumeOAuthCode('ci_code_empty', { clientId: 'c', redirectUri: redirectUri, codeChallenge: anyVerifier })).toBeNull();
   });
 });
