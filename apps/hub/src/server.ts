@@ -264,8 +264,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     });
 
   // Health & status
-  app.get('/health', async (req: Request, res: Response) => {
-    const ws = req.query.workspace ? String(req.query.workspace) : undefined;
+  // Unauthenticated liveness only; runner status requires auth via /api/capabilities.
+  app.get('/health', async (_req: Request, res: Response) => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schemaVersion = await Promise.race([
       store.getSchemaVersion().catch(() => 'unknown'),
@@ -277,7 +277,6 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     res.json({
       ok: true,
       service: 'councilit-hub',
-      runnerOnline: runnerBroker.isOnline(ws),
       schemaVersion,
       timestamp: new Date().toISOString(),
     });

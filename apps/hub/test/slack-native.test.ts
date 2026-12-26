@@ -127,7 +127,7 @@ describe('Milestone 8B: Native Slack /council & Interactive Block Kit', () => {
     const callbacks: string[] = [];
     const hub = createHubApp({
       store, ownerAdminKey: 'owner-k', publicBaseUrl: 'https://councilit.ai',
-      slack: { signingSecret: SIGNING_SECRET, allowedTeamIds: ['T_OK'], allowedApproverUserIds: ['U99'], defaultWorkspace: 'personal', fetchImpl: async (u) => { callbacks.push(String(u)); return new Response('ok', { status: 200 }); } },
+      slack: { signingSecret: SIGNING_SECRET, allowedTeamIds: ['T_OK'], allowedChannelIds: ['C_OK'], allowedApproverUserIds: ['U99'], defaultWorkspace: 'personal', fetchImpl: async (u) => { callbacks.push(String(u)); return new Response('ok', { status: 200 }); } },
     });
     const baseUrl = await listen(hub);
     const postAction = (payloadObj: Record<string, unknown>, sigOpts?: Parameters<typeof signSlack>[1]) => {
@@ -157,5 +157,31 @@ describe('Milestone 8B: Native Slack /council & Interactive Block Kit', () => {
 
     const dupRes = await postAction(mkPayload('U99', 'CI-SLACK1', draft.draftHash));
     expect([dupRes.status, (await dupRes.json()).error]).toEqual([200, 'already_accepted']);
+  });
+
+  it('fails closed without team plus user/channel allowlists and rate-limits /council per Slack user', async () => {
+    const store = new MemoryCouncilStore();
+    const postTo = (baseUrl: string, path: string, params: Record<string, string>) => {
+      const raw = new URLSearchParams(params).toString();
+      return fetch(`${baseUrl}/api/integrations/slack/${path}`, { method: 'POST', headers: signSlack(raw), body: raw });
+    };
+    const cmd = { command: '/council', team_id: 'T_OK', channel_id: 'C_OK', user_id: 'U1', text: 'Compare A vs B' };
+    const action = { payload: JSON.stringify({ type: 'block_actions', team: { id: 'T_OK' }, channel: { id: 'C_OK' }, user: { id: 'U1' }, actions: [] }) };
+    for (const extra of [{}, { allowedTeamIds: ['T_OK'] }, { allowedUserIds: ['U1'], allowedChannelIds: ['C_OK'] }]) {
+      const url = await listen(createHubApp({ store, ownerAdminKey: 'owner-k', slack: { signingSecret: SIGNING_SECRET, ...extra } }));
+      const res = await postTo(url, 'commands', cmd);
+      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'slack_allowlist_not_configured']);
+      expect((await postTo(url, 'interactions', action)).status).toBe(403);
+    }
+    expect(await store.listCouncils()).toHaveLength(0);
+
+    const url = await listen(createHubApp({ store, ownerAdminKey: 'owner-k', slack: { signingSecret: SIGNING_SECRET, allowedTeamIds: ['T_OK'], allowedUserIds: ['U1', 'U2'], commandsPerUserPerHour: 2 } }));
+    expect((await postTo(url, 'commands', { ...cmd, channel_id: 'C_ANY', trigger_id: 't1' })).status).toBe(200);
+    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't1' })).status).toBe(200);
+    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't2' })).status).toBe(200);
+    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't3' })).status).toBe(429);
+    expect((await postTo(url, 'commands', { ...cmd, user_id: 'U2', trigger_id: 't4' })).status).toBe(200);
+    expect((await postTo(url, 'commands', { ...cmd, user_id: 'U3', trigger_id: 't5' })).status).toBe(403);
+    expect(await store.listCouncils()).toHaveLength(3);
   });
 });

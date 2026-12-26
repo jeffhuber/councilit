@@ -14,7 +14,7 @@ import type { CouncilStore } from '../store.js';
 export interface SlackIntegrationConfig {
   signingSecret?: string; allowedTeamIds?: string[]; allowedChannelIds?: string[]; allowedUserIds?: string[];
   allowedApproverUserIds?: string[]; defaultWorkspace?: WorkspaceId; allowedWorkspaces?: WorkspaceId[];
-  allowPaidCloud?: boolean; budgetCapUsd?: number; fetchImpl?: typeof fetch; nowMs?: () => number;
+  allowPaidCloud?: boolean; budgetCapUsd?: number; commandsPerUserPerHour?: number; fetchImpl?: typeof fetch; nowMs?: () => number;
 }
 
 export interface SlackRouteDeps {
@@ -56,6 +56,9 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
   const rawCap = cfg.budgetCapUsd ?? (envCap ? Number(envCap) : 2.0);
   const budgetCapUsd = hasExplicitCap ? (Number.isFinite(rawCap) && rawCap >= 0 ? Math.min(rawCap, MAX_HOSTED_CLOUD_BUDGET_CAP_USD) : 0) : 2.0;
 
+  const rawRate = cfg.commandsPerUserPerHour ?? Number(process.env.SLACK_COMMANDS_PER_USER_PER_HOUR?.trim() || 10);
+  const commandsPerUserPerHour = Number.isFinite(rawRate) && rawRate >= 0 ? Math.floor(rawRate) : 10;
+  const userCommandWindows = new Map<string, { count: number; expiresAtMs: number }>();
   const recentCommands = new Map<string, { expiresAtMs: number; replyPromise: Promise<{ status: number; body: Record<string, unknown> }> }>();
   const pendingResponses = new Map<string, { responseUrl: string; expiresAtMs: number; lastDraftHash?: string }>();
   const pruneMap = <T extends { expiresAtMs: number }>(m: Map<string, T>, max: number) => {
@@ -75,7 +78,8 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
     });
   };
   const allowCaller = (res: Response, teamId: string, channelId: string, userId: string): boolean => {
-    if (allowedTeams.size > 0 && !allowedTeams.has(teamId)) { res.status(403).json({ error: 'forbidden_slack_team' }); return false; }
+    if (allowedTeams.size === 0 || (allowedUsers.size === 0 && allowedChannels.size === 0)) { res.status(403).json({ error: 'slack_allowlist_not_configured' }); return false; }
+    if (!allowedTeams.has(teamId)) { res.status(403).json({ error: 'forbidden_slack_team' }); return false; }
     if (allowedChannels.size > 0 && !allowedChannels.has(channelId)) { res.status(403).json({ error: 'forbidden_slack_channel' }); return false; }
     if (allowedUsers.size > 0 && !allowedUsers.has(userId)) { res.status(403).json({ error: 'forbidden_slack_user' }); return false; }
     return true;
@@ -103,6 +107,12 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       const dedupeKey = triggerId ? `trig:${triggerId}` : `sig:${createHash('sha256').update(`${req.header('x-slack-request-timestamp') ?? ''}:${(req as SlackRequest).rawBody ?? ''}`).digest('hex')}`;
       const existing = recentCommands.get(dedupeKey);
       if (existing) { const out = await existing.replyPromise; res.status(out.status).json(out.body); return; }
+      pruneMap(userCommandWindows, 5000);
+      const rateKey = `${cleanStr(body.team_id, 64)}:${userId || 'unknown'}`;
+      const window = userCommandWindows.get(rateKey) ?? { count: 0, expiresAtMs: nowMs() + 60 * 60_000 };
+      if (window.count >= commandsPerUserPerHour) { res.status(429).json({ error: 'slack_rate_limited' }); return; }
+      window.count += 1;
+      userCommandWindows.set(rateKey, window);
 
       const replyPromise = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
         const [models, providers] = [await deps.cloudSeats.getEffectiveModels(workspaceId), deps.cloudSeats.getConfiguredProviders()];

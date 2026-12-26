@@ -68,7 +68,9 @@ describe('Milestone 5a Runner 6-Digit Pairing & Revocable Tokens', () => {
     expect((await (await openRunnerWs(wsUrl, paired.runnerToken, 'personal')).closed).code).toBe(1008);
     const live = await openRunnerWs(wsUrl, paired.runnerToken, 'family');
     await new Promise((r) => setTimeout(r, 30));
-    expect(((await (await fetch(`${baseUrl}/health?workspace=family`)).json()) as { runnerOnline: boolean }).runnerOnline).toBe(true);
+    expect(await (await fetch(`${baseUrl}/health?workspace=family`)).json()).not.toHaveProperty('runnerOnline');
+    expect(((await (await fetch(`${baseUrl}/api/capabilities?workspace=family`)).json()) as { runnerOnline: boolean }).runnerOnline).toBe(false);
+    expect(((await (await fetch(`${baseUrl}/api/capabilities?workspace=family`, { headers: { Cookie: jeffCookie } })).json()) as { runnerOnline: boolean }).runnerOnline).toBe(true);
 
     const { tokens } = (await (await fetch(`${baseUrl}/api/runner/tokens?workspace=family`, { headers: { Cookie: jeffCookie } })).json()) as { tokens: Array<Record<string, unknown>> };
     expect(tokens).toHaveLength(1);
