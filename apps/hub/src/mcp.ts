@@ -819,17 +819,10 @@ export function mountMcpEndpoint(
           checkRoomScope(authCtx, targetCouncil, authCtx.isOwner ? 'owner_control' : 'write');
           targetWorkspaceId = targetCouncil.workspaceId;
         }
-        let validWebhookUrl = false;
         try {
-          const parsedUrl = new URL(webhookUrl);
-          validWebhookUrl =
-            parsedUrl.protocol === 'https:' ||
-            (parsedUrl.protocol === 'http:' && (parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1'));
+          await deps.wakes.validateWebhookUrl(webhookUrl);
         } catch {
-          validWebhookUrl = false;
-        }
-        if (!validWebhookUrl) {
-          fail(-32602, 'webhook_url must use https:// (or http://localhost for testing).');
+          fail(-32602, 'webhook_url must be a public https:// URL (http://localhost only on a local dev Hub).');
           return;
         }
         const subSeatId = authCtx.isGlobalAdmin ? 'owner' : authCtx.seatId;

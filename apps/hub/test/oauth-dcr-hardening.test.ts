@@ -69,7 +69,7 @@ describe('OAuth DCR redirect URI hardening', () => {
 
     const trustedUri = 'https://claude.ai/api/mcp/auth_callback';
     const trusted = (await (await register({ client_name: 'Claude', redirect_uris: [trustedUri] })).json()) as { client_id: string };
-    const trustedHtml = await (await fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams({ client_id: trusted.client_id, redirect_uri: trustedUri })}`)).text();
+    const trustedHtml = await (await fetch(`${baseUrl}/oauth/authorize?${new URLSearchParams({ client_id: trusted.client_id, redirect_uri: trustedUri, code_challenge: challenge })}`)).text();
     expect(trustedHtml).not.toContain('data-oauth-warning');
     expect(trustedHtml).toContain('name="grant_owner" value="on" checked');
   });

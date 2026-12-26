@@ -204,6 +204,11 @@ function suggestVendorForCallback(redirectUri: string): string {
 }
 
 const KNOWN_OAUTH_CALLBACK_HOSTS = ['claude.ai', 'chatgpt.com', 'gemini.google.com', 'aistudio.google.com'];
+const PKCE_REQUIRED_MESSAGE = 'PKCE required: code_challenge must be a 43-128 character base64url S256 challenge.';
+function isValidPkceChallenge(challenge: unknown, method?: unknown): boolean {
+  if (method !== undefined && method !== 'S256') return false;
+  return typeof challenge === 'string' && /^[A-Za-z0-9_-]{43,128}$/.test(challenge);
+}
 const OAUTH_MAX_REDIRECT_URIS = 10;
 const OAUTH_MAX_REDIRECT_URI_LENGTH = 2048;
 const OAUTH_MAX_CLIENT_NAME_LENGTH = 64;
@@ -966,6 +971,10 @@ export class HubAuthService {
         res.status(400).send('Unknown client_id or unauthorized redirect_uri.');
         return;
       }
+      if (!isValidPkceChallenge(codeChallenge, req.query.code_challenge_method)) {
+        res.status(400).send(PKCE_REQUIRED_MESSAGE);
+        return;
+      }
       const callbackHost = new URL(redirectUri).host;
       const trustedCallback = this.isTrustedOAuthRedirectUri(redirectUri);
       const session = await this.authenticateSession(req);
@@ -1079,6 +1088,10 @@ export class HubAuthService {
       const client = await this.store.findOAuthClient(String(client_id));
       if (!client || !client.redirectUris.includes(String(redirect_uri)) || !isAllowedOAuthRedirectUri(String(redirect_uri))) {
         res.status(400).send('Invalid OAuth client or redirect URI.');
+        return;
+      }
+      if (!isValidPkceChallenge(code_challenge)) {
+        res.status(400).send(PKCE_REQUIRED_MESSAGE);
         return;
       }
       const cleanSeatId = String(seat_id || client.clientName).trim();

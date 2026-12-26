@@ -539,7 +539,8 @@ export class MemoryCouncilStore implements CouncilStore {
       if (
         entry.clientId !== expected.clientId ||
         entry.redirectUri !== expected.redirectUri ||
-        (entry.codeChallenge && entry.codeChallenge !== expected.codeChallenge)
+        !entry.codeChallenge ||
+        entry.codeChallenge !== expected.codeChallenge
       ) {
         return null;
       }
@@ -1304,7 +1305,8 @@ export class PostgresCouncilStore implements CouncilStore {
            WHERE code = $1
              AND client_id = $2
              AND redirect_uri = $3
-             AND (code_challenge = '' OR code_challenge = $4)
+             AND code_challenge <> ''
+             AND code_challenge = $4
              AND expires_at > NOW()
            RETURNING code, client_id, redirect_uri, code_challenge, subject_seat_id, vendor, workspace_id, scopes, expires_at`,
           [code, expected.clientId, expected.redirectUri, expected.codeChallenge],

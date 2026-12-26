@@ -11,6 +11,7 @@ import {
 } from '@councilit/shared';
 import { resolveMailFromAddress } from './mail.js';
 import type { CouncilStore } from './store.js';
+import { postWebhookNoRedirect, resolveSafeWebhookTarget, type HostLookup, type SafeWebhookTarget } from './webhook-safety.js';
 
 export interface RunnerCapabilities { claude: boolean; agy: boolean; codex: boolean; ollama: boolean; ollamaModels: string[]; }
 export interface RunnerStatus { online: boolean; version: string | null; hostname: string | null; connectedAt: string | null; capabilities: RunnerCapabilities | null; }
@@ -63,6 +64,8 @@ export interface WakeAdapterConfig {
   mailFromAddress?: string;
   seatEmails?: Record<string, string>;
   webhookTimeoutMs?: number;
+  allowLocalWebhooks?: boolean;
+  webhookLookupImpl?: HostLookup;
   mintTurnToken?: (params: { workspaceId: WorkspaceId; councilId: string; seatId: string; vendor: string; modelId: string; assignmentId: string; expiresAt: string; vendorVerified: boolean; isChair?: boolean }) => Promise<string | null>;
 }
 
@@ -79,6 +82,10 @@ export class WakeDispatcher {
     private readonly runnerBroker: RunnerBroker,
     private readonly config: WakeAdapterConfig = {},
   ) {}
+
+  validateWebhookUrl(raw: string): Promise<SafeWebhookTarget> {
+    return resolveSafeWebhookTarget(raw, { allowLocal: this.config.allowLocalWebhooks, lookupImpl: this.config.webhookLookupImpl });
+  }
 
   resolveDevinWebhook(workspaceId: WorkspaceId): WorkspaceWebhookConfig | null {
     const scoped = this.config.devinWebhooksByWorkspace?.[workspaceId];
@@ -385,18 +392,15 @@ export class WakeDispatcher {
         subDeliveries.push(
           (async () => {
             try {
-              const res = await fetch(sub.webhookUrl, {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'webhook-id': webhookId,
-                  'webhook-timestamp': ts,
-                  'webhook-signature': signature,
-                },
-                signal: AbortSignal.timeout(timeoutMs),
+              const target = await this.validateWebhookUrl(sub.webhookUrl);
+              const status = await postWebhookNoRedirect(
+                target,
+                { 'Content-Type': 'application/json', 'webhook-id': webhookId, 'webhook-timestamp': ts, 'webhook-signature': signature },
                 body,
-              });
-              return { seatId: sub.seatId, channel: 'sep3415_webhook', ok: res.ok, detail: `HTTP ${res.status}` };
+                timeoutMs,
+              );
+              const redirected = status >= 300 && status < 400;
+              return { seatId: sub.seatId, channel: 'sep3415_webhook', ok: status >= 200 && status < 300, detail: redirected ? `HTTP ${status} (redirects are not followed)` : `HTTP ${status}` };
             } catch (err) {
               return {
                 seatId: sub.seatId,
