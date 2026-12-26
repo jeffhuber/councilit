@@ -176,11 +176,11 @@ describe('Milestone 8B: Native Slack /council & Interactive Block Kit', () => {
     expect(await store.listCouncils()).toHaveLength(0);
 
     const url = await listen(createHubApp({ store, ownerAdminKey: 'owner-k', slack: { signingSecret: SIGNING_SECRET, allowedTeamIds: ['T_OK'], allowedUserIds: ['U1', 'U2'], commandsPerUserPerHour: 2 } }));
-    expect((await postTo(url, 'commands', { ...cmd, channel_id: 'C_ANY', trigger_id: 't1' })).status).toBe(200);
-    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't1' })).status).toBe(200);
-    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't2' })).status).toBe(200);
     const limitedJson = async (res: Response) => ((await res.json()) as { error?: string }).error;
-    expect(await limitedJson(await postTo(url, 'commands', { ...cmd, trigger_id: 't3' }))).toBe('slack_rate_limited');
+    expect(await limitedJson(await postTo(url, 'commands', { ...cmd, text: '[ws:triatomic] Other', trigger_id: 't0' }))).toBe('forbidden_workspace');
+    const burst = await Promise.all(['t1', 't2', 't3'].map((t) => postTo(url, 'commands', { ...cmd, channel_id: 'C_ANY', trigger_id: t }).then(limitedJson)));
+    expect(burst.filter((e) => e === 'slack_rate_limited')).toHaveLength(1);
+    expect((await postTo(url, 'commands', { ...cmd, trigger_id: 't1' })).status).toBe(200);
     expect((await postTo(url, 'commands', { ...cmd, user_id: 'U2', trigger_id: 't4' })).status).toBe(200);
     expect((await postTo(url, 'commands', { ...cmd, user_id: 'U3', trigger_id: 't5' })).status).toBe(403);
     expect(await store.listCouncils()).toHaveLength(3);
