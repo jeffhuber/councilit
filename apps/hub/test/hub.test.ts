@@ -18,6 +18,9 @@ import {
   withCodexAuthLock,
 } from '../../runner/src/index.js';
 
+const LIVE_PKCE_VERIFIER = 'chatgpt-live-pkce-verifier-0123456789abcdef';
+const LIVE_PKCE_CHALLENGE = createHash('sha256').update(LIVE_PKCE_VERIFIER).digest('base64url');
+
 describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & API', () => {
   let hub: HubInstance;
   let baseUrl: string;
@@ -55,7 +58,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
     const { client_id } = (await regRes.json()) as { client_id: string };
 
     // Authorize with PKCE S256
-    const verifier = 'test-pkce-verifier-string-1234567890';
+    const verifier = 'test-pkce-verifier-string-1234567890-abcdefgh';
     const challenge = createHash('sha256').update(verifier).digest('base64url');
     const authRes = await fetch(`${baseUrl}/oauth/authorize`, {
       method: 'POST',
@@ -273,6 +276,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
       body: new URLSearchParams({
         client_id: cid2,
         redirect_uri: 'https://chatgpt.com/connector/oauth_callback',
+        code_challenge: LIVE_PKCE_CHALLENGE,
         seat_id: 'chatgpt-live',
         grant_owner: 'on',
         workspace_id: 'personal',
@@ -288,6 +292,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
         client_id: cid2,
         redirect_uri: 'https://chatgpt.com/connector/oauth_callback',
         code: code2,
+        code_verifier: LIVE_PKCE_VERIFIER,
       }),
     });
     const { access_token: chatgptToken } = (await tok2.json()) as { access_token: string };
@@ -381,6 +386,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
       body: new URLSearchParams({
         client_id: obsCid,
         redirect_uri: 'https://example.com/cb',
+        code_challenge: LIVE_PKCE_CHALLENGE,
         seat_id: 'observer-agent',
         grant_owner: 'on',
         workspace_id: 'personal',
@@ -391,7 +397,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
     const obsTok = await fetch(`${baseUrl}/oauth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ grant_type: 'authorization_code', client_id: obsCid, redirect_uri: 'https://example.com/cb', code: obsCode }),
+      body: JSON.stringify({ grant_type: 'authorization_code', client_id: obsCid, redirect_uri: 'https://example.com/cb', code: obsCode, code_verifier: LIVE_PKCE_VERIFIER }),
     });
     const { access_token: observerToken } = (await obsTok.json()) as { access_token: string };
     const beforeSeats = (await (await fetch(`${baseUrl}/api/councils/CI-ROOM-2`, { headers: { Authorization: `Bearer ${ownerKey}` } })).json()) as { council: { seats: Array<{ seatId: string }> } };

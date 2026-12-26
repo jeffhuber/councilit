@@ -213,6 +213,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     grokWebhookToken: process.env.GROK_WEBHOOK_TOKEN,
     resendApiKey: process.env.RESEND_API_KEY,
     mailFromAddress: resolveMailFromAddress(process.env.MAIL_FROM_ADDRESS),
+    allowLocalWebhooks: isLocalDev,
+    webhookLookupImpl: options.urlLookupImpl,
     mintTurnToken: async ({ workspaceId, councilId, seatId, vendor, modelId, assignmentId, expiresAt, vendorVerified, isChair }) =>
       (await auth.issueSeatToken({
         workspaceId, councilId, seatId, vendor, modelId, assignmentId, expiresAt,
