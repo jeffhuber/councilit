@@ -194,6 +194,7 @@ export interface CouncilStore {
   getCouncil(id: string): Promise<Council | null>;
   listCouncils(workspaceId?: WorkspaceId): Promise<Council[]>;
   listActiveCouncils(): Promise<Council[]>;
+  countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number>;
   createProject(project: Project): Promise<void>;
   updateProject(project: Project, expectedUpdatedAt?: string): Promise<boolean>;
   deleteProject(id: string): Promise<boolean>;
@@ -274,6 +275,7 @@ function hydrateCouncil(council: Council): Council {
 
 export class MemoryCouncilStore implements CouncilStore {
   private councils = new Map<string, Council>();
+  private councilCreations: Array<{ actorSeatId: string; atMs: number }> = [];
   private projects = new Map<string, Project>();
   private tokens = new Map<string, SeatTokenRecord>();
   private oauthClients = new Map<string, OAuthClientRecord>();
@@ -363,7 +365,7 @@ export class MemoryCouncilStore implements CouncilStore {
   async createCouncilIfAbsent(
     council: Council,
     _eventType?: string,
-    _actorSeatId?: string,
+    actorSeatId = 'owner',
     attachmentFiles: StoredAttachmentFile[] = [],
   ): Promise<boolean> {
     if (this.councils.has(council.id)) return false;
@@ -372,6 +374,7 @@ export class MemoryCouncilStore implements CouncilStore {
       this.workspaces.set(council.workspaceId, formatWorkspaceLabel(council.workspaceId));
     }
     this.councils.set(council.id, structuredClone(council));
+    this.councilCreations.push({ actorSeatId, atMs: Date.now() });
     for (const file of attachmentFiles) {
       this.attachmentFiles.set(`${file.councilId}:${file.id}`, { ...file, dataBytes: Buffer.from(file.dataBytes) });
     }
@@ -416,6 +419,11 @@ export class MemoryCouncilStore implements CouncilStore {
       .filter((c) => !workspaceId || c.workspaceId === workspaceId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map((c) => hydrateCouncil(c));
+  }
+
+  async countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number> {
+    const sinceMs = Date.parse(sinceIso);
+    return this.councilCreations.filter((c) => c.actorSeatId === actorSeatId && c.atMs >= sinceMs).length;
   }
 
   async listActiveCouncils(): Promise<Council[]> {
@@ -1058,6 +1066,14 @@ export class PostgresCouncilStore implements CouncilStore {
       council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
       return council;
     });
+  }
+
+  async countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number> {
+    const res = await this.pool.query(
+      "SELECT COUNT(*)::int AS n FROM event_log WHERE event_type = 'council.created' AND actor_seat_id = $1 AND created_at >= $2",
+      [actorSeatId, sinceIso],
+    );
+    return Number(res.rows[0]?.n ?? 0);
   }
 
   async listActiveCouncils(): Promise<Council[]> {

@@ -14,7 +14,7 @@ import type { CouncilStore } from '../store.js';
 export interface SlackIntegrationConfig {
   signingSecret?: string; allowedTeamIds?: string[]; allowedChannelIds?: string[]; allowedUserIds?: string[];
   allowedApproverUserIds?: string[]; defaultWorkspace?: WorkspaceId; allowedWorkspaces?: WorkspaceId[];
-  allowPaidCloud?: boolean; budgetCapUsd?: number; fetchImpl?: typeof fetch; nowMs?: () => number;
+  allowPaidCloud?: boolean; budgetCapUsd?: number; commandsPerUserPerHour?: number; fetchImpl?: typeof fetch; nowMs?: () => number;
 }
 
 export interface SlackRouteDeps {
@@ -56,6 +56,16 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
   const rawCap = cfg.budgetCapUsd ?? (envCap ? Number(envCap) : 2.0);
   const budgetCapUsd = hasExplicitCap ? (Number.isFinite(rawCap) && rawCap >= 0 ? Math.min(rawCap, MAX_HOSTED_CLOUD_BUDGET_CAP_USD) : 0) : 2.0;
 
+  const rawRate = cfg.commandsPerUserPerHour ?? Number(process.env.SLACK_COMMANDS_PER_USER_PER_HOUR?.trim() || 10);
+  const commandsPerUserPerHour = Number.isFinite(rawRate) && rawRate >= 0 ? Math.floor(rawRate) : 10;
+  const actorChains = new Map<string, Promise<unknown>>();
+  const withActorLock = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const run = (actorChains.get(key) ?? Promise.resolve()).then(fn, fn);
+    const tail = run.catch(() => undefined);
+    actorChains.set(key, tail);
+    void tail.then(() => { if (actorChains.get(key) === tail) actorChains.delete(key); });
+    return run;
+  };
   const recentCommands = new Map<string, { expiresAtMs: number; replyPromise: Promise<{ status: number; body: Record<string, unknown> }> }>();
   const pendingResponses = new Map<string, { responseUrl: string; expiresAtMs: number; lastDraftHash?: string }>();
   const pruneMap = <T extends { expiresAtMs: number }>(m: Map<string, T>, max: number) => {
@@ -75,7 +85,8 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
     });
   };
   const allowCaller = (res: Response, teamId: string, channelId: string, userId: string): boolean => {
-    if (allowedTeams.size > 0 && !allowedTeams.has(teamId)) { res.status(403).json({ error: 'forbidden_slack_team' }); return false; }
+    if (allowedTeams.size === 0 || (allowedUsers.size === 0 && allowedChannels.size === 0)) { res.status(403).json({ error: 'slack_allowlist_not_configured' }); return false; }
+    if (!allowedTeams.has(teamId)) { res.status(403).json({ error: 'forbidden_slack_team' }); return false; }
     if (allowedChannels.size > 0 && !allowedChannels.has(channelId)) { res.status(403).json({ error: 'forbidden_slack_channel' }); return false; }
     if (allowedUsers.size > 0 && !allowedUsers.has(userId)) { res.status(403).json({ error: 'forbidden_slack_user' }); return false; }
     return true;
@@ -89,6 +100,7 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       if (cleanStr(body.command, 64).toLowerCase() !== '/council') { res.status(400).json({ error: 'unsupported_slack_command' }); return; }
 
       const rawText = typeof body.text === 'string' ? body.text : '';
+      const rateLimitedBody = { response_type: 'ephemeral', error: 'slack_rate_limited', text: `Rate limit reached: at most ${commandsPerUserPerHour} \`/council\` commands per hour. Try again later.` };
       const piiBlocked = () => { res.status(200).json({ response_type: 'ephemeral', text: 'Blocked: potential secret or PII detected. Redact sensitive values before running `/council`.' }); };
       if (deps.scanFields([{ field: 'Command', text: rawText }]).length > 0) { piiBlocked(); return; }
       const parsed = parseSlackCouncilCommand(rawText);
@@ -103,8 +115,10 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       const dedupeKey = triggerId ? `trig:${triggerId}` : `sig:${createHash('sha256').update(`${req.header('x-slack-request-timestamp') ?? ''}:${(req as SlackRequest).rawBody ?? ''}`).digest('hex')}`;
       const existing = recentCommands.get(dedupeKey);
       if (existing) { const out = await existing.replyPromise; res.status(out.status).json(out.body); return; }
+      const actor = userId ? `slack:${userId}` : 'slack:unknown';
 
-      const replyPromise = (async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const replyPromise = withActorLock(actor, async (): Promise<{ status: number; body: Record<string, unknown> }> => {
+        if ((await deps.store.countCouncilsCreatedBySince(actor, new Date(nowMs() - 60 * 60_000).toISOString())) >= commandsPerUserPerHour) return { status: 200, body: rateLimitedBody };
         const [models, providers] = [await deps.cloudSeats.getEffectiveModels(workspaceId), deps.cloudSeats.getConfiguredProviders()];
         const hosted: SeatConfig[] = ([
           providers.anthropic && ['cloud-claude', 'Claude', 'anthropic', models.anthropic],
@@ -128,12 +142,12 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
           deliberationDepth: parsed.deliberationDepth, enableWebGrounding: parsed.enableWebGrounding,
           allowPaidCloudSeats: usePaidCloud, budgetCapUsd, chairSeatId: 'hub-chair', seats,
         });
-        if (!(await deps.store.createCouncilIfAbsent(council, 'council.created', userId ? `slack:${userId}` : 'slack:unknown'))) return { status: 409, body: { error: 'council_id_collision' } };
+        if (!(await deps.store.createCouncilIfAbsent(council, 'council.created', actor))) return { status: 409, body: { error: 'council_id_collision' } };
         const responseUrl = typeof body.response_url === 'string' ? body.response_url.trim() : '';
         if (responseUrl && isValidSlackResponseUrl(responseUrl)) { pruneMap(pendingResponses, 500); pendingResponses.set(council.id, { responseUrl, expiresAtMs: nowMs() + 30 * 60_000 }); }
         void deps.onCouncilCreated(council).catch((e) => console.error(`[councilit-hub] slack onCouncilCreated error on ${council.id}:`, e));
         return { status: 200, body: { response_type: parsed.dataClass === 'confidential' ? 'ephemeral' : 'in_channel', ...buildSlackCouncilBlocks(council, deps.publicBaseUrl) } };
-      })();
+      });
       recentCommands.set(dedupeKey, { expiresAtMs: nowMs() + 5 * 60_000, replyPromise });
       try {
         const out = await replyPromise;
@@ -154,7 +168,7 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
       } catch { res.status(400).json({ error: 'invalid_interaction_payload' }); return; }
 
       const user = asObj(payload.user), userId = cleanStr(user.id, 64).replace(/[^A-Za-z0-9._-]/g, '');
-      if (!allowCaller(res, cleanStr(asObj(payload.team).id, 64), cleanStr(asObj(payload.channel).id, 64), userId)) return;
+      if (!allowCaller(res, cleanStr(asObj(payload.team).id ?? user.team_id, 64), cleanStr(asObj(payload.channel).id, 64), userId)) return;
       if (payload.type !== 'block_actions' || !Array.isArray(payload.actions)) { res.status(200).json({ ok: true, ignored: true }); return; }
       const action = payload.actions.find((a) => a && typeof a === 'object' && (a as Record<string, unknown>).action_id === 'council_accept_draft') as Record<string, unknown> | undefined;
       if (!action) { res.status(200).json({ ok: true }); return; }

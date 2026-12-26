@@ -86,7 +86,8 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
         createdAt: new Date().toISOString(),
       });
       const legacySig = createHmac('sha256', legacySess).update('sess_legacy_01').digest('base64url');
-      const me = (await (await fetch(`${baseUrl}/auth/me`, { headers: { Cookie: `ci_session=${encodeURIComponent(`sess_legacy_01.${legacySig}`)}` } })).json()) as { authenticated: boolean; user: { email: string } | null };
+      const legacyCookie = `ci_session=${encodeURIComponent(`sess_legacy_01.${legacySig}`)}`;
+      const me = (await (await fetch(`${baseUrl}/auth/me`, { headers: { Cookie: legacyCookie } })).json()) as { authenticated: boolean; user: { email: string } | null };
       expect(me.authenticated).toBe(true);
       expect(me.user?.email).toBe('owner@example.com');
 
@@ -94,9 +95,11 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
       const wsGood = new WebSocket(`ws://127.0.0.1:${port}/ws/runner`, { headers: { Authorization: `Bearer ${personalRunner}`, 'X-Runner-Workspace': 'personal' } });
       await new Promise<void>((res, rej) => { wsGood.once('open', () => res()); wsGood.once('error', rej); });
       await new Promise((r) => setTimeout(r, 40));
-      const health = (await (await fetch(`${baseUrl}/health?workspace=personal`)).json()) as { runnerOnline: boolean };
+      const health = (await (await fetch(`${baseUrl}/health?workspace=personal`)).json()) as Record<string, unknown>;
       expect(wsGood.readyState).toBe(WebSocket.OPEN);
-      expect(health.runnerOnline).toBe(true);
+      expect(health.ok).toBe(true);
+      expect(health).not.toHaveProperty('runnerOnline');
+      expect(((await (await fetch(`${baseUrl}/api/capabilities?workspace=personal`, { headers: { Cookie: legacyCookie } })).json()) as { runnerOnline: boolean }).runnerOnline).toBe(true);
       wsGood.close();
 
       const wsCross = new WebSocket(`ws://127.0.0.1:${port}/ws/runner`, { headers: { Authorization: `Bearer ${personalRunner}`, 'X-Runner-Workspace': 'triatomic' } });
