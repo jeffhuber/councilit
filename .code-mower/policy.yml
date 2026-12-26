@@ -4,6 +4,7 @@ blocking:
   severities: [P0, P1]
   p2_round_limit: 3
 lanes: [codex, claude]
+effort: auto
 gate_publisher: cloud_app
 protected_paths: []
 budgets:
@@ -15,3 +16,6 @@ auto_merge:
   enabled: true
 auto_approve:
   enabled: false
+steward:
+  auto_update_branch: true
+  surface_ci_failures: true
