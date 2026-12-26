@@ -392,12 +392,19 @@ export class WakeDispatcher {
         subDeliveries.push(
           (async () => {
             try {
-              const target = await this.validateWebhookUrl(sub.webhookUrl);
+              const deadline = Date.now() + timeoutMs;
+              let dnsTimer: NodeJS.Timeout | undefined;
+              const target = await Promise.race([
+                this.validateWebhookUrl(sub.webhookUrl),
+                new Promise<never>((_, reject) => {
+                  dnsTimer = setTimeout(() => reject(new Error(`webhook timed out after ${timeoutMs}ms`)), timeoutMs);
+                }),
+              ]).finally(() => clearTimeout(dnsTimer));
               const status = await postWebhookNoRedirect(
                 target,
                 { 'Content-Type': 'application/json', 'webhook-id': webhookId, 'webhook-timestamp': ts, 'webhook-signature': signature },
                 body,
-                timeoutMs,
+                Math.max(1, deadline - Date.now()),
               );
               const redirected = status >= 300 && status < 400;
               return { seatId: sub.seatId, channel: 'sep3415_webhook', ok: status >= 200 && status < 300, detail: redirected ? `HTTP ${status} (redirects are not followed)` : `HTTP ${status}` };
