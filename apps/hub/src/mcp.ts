@@ -6,7 +6,9 @@ import {
   closeBlindRound,
   createCouncil,
   DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
+  ExternalContributionMetadataSchema,
   formatDecisionMemoryContext,
+  getAssuranceSummary,
   getOllamaModelFamily,
   getVisibleViewForSeat,
   isAssignmentCurrentlyActive,
@@ -27,6 +29,7 @@ import {
   type Council,
   type CreateCouncilInput,
   type DispositionInput,
+  type ExternalContributionMetadata,
   type FindingInput,
   type HostedProviderSource,
   type ModelVendor,
@@ -187,9 +190,39 @@ const MCP_TOOLS = [
           description:
             'Current latest draft_hash. Required (unless assignment_id is supplied) on multi-draft councils for critique/sign_off, required (unless assignment_id is supplied) when attaching findings to an existing draft via answer, and required on verified answers upgrading a degraded draft.',
         },
-        kind: { type: 'string', enum: ['proposal', 'critique', 'sign_off', 'answer'], description: 'Contribution type.' },
-        summary: { type: 'string', description: 'Concise 1-line summary of the submission.' },
-        body: { type: 'string', description: 'Full markdown body of the proposal, critique, or answer.' },
+        kind: { type: 'string', enum: ['proposal', 'critique', 'sign_off', 'answer'], description: 'Contribution type (required unless external_entries is supplied).' },
+        summary: { type: 'string', description: 'Concise 1-line summary of the submission (required unless external_entries is supplied).' },
+        body: { type: 'string', description: 'Full markdown body of the proposal, critique, or answer (required unless external_entries is supplied).' },
+        provenance: {
+          type: 'string',
+          enum: ['relayed_by_orchestrator', 'unverified_direct'],
+          description: 'Optional non-quorum provenance when relaying externally gathered deliberation (never counts toward verified vendor quorum).',
+        },
+        external_metadata: {
+          type: 'object',
+          description: 'Optional provenance metadata (sourceOrchestrator, sourceHarness, claimedParticipant, claimedModel, observedModel, originalTimestamp, sourceRef).',
+        },
+        external_entries: {
+          type: 'array',
+          maxItems: 12,
+          description: 'Optional batch of externally gathered proposals/critiques/answers relayed by an authorized owner/orchestrator (always vendorVerified=false, non-quorum).',
+          items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['proposal', 'critique', 'answer'] },
+              summary: { type: 'string' },
+              body: { type: 'string' },
+              findings: { type: 'array' },
+              external_metadata: { type: 'object' },
+            },
+            required: ['kind', 'summary', 'body'],
+            additionalProperties: false,
+          },
+        },
+        acknowledgment_hash: {
+          type: 'string',
+          description: 'Exact SHA-256 acknowledgmentHash returned by a prior SENSITIVE_DATA_DETECTED error when intentionally relaying external text containing credentials/PII.',
+        },
         artifact_html: {
           type: 'string',
           description: 'Optional self-contained zero-JS HTML5+CSS3+SVG interactive prototype (for ui_design councils).',
@@ -212,7 +245,7 @@ const MCP_TOOLS = [
           },
         },
       },
-      required: ['council_id', 'expected_brief_revision', 'kind', 'summary', 'body'],
+      required: ['council_id', 'expected_brief_revision'],
       additionalProperties: false,
     },
     annotations: {
@@ -1274,10 +1307,28 @@ export function mountMcpEndpoint(
               );
             }
           }
-          const rawKind = String(args.kind ?? '');
-          if (!['proposal', 'critique', 'sign_off', 'answer'].includes(rawKind)) {
-            throw new ProtocolError('INVALID_KIND', `Unsupported contribution kind '${rawKind}'.`);
+          const rawProvenance = args.provenance;
+          if (rawProvenance !== undefined && rawProvenance !== 'relayed_by_orchestrator' && rawProvenance !== 'unverified_direct') {
+            throw new ProtocolError('INVALID_INPUT', 'provenance must be relayed_by_orchestrator or unverified_direct.');
           }
+          const isBatchImport = args.external_entries !== undefined;
+          if ((rawProvenance === 'relayed_by_orchestrator' || isBatchImport) && !authCtx.isOwner) {
+            throw new ProtocolError('OWNER_ONLY', 'Only an authorized owner/orchestrator can relay external contributions.');
+          }
+          if ((rawProvenance === 'relayed_by_orchestrator' || isBatchImport) && authCtx.assignmentId) {
+            throw new ProtocolError('FORBIDDEN_ASSIGNMENT', 'Ephemeral turn tokens cannot relay external contributions.');
+          }
+          if (args.external_metadata !== undefined && rawProvenance !== 'relayed_by_orchestrator' && !isBatchImport) {
+            throw new ProtocolError('INVALID_INPUT', 'external_metadata is only supported on relayed external contributions.');
+          }
+          const parseExtMeta = (raw: unknown): ExternalContributionMetadata | undefined => {
+            if (raw === undefined) return undefined;
+            const parsed = ExternalContributionMetadataSchema.safeParse(raw);
+            if (!parsed.success) throw new ProtocolError('INVALID_INPUT', `Invalid external_metadata: ${parsed.error.issues[0]?.message ?? 'malformed object'}.`);
+            return parsed.data;
+          };
+          const baseExtMeta = parseExtMeta(args.external_metadata);
+
           const expectedBriefRev = Number(args.expected_brief_revision);
           const prevStatus = council.status;
           const prevActiveChairIds = new Set(
@@ -1290,13 +1341,109 @@ export function mountMcpEndpoint(
           retireExpiredAssignments(council, postNow);
           const { seatId: effectiveSeatId, isCollisionAlias } = resolvePostSeat(council, authCtx);
           const initialSeatCursor = observerCursors.get(observerCursorKey(councilId, authCtx)) ?? 0;
-          const rollbackSeatChange = ensureOwnerSeatIfNeeded(
-            council,
-            authCtx,
-            effectiveSeatId,
-            isCollisionAlias,
-            initialSeatCursor,
-          );
+
+          const collectStrings = (v: unknown): string[] =>
+            typeof v === 'string'
+              ? [v]
+              : Array.isArray(v)
+                ? v.flatMap(collectStrings)
+                : v && typeof v === 'object'
+                  ? Object.values(v).flatMap(collectStrings)
+                  : [];
+          const assertRelaySafe = (payload: unknown) => {
+            const strings = collectStrings(payload);
+            const hits = strings.flatMap((t) => scanSensitiveData(t).map((m) => `${m.label} (${m.preview})`));
+            if (hits.length === 0) return;
+            const expectedHash = `sha256:${sha256(JSON.stringify(strings))}`;
+            const providedHash = typeof args.acknowledgment_hash === 'string' ? args.acknowledgment_hash.trim() : '';
+            if (providedHash !== expectedHash) {
+              throw new ProtocolError(
+                'SENSITIVE_DATA_DETECTED',
+                `Sensitive credentials or PII detected in external import (${hits.join(', ')}). Redact or resend with acknowledgment_hash="${expectedHash}".`,
+              );
+            }
+          };
+
+          if (isBatchImport) {
+            if (!Array.isArray(args.external_entries) || args.external_entries.length === 0 || args.external_entries.length > 12) {
+              throw new ProtocolError('INVALID_INPUT', 'external_entries must be a non-empty array of 1 to 12 items.');
+            }
+            const validatedEntries = args.external_entries.map((item, idx) => {
+              if (!item || typeof item !== 'object' || Array.isArray(item)) {
+                throw new ProtocolError('INVALID_INPUT', `external_entries[${idx}] must be an object.`);
+              }
+              const e = item as Record<string, unknown>;
+              const k = String(e.kind ?? '');
+              if (!['proposal', 'critique', 'answer'].includes(k)) {
+                throw new ProtocolError('INVALID_KIND', `external_entries[${idx}] unsupported kind '${k}'.`);
+              }
+              if (typeof e.summary !== 'string' || !e.summary.trim() || typeof e.body !== 'string' || !e.body.trim()) {
+                throw new ProtocolError('EMPTY_CONTRIBUTION', `external_entries[${idx}] requires non-empty summary and body.`);
+              }
+              if (e.findings !== undefined && !Array.isArray(e.findings)) {
+                throw new ProtocolError('INVALID_INPUT', `external_entries[${idx}].findings must be an array.`);
+              }
+              const entryMeta = parseExtMeta(e.external_metadata);
+              const mergedMeta = baseExtMeta || entryMeta ? { ...baseExtMeta, ...entryMeta } : undefined;
+              return { kind: k as 'proposal' | 'critique' | 'answer', summary: e.summary, body: e.body, findings: e.findings as FindingInput[] | undefined, externalMetadata: mergedMeta };
+            });
+            assertRelaySafe(validatedEntries);
+            const results = validatedEntries.map((entry) =>
+              submitContribution(
+                council,
+                {
+                  seatId: effectiveSeatId,
+                  expectedBriefRevision: expectedBriefRev,
+                  expectedDraftHash: args.expected_draft_hash ? String(args.expected_draft_hash) : null,
+                  kind: entry.kind,
+                  summary: entry.summary,
+                  body: entry.body,
+                  findings: entry.findings,
+                  vendorVerified: false,
+                  provenance: 'relayed_by_orchestrator',
+                  externalMetadata: entry.externalMetadata,
+                },
+                postNow,
+              ),
+            );
+            const activeChairLease = council.assignments.find((a) => a.seatId === council.chairSeatId && a.status === 'active');
+            const newChairLease = council.assignments.find((a) => a.seatId === council.chairSeatId && a.status === 'active' && !prevActiveChairIds.has(a.id));
+            return {
+              result: {
+                importedCount: results.length,
+                acceptedCount: results.filter((r) => r.accepted).length,
+                assurance: getAssuranceSummary(council),
+                results,
+              },
+              prevStatus,
+              newChairLeaseId: newChairLease?.id ?? null,
+              activeChairLeaseId: activeChairLease?.id ?? null,
+            };
+          }
+
+          const rawKind = String(args.kind ?? '');
+          if (!['proposal', 'critique', 'sign_off', 'answer'].includes(rawKind)) {
+            throw new ProtocolError('INVALID_KIND', `Unsupported contribution kind '${rawKind}'.`);
+          }
+          if (rawProvenance === 'relayed_by_orchestrator' && rawKind === 'sign_off') {
+            throw new ProtocolError('INVALID_KIND', 'Relayed contributions cannot submit sign_off on behalf of a seated reviewer.');
+          }
+          if (typeof args.summary !== 'string' || typeof args.body !== 'string') {
+            throw new ProtocolError('EMPTY_CONTRIBUTION', 'Contribution summary and body must be non-empty strings.');
+          }
+          if (args.artifact_html !== undefined && typeof args.artifact_html !== 'string') {
+            throw new ProtocolError('INVALID_ARTIFACT_HTML', 'artifact_html must be a string when provided.');
+          }
+          if (args.findings !== undefined && !Array.isArray(args.findings)) {
+            throw new ProtocolError('INVALID_INPUT', 'findings must be an array when provided.');
+          }
+          if (rawProvenance === 'relayed_by_orchestrator') {
+            assertRelaySafe({ summary: args.summary, body: args.body, artifact_html: args.artifact_html, findings: args.findings, external_metadata: baseExtMeta });
+          }
+          const rollbackSeatChange =
+            rawProvenance === 'relayed_by_orchestrator'
+              ? null
+              : ensureOwnerSeatIfNeeded(council, authCtx, effectiveSeatId, isCollisionAlias, initialSeatCursor);
           // Bind vendor verification strictly to this submitted contribution (never retroactively upgrading earlier unverified posts).
           // Server-issued per-seat tokens are owner-attested at issuance; OAuth and owner tokens require council:vendor_verified.
           const seatedRecord = council.seats.find((s) => s.seatId === effectiveSeatId);
@@ -1309,21 +1456,13 @@ export function mountMcpEndpoint(
               authCtx.modelId.trim().toLowerCase() === seatedRecord!.modelId.trim().toLowerCase() &&
               !['', 'vendor-managed', 'default'].includes(authCtx.modelId.trim().toLowerCase()));
           const contributionVendorVerified =
+            rawProvenance === undefined &&
             Boolean(seatedRecord) &&
             !authCtx.isGlobalAdmin &&
             tokenAttestsVendor &&
             ollamaModelAttested &&
             normAuthVendor !== 'custom' &&
             normalizeVendor(seatedRecord!.vendor) === normAuthVendor;
-
-          if (typeof args.summary !== 'string' || typeof args.body !== 'string') {
-            rollbackSeatChange?.();
-            throw new ProtocolError('EMPTY_CONTRIBUTION', 'Contribution summary and body must be non-empty strings.');
-          }
-          if (args.artifact_html !== undefined && typeof args.artifact_html !== 'string') {
-            rollbackSeatChange?.();
-            throw new ProtocolError('INVALID_ARTIFACT_HTML', 'artifact_html must be a string when provided.');
-          }
 
           // Server-enforced identity: ALWAYS use server-resolved seatId (never prompt-supplied seat name)
           let result: ReturnType<typeof submitContribution>;
@@ -1343,6 +1482,8 @@ export function mountMcpEndpoint(
                   : {}),
                 findings: Array.isArray(args.findings) ? (args.findings as FindingInput[]) : undefined,
                 vendorVerified: contributionVendorVerified,
+                ...(rawProvenance ? { provenance: rawProvenance } : {}),
+                ...(baseExtMeta ? { externalMetadata: baseExtMeta } : {}),
               },
               postNow,
             );
@@ -1798,6 +1939,18 @@ export function mountMcpEndpoint(
       fail(-32601, `Unknown tool '${toolName}'.`);
     } catch (err) {
       if (err instanceof ProtocolError) {
+        if (err.code === 'VENDOR_MISMATCH') {
+          const calledTool = method === 'tools/call' ? String(params.name ?? '') : '';
+          fail(-32000, err.message, {
+            code: err.code,
+            blockerCode: 'VENDOR_ATTESTATION_REQUIRED',
+            remediation:
+              calledTool === 'council_propose_draft'
+                ? 'This token is not authenticated as the verified Chair seat. Do not impersonate the Chair; start with an autonomous Chair (panel="auto" / chair="hub-chair" / chair="runner_cli") or have the authenticated Chair publish the canonical draft.'
+                : 'This token cannot write as this vendor-verified seat. Authenticate with a matching vendor-attested seat token, or have an authorized owner relay external material with provenance="relayed_by_orchestrator".',
+          });
+          return;
+        }
         fail(-32000, err.message, { code: err.code });
         return;
       }

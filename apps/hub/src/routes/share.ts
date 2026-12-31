@@ -27,7 +27,7 @@ function sanitizeCouncilForShare(council: Council): Council {
   return {
     ...council,
     seats: council.seats.map((s) => ({ ...s, seatId: sanitizeId(s.seatId), displayName: sanitizeId(s.displayName) })),
-    contributions: council.contributions.map((c) => ({ ...c, seatId: sanitizeId(c.seatId), actorName: undefined })),
+    contributions: council.contributions.map((c) => ({ ...c, seatId: sanitizeId(c.seatId), actorName: undefined, externalMetadata: undefined })),
     findings: council.findings.map((f) => ({ ...f, seatId: sanitizeId(f.seatId) })),
     drafts: council.drafts.map((d) => ({ ...d, chairSeatId: sanitizeId(d.chairSeatId) })),
     attachments: [],

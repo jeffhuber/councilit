@@ -1,5 +1,5 @@
-import type { Council } from './types.js';
-import { getCouncilSpentUsd } from './protocol.js';
+import type { AssuranceLevel, Council } from './types.js';
+import { getAssuranceSummary, getCouncilSpentUsd } from './protocol.js';
 
 export type ReadoutMode = 'executive' | 'dossier';
 
@@ -30,6 +30,13 @@ const STATUS_LABELS: Record<Council['status'], string> = {
   killed: 'Closed',
 };
 
+const ASSURANCE_LABELS: Record<AssuranceLevel, string> = {
+  verified_council: 'Verified Council (>= 2 verified vendors)',
+  hybrid_council: 'Hybrid Council (>= 2 verified vendors + external/unverified input)',
+  externally_deliberated_chair_reviewed: 'Externally Deliberated, Chair-Reviewed (unverified quorum)',
+  advisory_insufficient_quorum: 'Advisory (Insufficient Verified Quorum)',
+};
+
 function sanitizeSlug(raw: string): string {
   const clean = raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
   return clean || 'council';
@@ -41,6 +48,7 @@ export function buildCouncilReadout(council: Council, options: ReadoutOptions = 
   const draftSuperseded = Boolean(latestDraft && latestDraft.briefRevision < council.briefRevision);
   const generatedAt = options.generatedAt ?? council.updatedAt;
   const spentUsd = getCouncilSpentUsd(council);
+  const assurance = getAssuranceSummary(council);
   const vendors = [...new Set(council.seats.map((s) => s.vendor))].sort();
   const hasActiveSealed = council.status === 'round1_blind' || council.contributions.some((c) => c.sealed && !c.stale);
   const sealedFindingIds = new Set(
@@ -58,6 +66,7 @@ export function buildCouncilReadout(council: Council, options: ReadoutOptions = 
     `| Council ID | \`${council.id}\` |`,
     `| Workspace | ${council.workspaceId}${options.projectName ? ` / ${options.projectName}` : ''} |`,
     `| Status | ${STATUS_LABELS[council.status] ?? council.status} |`,
+    `| Assurance | ${ASSURANCE_LABELS[assurance.assuranceLevel]} (${assurance.verifiedVendorCount} verified vendors${assurance.unverifiedContributionCount > 0 ? `, ${assurance.unverifiedContributionCount} unverified/relayed` : ''}) |`,
     `| Draft | ${
       latestDraft
         ? `v${latestDraft.version} (\`${latestDraft.draftHash}\`)${draftSuperseded ? ` — superseded by brief rev ${council.briefRevision}` : ''}`
@@ -141,7 +150,16 @@ export function buildCouncilReadout(council: Council, options: ReadoutOptions = 
             '',
           );
         } else {
-          lines.push(`### ${p.seatId} (${p.vendor} / ${p.modelId})`, '', `**Takeaway:** ${p.summary}`, '', p.body.trim(), '');
+          const safeClaimed = p.externalMetadata?.claimedParticipant && !p.externalMetadata.claimedParticipant.includes('@')
+            ? p.externalMetadata.claimedParticipant
+            : undefined;
+          const provTag =
+            p.provenance === 'relayed_by_orchestrator'
+              ? ` [Relayed · Non-Quorum${safeClaimed ? ` · claimed: ${safeClaimed}` : ''}]`
+              : p.vendorVerified === false
+                ? ' [Unverified · Non-Quorum]'
+                : '';
+          lines.push(`### ${p.seatId} (${p.vendor} / ${p.modelId})${provTag}`, '', `**Takeaway:** ${p.summary}`, '', p.body.trim(), '');
         }
       }
     }

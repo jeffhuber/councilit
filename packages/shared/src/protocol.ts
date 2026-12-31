@@ -3,16 +3,20 @@ import {
   CreateCouncilInputSchema,
   DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
   DispositionInputSchema,
+  ExternalContributionMetadataSchema,
   FindingInputSchema,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   OutcomeRetroRatingSchema,
   RubricScoreEntrySchema,
+  type AssuranceLevel,
   type Assignment,
   type Contribution,
+  type ContributionProvenance,
   type Council,
   type CreateCouncilInput,
   type DispositionInput,
   type DraftVersion,
+  type ExternalContributionMetadata,
   type Finding,
   type FindingInput,
   type OutcomeRetro,
@@ -109,10 +113,76 @@ export function isSeatVendorVerified(_council: Council, seat: Council['seats'][n
 }
 
 export function isContributionVendorVerified(council: Council, c: Contribution): boolean {
+  if (c.provenance === 'relayed_by_orchestrator' || c.provenance === 'unverified_direct') return false;
   if (c.vendorVerified === true) return true;
   if (c.vendorVerified === false) return false;
   const seat = council.seats.find((s) => s.seatId === c.seatId);
   return seat ? isSeatVendorVerified(council, seat) : false;
+}
+
+export interface AssuranceSummary {
+  assuranceLevel: AssuranceLevel;
+  verifiedVendorCount: number;
+  unverifiedContributionCount: number;
+  relayedContributionCount: number;
+}
+
+export function getAssuranceSummary(council: Council): AssuranceSummary {
+  const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
+  const minRev = getMinValidBriefRevision(council);
+  const verifiedParticipants: Array<{ vendor: string; modelId: string }> = [];
+  let unverifiedContributionCount = 0;
+  let relayedContributionCount = 0;
+
+  for (const c of council.contributions) {
+    if (c.stale || c.briefRevision < minRev) continue;
+    if (c.kind === 'owner_steer' || c.kind === 'system') continue;
+    const isRelayed = c.provenance === 'relayed_by_orchestrator';
+    const isVerified = isContributionVendorVerified(council, c) && VERIFIED_VENDORS.has(normalizeVendor(c.vendor));
+    if (isRelayed) relayedContributionCount += 1;
+    if (!isVerified) {
+      unverifiedContributionCount += 1;
+    } else if (!c.sealed && (c.kind !== 'answer' || (latestDraft && c.draftHash === latestDraft.draftHash))) {
+      verifiedParticipants.push({ vendor: normalizeVendor(c.vendor), modelId: c.modelId });
+    }
+  }
+
+  const chair = council.seats.find((s) => s.seatId === council.chairSeatId);
+  const hasCurrentDraft = Boolean(latestDraft && latestDraft.briefRevision === council.briefRevision);
+  if (chair && hasCurrentDraft) {
+    const chairVerified = latestDraft!.chairVendorVerified ?? isSeatVendorVerified(council, chair);
+    const v = normalizeVendor(chair.vendor);
+    if (chairVerified && VERIFIED_VENDORS.has(v)) {
+      verifiedParticipants.push({ vendor: v, modelId: chair.modelId });
+    }
+  }
+  const allOllama = isOfflineOllamaCouncil(council) && verifiedParticipants.length > 0 && verifiedParticipants.every((p) => p.vendor === 'ollama');
+  const verifiedVendorCount = diversityKeysFromVerifiedEntries(verifiedParticipants, allOllama).size;
+  const hasChairReviewedExternal =
+    hasCurrentDraft &&
+    council.contributions.some(
+      (c) =>
+        !c.stale &&
+        !c.sealed &&
+        c.briefRevision >= minRev &&
+        c.provenance === 'relayed_by_orchestrator' &&
+        c.createdAt <= latestDraft!.createdAt,
+    );
+
+  const assuranceLevel: AssuranceLevel =
+    verifiedVendorCount >= 2
+      ? unverifiedContributionCount > 0
+        ? 'hybrid_council'
+        : 'verified_council'
+      : hasChairReviewedExternal
+        ? 'externally_deliberated_chair_reviewed'
+        : 'advisory_insufficient_quorum';
+
+  return { assuranceLevel, verifiedVendorCount, unverifiedContributionCount, relayedContributionCount };
+}
+
+export function computeAssuranceLevel(council: Council): AssuranceLevel {
+  return getAssuranceSummary(council).assuranceLevel;
 }
 
 function appendUniqueConstraints(existing: string[], additions: string[]): string[] {
@@ -317,6 +387,8 @@ export interface SubmitContributionInput {
   artifactHtml?: string;
   findings?: FindingInput[];
   vendorVerified?: boolean;
+  provenance?: ContributionProvenance;
+  externalMetadata?: ExternalContributionMetadata;
   latencyMs?: number;
   costUsd?: number;
   costAcus?: number;
@@ -372,6 +444,7 @@ function maybeAutoAdvanceRound1(council: Council, now?: Date): boolean {
   for (const c of council.contributions) {
     if (
       !c.stale &&
+      c.provenance !== 'relayed_by_orchestrator' &&
       c.kind === 'proposal' &&
       c.round === 1 &&
       c.briefRevision === council.briefRevision &&
@@ -629,10 +702,15 @@ export function submitContribution(
   now?: Date,
 ): SubmitContributionResult {
   const ts = nowIso(now);
-  const seat = council.seats.find((s) => s.seatId === input.seatId);
-  if (!seat) {
-    throw new ProtocolError('UNAUTHORIZED_SEAT', `Seat '${input.seatId}' is not a member of council ${council.id}.`);
-  }
+  const isRelayed = input.provenance === 'relayed_by_orchestrator';
+  const seated = isRelayed ? undefined : council.seats.find((s) => s.seatId === input.seatId);
+  const seat: Council['seats'][number] =
+    seated ??
+    (isRelayed
+      ? { seatId: input.seatId, displayName: input.seatId, vendor: 'custom', vendorVerified: false, modelId: 'relayed', wakeMode: 'manual', role: 'proposer', leaseSeconds: 600 }
+      : (() => {
+          throw new ProtocolError('UNAUTHORIZED_SEAT', `Seat '${input.seatId}' is not a member of council ${council.id}.`);
+        })());
   if (council.status === 'accepted' || council.status === 'killed') {
     throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
   }
@@ -642,6 +720,9 @@ export function submitContribution(
   const allowedKinds = new Set(['proposal', 'critique', 'sign_off', 'answer']);
   if (!allowedKinds.has(input.kind)) {
     throw new ProtocolError('INVALID_KIND', `Unsupported contribution kind '${String(input.kind)}'.`);
+  }
+  if (isRelayed && input.kind === 'sign_off') {
+    throw new ProtocolError('INVALID_KIND', `Relayed contributions cannot submit 'sign_off' on behalf of a seated reviewer.`);
   }
   if (
     typeof input.summary !== 'string' ||
@@ -679,7 +760,9 @@ export function submitContribution(
         : council.status;
   const matchesDraft = (a: Assignment) =>
     expectedPhase !== 'critiquing' || !latestDraft || a.draftHash === latestDraft.draftHash;
-  const assignment = input.assignmentId
+  const assignment = isRelayed
+    ? undefined
+    : input.assignmentId
     ? council.assignments.find((a) => a.id === input.assignmentId && a.seatId === input.seatId)
     : input.kind === 'answer'
       ? undefined
@@ -696,7 +779,7 @@ export function submitContribution(
               matchesDraft(a),
           );
 
-  const closedTurnAssignment = !assignment
+  const closedTurnAssignment = !isRelayed && !assignment
     ? input.kind === 'proposal'
       ? [...council.assignments]
           .reverse()
@@ -813,11 +896,12 @@ export function submitContribution(
     if (vendorR1Slots.some((a) => a.status === 'timed_out') && !vendorR1Slots.some((a) => a.status === 'active')) {
       staleReason = `Round 1 vendor slot '${submitVendor}' already timed out.`;
     }
-  } else if ((input.kind === 'critique' || input.kind === 'sign_off') && !assignment) {
+  } else if ((input.kind === 'critique' || input.kind === 'sign_off') && !assignment && !(input.kind === 'critique' && input.provenance === 'relayed_by_orchestrator')) {
     staleReason = `Seat '${input.seatId}' has no matching critique assignment for draft ${latestDraft!.draftHash}.`;
   } else if (
     input.kind === 'answer' &&
     validatedFindings.length > 0 &&
+    input.provenance !== 'relayed_by_orchestrator' &&
     !council.assignments.some(
       (a) => a.seatId === input.seatId && a.briefRevision === council.briefRevision && a.status === 'active',
     )
@@ -897,7 +981,7 @@ export function submitContribution(
       parsedFindings.push(finding);
       council.findings.push(finding);
 
-      const m = council.seatMetrics[seat.seatId];
+      const m = isRelayed ? undefined : council.seatMetrics[seat.seatId];
       if (m) {
         m.citationsChecked += precheck.urlsChecked;
         m.citationsPassed += precheck.urlsPassed;
@@ -907,7 +991,16 @@ export function submitContribution(
     }
   }
 
-  const contribVendorVerified = input.vendorVerified ?? isSeatVendorVerified(council, seat);
+  const parsedExternalMeta = input.externalMetadata ? ExternalContributionMetadataSchema.parse(input.externalMetadata) : undefined;
+  const forcedUnverified = input.provenance === 'relayed_by_orchestrator' || input.provenance === 'unverified_direct';
+  const contribVendorVerified = forcedUnverified ? false : (input.vendorVerified ?? isSeatVendorVerified(council, seat));
+  const resolvedProvenance: ContributionProvenance = contribVendorVerified
+    ? input.provenance === 'execution_receipt'
+      ? 'execution_receipt'
+      : 'verified_vendor'
+    : input.provenance === 'relayed_by_orchestrator'
+      ? 'relayed_by_orchestrator'
+      : 'unverified_direct';
   const artifactHtml = normalizeArtifactHtml(input.artifactHtml);
   const contribution: Contribution = {
     id: nextId('ctr'),
@@ -916,6 +1009,8 @@ export function submitContribution(
     seatId: seat.seatId,
     vendor: seat.vendor,
     vendorVerified: contribVendorVerified,
+    provenance: resolvedProvenance,
+    ...(parsedExternalMeta ? { externalMetadata: parsedExternalMeta } : {}),
     modelId: seat.modelId,
     round: council.round,
     briefRevision: input.expectedBriefRevision,
@@ -937,7 +1032,7 @@ export function submitContribution(
   council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
 
   // Record metrics
-  const metrics = council.seatMetrics[seat.seatId];
+  const metrics = isRelayed ? undefined : council.seatMetrics[seat.seatId];
   if (metrics) {
     if (typeof input.latencyMs === 'number') metrics.latencyMs = input.latencyMs;
     if (typeof input.costAcus === 'number') metrics.costAcus += input.costAcus;
@@ -973,7 +1068,7 @@ export function submitContribution(
       isContributionVendorVerified(council, c),
   );
 
-  if (assignment && assignment.status === 'active' && input.kind !== 'answer' && (assignment.phase !== 'round1_blind' || input.kind === 'proposal')) {
+  if (assignment && assignment.status === 'active' && input.provenance !== 'relayed_by_orchestrator' && input.kind !== 'answer' && (assignment.phase !== 'round1_blind' || input.kind === 'proposal')) {
     assignment.status = 'completed';
     assignment.completedAt = ts;
   } else if (
@@ -1008,13 +1103,14 @@ export function submitContribution(
     }
   }
 
-  if (input.kind === 'sign_off' && latestDraft) {
+  if (!isRelayed && input.kind === 'sign_off' && latestDraft) {
     council.signOffs[seat.seatId] = {
       draftHash: latestDraft.draftHash,
       briefRevision: council.briefRevision,
       at: ts,
     };
   } else if (
+    !isRelayed &&
     latestDraft &&
     parsedFindings.some((f) => f.severity === 'P0' || f.severity === 'P1') &&
     council.signOffs[seat.seatId]?.draftHash === latestDraft.draftHash
@@ -1967,6 +2063,8 @@ export interface SeatVisibleView {
     briefRevision: number;
     summary: string;
     contentHash: string;
+    provenance?: ContributionProvenance;
+    externalMetadata?: ExternalContributionMetadata;
   }>;
   openBlockingFindings: Array<{ id: string; severity: 'P0' | 'P1'; seatId: string; summary: string; proposedFix: string; evidence: string }>;
   sealedPeerCount: number;
@@ -2019,6 +2117,8 @@ export function getVisibleViewForSeat(
       briefRevision: c.briefRevision,
       summary: c.summary,
       contentHash: c.contentHash,
+      ...(c.provenance ? { provenance: c.provenance } : {}),
+      ...(!anonymizePeers && c.externalMetadata ? { externalMetadata: c.externalMetadata } : {}),
     });
   }
 
