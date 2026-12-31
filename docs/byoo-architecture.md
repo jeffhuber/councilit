@@ -1,6 +1,6 @@
 # Bring Your Own Orchestrator (BYOO): Architecture, Incident Analysis & Roadmap
 
-* **Status:** Implemented (Milestone 10 — M10.1–M10.4 shipped in PRs #25–#36; ready for two-week live BYOO pilot; reconciled against [docs/architecture.md](architecture.md) and [docs/SECURITY.md](SECURITY.md))
+* **Status:** Implemented (Milestone 10 — M10.1–M10.4 shipped in PRs #25–#37; ready for rapid live BYOO verification alongside Milestone 11 zero-config onboarding; reconciled against [docs/architecture.md](architecture.md) and [docs/SECURITY.md](SECURITY.md))
 * **Origin:** Live 4-vendor dogfooding incident (`CI-308110`: T3 Code orchestrator + Claude/Codex/Gemini/Grok + Devin Chair) and owner vendor-independence direction
 * **Guiding Principle:** The council belongs to the user, not the agent or conversation that started it. Orchestrators, Chairs, participants, and execution environments are interchangeable; protocol enforcement, provenance, and decision history persist in the Hub.
 
@@ -95,15 +95,15 @@ Legend: **Verified** (tested live / CI), **Documented** (wired or vendor-documen
 * **M10.2b (Completed — PR #31):** `council_post` explicit non-quorum `provenance: 'relayed_by_orchestrator'`, `external_metadata`, atomic `external_entries[]` batch import with SHA-256 `acknowledgment_hash` PII screening, `computeAssuranceLevel` / `getAssuranceSummary`, actionable `VENDOR_MISMATCH` remediation, and War Room/readout provenance badges.
 * **M10.3a (Completed — PRs #32 & #33):** Non-destructive `recoverChairAssignment`, MCP `council_recover` + admin-only REST `POST /api/councils/:id/recover` (`retry_assignment` / `reassign_chair` without bumping `briefRevision`), and idempotent `council_handoff` (`HandoffRecord`, `assigned -> read -> acted_on` lifecycle, Hub & Runner Chair prompt delivery).
 * **M10.3b (Completed — PRs #34 & #35):** Portable `council_inbox` (`include_archived`, `needs_attention_only`, `openOwnerQuestions`, `blockerCode`, `decisionRef`), `council_read` `completion` + `continuitySummary`, `council_accept` `decisionRef`, `council_steer` `expected_brief_revision` CAS guard, serialized `idempotency_key` on `council_start`, REST `GET /api/councils/:id` `diagnostics`, and War Room actionable Chair/quorum diagnostic banner + 1-click Retry/Switch Chair buttons.
-* **M10.4 (Completed — PR #36):** Automated 15-scenario `CI-308110` & BYOO acceptance suite (`apps/hub/test/m10-4-byoo-scenarios.test.ts`). Next operational step: run the two-week live pilot across `>= 2` interchangeable orchestrators.
+* **M10.4 (Completed — PR #36):** Automated 15-scenario `CI-308110` & BYOO acceptance suite (`apps/hub/test/m10-4-byoo-scenarios.test.ts`). Next operational step: run rapid live verification across `>= 2` interchangeable orchestrators alongside Milestone 11 zero-config onboarding (see [docs/architecture.md](architecture.md)).
 
 ### Security Invariants & Measurable Success Criteria
 * **Invariants ([docs/SECURITY.md](SECURITY.md)):** Never weaken `checkRoomScope`, `council:vendor_verified`, or `VENDOR_MISMATCH`; never count relayed/unverified posts toward verified quorum; never auto-spill to paid cloud without `allowPaidCloudSeats: true`; never expose raw tokens or cross-workspace existence in diagnostics.
-* **Success Criteria:** `15/15` `CI-308110` regression scenarios pass in CI; `100%` of autonomous councils survive client disconnect; Chair recovery resumes synthesis with `0` `briefRevision` increments and `0` duplicate charges; `>= 2` interchangeable orchestrators complete live handoffs in the 2-week pilot.
+* **Success Criteria:** `15/15` `CI-308110` regression scenarios pass in CI; `100%` of autonomous councils survive client disconnect; Chair recovery resumes synthesis with `0` `briefRevision` increments and `0` duplicate charges; `>= 2` interchangeable orchestrators complete live handoffs cleanly.
 
 ---
 
-## 6. Operational Status & Two-Week Live Pilot
+## 6. Operational Status & Rapid Live Verification
 
 * **Production Readiness (`councilit.ai` / `mcp.councilit.ai`):** All 14 MCP tools (including `council_capabilities`, `council_recover`, and `council_handoff`) are live; `devin-council-bot` reports `workspace_chair_active`; `CI-308110` was accepted externally (`sha256:006fcf7ab1a4`) and returns full `diagnostics` + `decisionRef`.
-* **Next Step (Two-Week BYOO Pilot):** Exercise `>= 2` interchangeable orchestrators (e.g., start via T3 Code or ChatGPT/Claude, steer/accept via another harness, test autonomous disconnect-resilient completion on `panel: 'auto'`), then tag `v0.3.0` once pilot feedback is folded in.
+* **Next Step (Rapid Test -> Fix -> Deploy -> Retest):** Exercise `>= 2` interchangeable orchestrators live (start via T3 Code or ChatGPT/Claude, steer/accept via another harness, verify disconnect-resilient completion on `panel: 'auto'`) without artificial multi-week waiting periods, alongside **Milestone 11** zero-configuration consumer onboarding in [docs/architecture.md](architecture.md). BYOO and MCP remain first-class but progressively disclosed so consumer users never need to learn MCP to get value.
