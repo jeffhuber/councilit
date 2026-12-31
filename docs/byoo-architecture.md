@@ -1,32 +1,30 @@
 # Bring Your Own Orchestrator (BYOO): Architecture, Compatibility & Roadmap
 
-* **Status:** Proposed Design & Roadmap (Milestone 10), reconciled against `main` (`1e92e40`), [docs/architecture.md](architecture.md), and [docs/SECURITY.md](SECURITY.md)
+* **Status:** Proposed Design & Roadmap (Milestone 10), reconciled against `main` (`e22ed5e`), [docs/architecture.md](architecture.md), and [docs/SECURITY.md](SECURITY.md)
 * **Origin:** Live 4-vendor council (`CI-308110`: Claude, Codex, Gemini, Grok) + owner vendor-independence clarification
 * **Guiding Principle:** The user owns the work. Orchestrators, Chairs, participants, and execution environments are interchangeable. Decisions, provenance, dissent, and history survive changes in agents, models, and hosts.
 
 ---
 
-## 1. Current Implementation Assessment (`main` @ `1e92e40`)
+## 1. Current Implementation Assessment (`main` @ `e22ed5e`)
 
 Council It already implements the hard core required for BYOO. Most gaps are MCP ergonomics, vendor-neutral defaults, and provenance clarity—not missing infrastructure.
 
 ### Already Implemented (Reuse Directly)
 * **Deterministic Protocol Keeper (`packages/shared/src/protocol.ts`):** Blind Round 1 sealing, distinct-vendor quorum, anonymized P0/P1/P2 critique, `Quorate` anti-whitewashing merge rules, CAS `briefRevision`, `draftHash`-bound `Accept` (`text_only_no_external_action`), and hard spend caps.
 * **Disconnect-Resilient Hub Execution (`apps/hub/src/cloud-seats.ts`, `runner-ws.ts`, `wakes.ts`):** Once a council is created with autonomous seats (`byok_api` + built-in `hub-chair`, paired outbound `push_runner` CLIs, or loopback Ollama including local Chair synthesis), the Hub runs Blind R1 -> Synthesis -> Critique -> Revision and reaps expired leases even if the initiating client disconnects.
-* **Auth & Security Boundaries (`apps/hub/src/auth.ts`, `docs/SECURITY.md`):** OAuth 2.1 DCR with PKCE `S256`, explicit opt-in `council:owner` and `council:vendor_verified` scopes, server-enforced identity, `untrusted_peer_data` framing, per-workspace `finalizeWorkspaces`, and SSRF-hardened `SEP-3415` webhooks (`webhook-safety.ts`).
+* **Auth, Canonical URLs & Security Boundaries (`apps/hub/src/auth.ts`, `docs/SECURITY.md`):** OAuth 2.1 DCR with PKCE `S256`, explicit opt-in `council:owner` and `council:vendor_verified` scopes, server-enforced identity, `untrusted_peer_data` framing, per-workspace `finalizeWorkspaces`, SSRF-hardened `SEP-3415` webhooks (`webhook-safety.ts`), and canonical War Room URL resolution + `mcp.<root>` browser/`/auth/google/start` bounce (`HubAuthService.getWarRoomBaseUrl()` / `getCanonicalWarRoomRedirectOrigin()`, shipped in PR #26).
 * **Durable Continuity & Inbox Primitives:** Postgres state + `ownerQueue` ("Needs You"), Decision Memory recall, `archived` flag, and Cross-Vendor Rubric Judge.
 
 ### Concrete Gaps (Evidenced by Live Experiment `CI-308110` + Code Audit)
-1. **Non-BYOO `council_start` MCP defaults (`apps/hub/src/mcp.ts:1402-1455`):** Default `seats` hardcodes `chairSeatId: 'devin-council-bot'` and three `manual` seats instead of auto-selecting live autonomous Hub backends (paired runner CLIs, opted-in hosted cloud + `hub-chair`, or local Ollama). MCP `council_start` also omits `enableWebGrounding`, `includeDecisionMemory`, and idempotency keys.
+1. **Non-BYOO `council_start` MCP defaults (`apps/hub/src/mcp.ts` `council_start` / `defaultSeats`):** Default `seats` hardcodes `chairSeatId: 'devin-council-bot'` and three `manual` seats instead of auto-selecting live autonomous Hub backends (paired runner CLIs, opted-in hosted cloud + `hub-chair`, or local Ollama). MCP `council_start` also omits `enableWebGrounding`, `includeDecisionMemory`, and idempotency keys.
 2. **No MCP capability discovery:** War Room has `GET /api/capabilities`, but MCP has no `council_capabilities` tool for an orchestrator to discover online runners, local models, or configured cloud providers before convening.
 3. **Unattested vs. relayed provenance (`CI-308110` finding):** `apps/hub/src/mcp.ts` rightly preserved fail-closed attestation—stripping `vendorVerified: false` on unattested seats and rejecting unattested Chair publication with `VENDOR_MISMATCH`—but `Contribution` lacks a distinct `relayed_by_orchestrator` classification and `VENDOR_MISMATCH` lacks structured remediation guidance.
-4. **War Room deep-link & Google OAuth `mcp.` mismatch (`apps/hub/src/mcp.ts:1463`, `auth.ts:765-775`):** `council_start` returns `https://mcp.<root>/?council=...`, and `/auth/google/start` on `mcp.<root>` sends an unregistered `redirect_uri` to Google (unlike `/oauth/authorize`, which already bounces via `getMcpRootHostname()`).
-5. **Incomplete portable human inbox & continuity summary (`apps/hub/src/mcp.ts:908-960`):** `council_inbox` omits `warRoomUrl`, `archived`, `openOwnerQuestions` (`ownerQueue`), `needsOwnerAction`, `latestDraftHash`, and `accepted` (`decisionRef`); `council_read` lacks a single compact continuity/handoff block for an incoming orchestrator.
-6. **No CAS guard on `council_steer`:** `council_steer` lacks optional `expected_brief_revision`, allowing two orchestrators to blindly stack conflicting steers without detecting stale context.
+4. **Incomplete portable human inbox & continuity summary (`apps/hub/src/mcp.ts` `council_inbox` / `council_read`):** `council_inbox` omits `warRoomUrl`, `archived`, `openOwnerQuestions` (`ownerQueue`), `needsOwnerAction`, `latestDraftHash`, and `accepted` (`decisionRef`); `council_read` lacks a single compact continuity/handoff block for an incoming orchestrator.
+5. **No CAS guard on `council_steer`:** `council_steer` lacks optional `expected_brief_revision`, allowing two orchestrators to blindly stack conflicting steers without detecting stale context.
 
 ### Complexity & Redundancy to Avoid
 * **Retire Devin-privileged defaults:** Treat Devin as one optional orchestrator/Chair/seat alongside all others—never the hardcoded MCP default.
-* **Unify `warRoomUrl` formatting:** Deduplicate `mcp.ts`, `slack.ts`, `email-intake.ts`, and `cli.ts` behind one `resolveWarRoomBaseUrl(publicBaseUrl)` helper.
 * **No new lock server, project tracker, or shared inbox DB:** Monotonic `briefRevision` CAS + `draftHash` binding + read-only `council_inbox` aggregation are sufficient and keep Council It independent of Code Mower.
 * **Never weaken `council:vendor_verified` or `VENDOR_MISMATCH`:** Fix orchestrator ergonomics via Hub-managed autonomous execution and explicit relayed provenance, not weaker attestation.
 
@@ -95,10 +93,10 @@ Clients without inbound webhooks (e.g., Claude Duet, T3 Code, interactive IDE se
 
 All slices target `<= 350` LOC per PR, reuse existing Hub/Runner/Protocol primitives, and require zero new infrastructure services.
 
-1. **M10.1 — Canonical War Room URLs, Google OAuth `mcp.` Bounce & `council_capabilities` (~180 LOC)**
-   * Unify `resolveWarRoomBaseUrl(publicBaseUrl)` across `mcp.ts`, `slack.ts`, `email-intake.ts`, and `cli.ts`; redirect browser `GET /` (preserving `?council=...`) and `/auth/google/start` on `mcp.<root>` to `https://<root>`.
-   * Add read-only `council_capabilities` MCP tool and expose `enableWebGrounding` + `includeDecisionMemory` on MCP `council_start`.
-   * **Acceptance Criteria:** Clicking a `warRoomUrl` returned by `council_start` lands on `https://councilit.ai/?council=...` with zero Google OAuth `redirect_uri_mismatch`; old `https://mcp.councilit.ai/?council=...` links redirect cleanly; `council_capabilities` accurately reports workspace runner/Ollama/cloud availability without leaking cross-workspace data.
+1. **M10.1 — MCP `council_capabilities` & `council_start` Grounding/Memory Parity (~140 LOC; canonical War Room URLs & `mcp.<root>` bounce already shipped in PR #26)**
+   * *(Completed in PR #26)* `HubAuthService.getWarRoomBaseUrl()` wired into MCP `council_start`, Slack, and Email Intake, plus browser `GET /` (preserving `?council=...` and host-only sessions) and `/auth/google/start` (preserving validated shared-cookie `return_to` within 2048 chars) bounces on `mcp.<root>`.
+   * *(Remaining)* Add read-only `council_capabilities` MCP tool and expose `enableWebGrounding` + `includeDecisionMemory` on MCP `council_start`.
+   * **Acceptance Criteria:** `council_capabilities` accurately reports workspace runner/Ollama/cloud availability without leaking cross-workspace data; MCP `council_start` supports `enableWebGrounding` (strictly disabled on `confidential`) and `includeDecisionMemory` matching REST parity.
 2. **M10.2 — Hub-Owned Autonomous `council_start` & 3-Tier Provenance (~300 LOC)**
    * Replace hardcoded `devin-council-bot` + `manual` default in `mcp.ts` with `panel: 'auto' | 'runner_cli' | 'hosted_cloud' | 'offline_ollama' | 'manual'` and `chair: 'auto' | 'hub_chair' | 'runner_cli' | 'ollama' | '<seatId>'` (never triggering paid cloud without explicit `allowPaidCloudSeats: true`).
    * Add explicit `provenance: 'verified_vendor' | 'unverified_direct' | 'relayed_by_orchestrator'` on contributions (fail-closed quorum excluding relayed/unverified posts) and actionable remediation hints on `VENDOR_MISMATCH`.
@@ -132,4 +130,4 @@ Run 6–8 real decisions (mix of non-engineering strategy/research/personal deci
 
 1. **`panel: 'auto'` fallback order when local runner CLIs & local Ollama are unavailable (Recommended: `runner_cli` -> `offline_ollama` -> `hosted_cloud` only when `allowPaidCloudSeats: true` -> `manual` fail-closed):** Preserves the non-negotiable zero-silent-paid-spillover invariant—an orchestrator must explicitly opt into `allowPaidCloudSeats: true` (bounded by default `$10` / max `$20` cap) for `auto` to choose `hosted_cloud`.
 2. **Allowing explicit `relayed_by_orchestrator` posts on `council_post` (Recommended: Yes, strictly non-quorum and visibly badged):** Gives orchestrators like T3 a transparent, honest way to record externally gathered drafts when desired without ever forging vendor attestation or inflating verified quorum—while steering default usage toward Hub-managed verified panels.
-3. **Implementation sequencing (Recommended: Ship M10.1 immediately to fix the live `mcp.councilit.ai` `redirect_uri_mismatch` bug, then M10.2 -> M10.3):** Unblocks T3/orchestrator deep links today in a tiny ~180 LOC PR before touching `council_start` defaults and provenance.
+3. **Implementation sequencing (Recommended: Ship remaining M10.1 `council_capabilities` + grounding/memory parity next, then M10.2 -> M10.3):** Canonical War Room URLs and the `mcp.<root>` OAuth bounce already shipped in PR #26; landing `council_capabilities` next gives orchestrators live discovery before changing `council_start` defaults and provenance.

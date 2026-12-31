@@ -10,7 +10,7 @@ mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 chmod +x "$ROOT_DIR/scripts/start-runner.sh"
 
 if [ ! -f "$ROOT_DIR/.env.local" ]; then
-  echo "Error: $ROOT_DIR/.env.local not found. Create it (chmod 600) with COUNCIL_HUB_WS_URL, COUNCIL_RUNNER_SECRET, and per-seat tokens first." >&2
+  echo "Error: $ROOT_DIR/.env.local not found. Pair via 'npx -w @councilit/runner councilit-runner pair <code> --hub https://<your-hub-domain>' and create $ROOT_DIR/.env.local (chmod 600; see .env.example for runner CLI/Ollama settings) first." >&2
   exit 1
 fi
 
