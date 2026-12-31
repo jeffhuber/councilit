@@ -5,10 +5,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
 import { AdminAccessModal } from '../src/components/AdminAccessModal';
+import { BlindChoreography } from '../src/components/BlindChoreography';
 import { BootstrapWizard } from '../src/components/BootstrapWizard';
 import { buildSeats, getHostedGatewayNote, pickDefaultOllamaModels, validateLocalOllamaSlug } from '../src/components/composerConfig';
 import { DecisionCanvas } from '../src/components/DecisionCanvas';
 import { LandingView } from '../src/components/LandingView';
+import { deriveDecisionTitle, NewCouncilComposer } from '../src/components/NewCouncilComposer';
 import { formatWorkspaceLabel, Sidebar } from '../src/components/Sidebar';
 
 const WEB_SRC_DIR = resolve(import.meta.dirname, '../src');
@@ -281,5 +283,49 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     expect(landingHtml).toContain('20 free councils');
     expect(landingHtml).toContain('/auth/google/start?invite=ci_inv_1234567890abcdef1234');
     expect(landingHtml).toContain('Admin / CLI token');
+  });
+
+  it('renders 1-box Simple Mode composer with quota pill and plain-English BlindChoreography', () => {
+    expect(deriveDecisionTitle('Should we buy a hybrid SUV? Compare 4-year cost and reliability.')).toBe('Should we buy a hybrid SUV?');
+    expect(deriveDecisionTitle('Go')).toBe('New Decision');
+    const composerHtml = renderToStaticMarkup(
+      React.createElement(NewCouncilComposer, {
+        workspace: 'u_123456abcdef',
+        ownerKey: '',
+        projects: [],
+        defaultProjectId: null,
+        capabilities: {
+          runnerOnline: false,
+          hostedProviders: { anthropic: true, openai: true, google: true },
+          defaultModels: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-5.4', google: 'gemini-3-flash-preview' },
+          effectiveModels: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-5.4', google: 'gemini-3-flash-preview' },
+        },
+        powerUserMode: false,
+        initialDraft: 'Should I refinance now or wait 6 months?',
+        quota: { maxCouncils: 20, councilsUsed: 3, creditCapUsd: 20, spendUsd: 0.45, perCouncilCapUsd: 2 },
+        onCreate: async () => {},
+      }),
+    );
+    expect(composerHtml).toContain('17 of 20 free beta councils remaining');
+    expect(composerHtml).toContain('Should I refinance now or wait 6 months?');
+    expect(composerHtml).not.toContain('Panel Fleet');
+    expect(composerHtml).not.toContain('Local Runner');
+    expect(composerHtml).not.toContain('Hard $10.00 cap');
+
+    const blindCouncil = {
+      id: 'CI-BLIND', workspaceId: 'u_123456abcdef', title: 'Refinance', problem: 'Wait?',
+      category: 'general', dataClass: 'personal_nonsensitive', mode: 'full', status: 'round1_blind', paused: false,
+      round: 1, maxRounds: 2, quorumCount: 2, budgetCapUsd: 2, briefRevision: 1, constraints: [],
+      evaluationCriteria: [], criteriaLocked: true, chairSeatId: 'chair',
+      seats: [
+        { seatId: 'chair', displayName: 'Chair', vendor: 'anthropic', modelId: 'claude-sonnet-4-6', wakeMode: 'hosted_cloud', role: 'chair', leaseSeconds: 300 },
+        { seatId: 'p1', displayName: 'Claude', vendor: 'anthropic', modelId: 'claude-sonnet-4-6', wakeMode: 'hosted_cloud', role: 'proposer', leaseSeconds: 300 },
+      ],
+      assignments: [], contributions: [], drafts: [], findings: [], signOffs: {}, ownerQueue: [], handoffTrace: [],
+      seatMetrics: {}, evaluations: [], seatCursors: {}, anonMap: {}, nextCursor: 1,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    } as Parameters<typeof BlindChoreography>[0]['council'];
+    const choreoHtml = renderToStaticMarkup(React.createElement(BlindChoreography, { council: blindCouncil, onUnseal: async () => {} }));
+    expect(choreoHtml).toContain('Models Thinking Independently');
   });
 });
