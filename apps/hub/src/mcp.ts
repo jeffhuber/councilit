@@ -5,24 +5,37 @@ import {
   askOwner,
   closeBlindRound,
   createCouncil,
+  DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
+  formatDecisionMemoryContext,
+  getOllamaModelFamily,
   getVisibleViewForSeat,
   isAssignmentCurrentlyActive,
+  isConcreteOllamaFamily,
   isSeatVendorVerified,
+  MAX_COUNCIL_ATTACHMENTS_BYTES,
+  MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
   proposeDraft,
   ProtocolError,
+  recallDecisionMemory,
   retireExpiredAssignments,
   scanSensitiveData,
+  sha256,
   steerCouncil,
   submitContribution,
+  WorkspaceIdSchema,
   type Council,
   type CreateCouncilInput,
   type DispositionInput,
   type FindingInput,
+  type HostedProviderSource,
+  type ModelVendor,
+  type WorkspaceId,
 } from '@councilit/shared';
+import { prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import type { AuthContext, HubAuthService } from './auth.js';
 import { applyProjectDefaults, type CouncilStore } from './store.js';
-import type { WakeDispatcher } from './wakes.js';
+import type { RunnerStatus, WakeDispatcher } from './wakes.js';
 
 export const SEP3415_CATALOG = [
   {
@@ -44,6 +57,29 @@ export const SEP3415_CATALOG = [
 ];
 
 const MCP_TOOLS = [
+  {
+    name: 'council_capabilities',
+    title: 'Discover Workspace Capabilities',
+    description: 'Read-only discovery of available autonomous panels, online runner CLIs/Ollama models, configured hosted cloud providers, and Chair options for this workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: {
+          type: 'string',
+          pattern: '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$',
+          maxLength: 32,
+          description: 'Optional target workspace slug (global admin only; defaults to authenticated workspace).',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      openWorldHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+  },
   {
     name: 'council_inbox',
     title: 'List Active Councils & Assignments',
@@ -272,9 +308,12 @@ const MCP_TOOLS = [
         quorumCount: { type: 'number', minimum: 1 },
         budgetCapUsd: { type: 'number', minimum: 0, description: 'Per-council budget cap in USD (default $10, hard max $20 when allowPaidCloudSeats=true).' },
         allowPaidCloudSeats: { type: 'boolean', description: 'Explicit opt-in for hosted cloud API seats (default $10, hard max $20/council cap).' },
+        enableWebGrounding: { type: 'boolean', description: 'Opt-in live web search grounding for hosted cloud seats (strictly disabled on confidential councils).' },
+        includeDecisionMemory: { type: 'boolean', description: 'Opt-in deterministic recall of prior accepted decisions in this workspace/project attached as read-only decision-memory.txt evidence.' },
         constraints: { type: 'array', items: { type: 'string' } },
         evaluationCriteria: { type: 'array', items: { type: 'string' } },
-        acknowledge_sensitive_data: { type: 'boolean', description: 'Set true only after reviewing and explicitly acknowledging sensitive credentials/PII.' },
+        acknowledge_sensitive_data: { type: 'boolean', description: 'Set true only after reviewing and explicitly acknowledging sensitive credentials/PII in caller-authored fields (when projectId or includeDecisionMemory is set, use acknowledgment_hash instead).' },
+        acknowledgment_hash: { type: 'string', description: 'Exact SHA-256 acknowledgmentHash returned by a prior SENSITIVE_DATA_DETECTED error when overriding sensitive data in recalled Decision Memory or project defaults.' },
         chairSeatId: { type: 'string', description: 'Chair seat ID.' },
         seats: {
           type: 'array',
@@ -644,6 +683,11 @@ export function mountMcpEndpoint(
     wakes: WakeDispatcher;
     publicBaseUrl: string;
     warRoomBaseUrl?: string;
+    getWorkspaceCapabilities?: (workspaceId: WorkspaceId) => {
+      runner: RunnerStatus;
+      hostedProviders: Record<ModelVendor, boolean>;
+      hostedProviderSources: Record<ModelVendor, HostedProviderSource>;
+    };
     onCouncilMutated: (council: Council) => void;
     onHostedCloudTrigger?: (council: Council) => void;
     onAcceptedRubricTrigger?: (council: Council) => void;
@@ -898,6 +942,99 @@ export function mountMcpEndpoint(
 
       const toolResult = (payload: unknown) =>
         ok({ content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }] });
+
+      if (toolName === 'council_capabilities') {
+        if (authCtx.councilId !== null) {
+          throw new ProtocolError('FORBIDDEN_ROOM', 'Room-scoped token cannot inspect workspace capabilities.');
+        }
+        let requestedWs: WorkspaceId | undefined;
+        if (args.workspaceId !== undefined) {
+          if (typeof args.workspaceId !== 'string' || !args.workspaceId.trim()) {
+            throw new ProtocolError('INVALID_WORKSPACE', 'workspaceId must be a valid workspace slug.');
+          }
+          const parsedWs = WorkspaceIdSchema.safeParse(args.workspaceId.trim());
+          if (!parsedWs.success) {
+            throw new ProtocolError('INVALID_WORKSPACE', 'workspaceId must be a valid workspace slug.');
+          }
+          requestedWs = parsedWs.data;
+        }
+        if (!authCtx.isGlobalAdmin && requestedWs && requestedWs !== authCtx.workspaceId) {
+          throw new ProtocolError('FORBIDDEN_WORKSPACE', 'Token cannot inspect capabilities of another workspace.');
+        }
+        const targetWorkspace = (authCtx.isGlobalAdmin ? (requestedWs ?? authCtx.workspaceId) : authCtx.workspaceId) as WorkspaceId;
+        const cap = deps.getWorkspaceCapabilities?.(targetWorkspace) ?? {
+          runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+          hostedProviders: { anthropic: false, openai: false, google: false },
+          hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
+        };
+        const clis = cap.runner.capabilities
+          ? {
+              claude: Boolean(cap.runner.capabilities.claude),
+              agy: Boolean(cap.runner.capabilities.agy),
+              codex: Boolean(cap.runner.capabilities.codex),
+              ollama: Boolean(cap.runner.capabilities.ollama),
+            }
+          : { claude: false, agy: false, codex: false, ollama: false };
+        const ollamaModels = cap.runner.online && cap.runner.capabilities ? [...cap.runner.capabilities.ollamaModels] : [];
+        const distinctOllamaFamilies = [
+          ...new Set(ollamaModels.map((m) => getOllamaModelFamily(m)).filter(isConcreteOllamaFamily)),
+        ];
+        const runnerCliCount = [clis.claude, clis.agy, clis.codex].filter(Boolean).length;
+        const hostedCount = Object.values(cap.hostedProviders).filter(Boolean).length;
+        const runnerCliReady = cap.runner.online && runnerCliCount >= 2;
+        const offlineOllamaReady = cap.runner.online && clis.ollama && distinctOllamaFamilies.length >= 2;
+        const hostedCloudReady = hostedCount >= 2;
+        const availablePanels: Array<'runner_cli' | 'offline_ollama' | 'hosted_cloud' | 'manual'> = [
+          ...(runnerCliReady ? (['runner_cli'] as const) : []),
+          ...(offlineOllamaReady ? (['offline_ollama'] as const) : []),
+          ...(hostedCloudReady ? (['hosted_cloud'] as const) : []),
+          'manual',
+        ];
+        const recommendedPanel = runnerCliReady ? 'runner_cli' : offlineOllamaReady ? 'offline_ollama' : 'manual';
+        const hasDevinWebhook = Boolean(deps.wakes.resolveDevinWebhook(targetWorkspace));
+        const hasGrokWebhook = deps.wakes.hasGrokWebhook(targetWorkspace);
+        const chairOptions: string[] = [
+          ...(cap.runner.online && runnerCliCount >= 1 ? ['runner_cli'] : []),
+          ...(cap.runner.online && clis.ollama && ollamaModels.length >= 1 ? ['ollama'] : []),
+          ...(hostedCount >= 1 ? ['hub-chair'] : []),
+          ...(hasDevinWebhook ? ['devin-council-bot'] : []),
+          'manual',
+        ];
+        const authVendor = normalizeVendor(authCtx.vendor);
+        const vendorVerified =
+          !authCtx.isGlobalAdmin &&
+          authVendor !== 'custom' &&
+          (!requiresVendorAttestation(authCtx) || authCtx.scopes.includes('council:vendor_verified'));
+        toolResult({
+          workspaceId: targetWorkspace,
+          warRoomBaseUrl: (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, ''),
+          authenticatedAs: {
+            seatId: authCtx.seatId,
+            vendor: authVendor,
+            isOwner: authCtx.isOwner,
+            vendorVerified,
+          },
+          runner: {
+            online: cap.runner.online,
+            clis,
+            ollamaModels,
+            distinctOllamaFamilies,
+          },
+          hostedCloud: {
+            providers: cap.hostedProviders,
+            sources: cap.hostedProviderSources,
+            availableCount: hostedCount,
+            requiresOptIn: true,
+            defaultBudgetCapUsd: DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
+            maxBudgetCapUsd: MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
+          },
+          webhooks: { devin: hasDevinWebhook, grok: hasGrokWebhook },
+          availablePanels,
+          recommendedPanel,
+          chairOptions,
+        });
+        return;
+      }
 
       if (toolName === 'council_inbox') {
         const all = await deps.store.listCouncils(authCtx.workspaceId);
@@ -1414,6 +1551,12 @@ export function mountMcpEndpoint(
                   ? { ...s, seatId: normalizedAuthSeat, vendor: authVendor, vendorVerified: authVerified }
                   : { ...s, vendorVerified: false },
               );
+        if (raw.enableWebGrounding !== undefined && typeof raw.enableWebGrounding !== 'boolean') {
+          throw new ProtocolError('INVALID_INPUT', 'enableWebGrounding must be a boolean.');
+        }
+        if (raw.includeDecisionMemory !== undefined && typeof raw.includeDecisionMemory !== 'boolean') {
+          throw new ProtocolError('INVALID_INPUT', 'includeDecisionMemory must be a boolean.');
+        }
         const seeded = await applyProjectDefaults(deps.store, targetWorkspace, raw.projectId, raw.problem, raw.constraints);
         const input: CreateCouncilInput = {
           ...(raw as unknown as CreateCouncilInput),
@@ -1425,21 +1568,70 @@ export function mountMcpEndpoint(
           seats: sanitizedSeats,
         };
         const council = createCouncil(input);
-        if (raw.acknowledge_sensitive_data !== true) {
-          const matches = [
-            ...scanSensitiveData(council.title).map((m) => `${m.label} in Title (${m.preview})`),
-            ...scanSensitiveData(council.problem).map((m) => `${m.label} in Problem (${m.preview})`),
-            ...scanSensitiveData(council.constraints.join('\n')).map((m) => `${m.label} in Constraints (${m.preview})`),
-            ...scanSensitiveData(council.evaluationCriteria.join('\n')).map((m) => `${m.label} in Evaluation Criteria (${m.preview})`),
-          ];
-          if (matches.length > 0) {
-            throw new ProtocolError(
-              'SENSITIVE_DATA_DETECTED',
-              `Sensitive credentials or PII detected (${matches.join(', ')}). Redact or pass acknowledge_sensitive_data=true.`,
-            );
+        const attachmentFiles: StoredAttachmentFile[] = [];
+        let memoryContextText = '';
+        if (raw.includeDecisionMemory === true) {
+          const wsCouncils = await deps.store.listCouncils(council.workspaceId);
+          const recallPool = council.dataClass === 'public' ? wsCouncils.filter((c) => c.dataClass === 'public') : wsCouncils;
+          const memoryMatches = recallDecisionMemory(recallPool, {
+            workspaceId: council.workspaceId,
+            projectId: council.projectId ?? undefined,
+            text: [council.title, council.problem, ...council.constraints].join('\n'),
+            includeConfidential: council.dataClass === 'confidential',
+          });
+          const memoryContext = formatDecisionMemoryContext(memoryMatches);
+          if (memoryContext && Buffer.byteLength(memoryContext, 'utf8') <= MAX_COUNCIL_ATTACHMENTS_BYTES) {
+            const preparedMemory = await prepareAttachmentUpload({
+              rawInput: {
+                filename: 'decision-memory.txt',
+                mimeType: 'text/plain',
+                contentBase64: Buffer.from(memoryContext, 'utf8').toString('base64'),
+              },
+              councilId: council.id,
+              workspaceId: council.workspaceId,
+              dataClass: council.dataClass,
+              allowedSeatIds: council.seats.map((s) => s.seatId),
+              existingCount: 0,
+              existingTotalBytes: 0,
+            });
+            council.attachments = [preparedMemory.meta];
+            attachmentFiles.push(preparedMemory.file);
+            memoryContextText = memoryContext;
           }
         }
-        const created = await deps.store.createCouncilIfAbsent(council, 'council.created', authCtx.seatId);
+        const scanTargets: Array<{ field: string; text: string }> = [
+          { field: 'Title', text: council.title },
+          { field: 'Problem', text: council.problem },
+          { field: 'Constraints', text: council.constraints.join('\n') },
+          { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
+          ...(memoryContextText ? [{ field: 'Decision Memory', text: memoryContextText }] : []),
+        ];
+        const matches = scanTargets.flatMap((t) =>
+          scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
+        );
+        if (matches.length > 0) {
+          const expectedAckHash = `sha256:${sha256(
+            JSON.stringify({
+              targets: scanTargets,
+              attachmentHashes: attachmentFiles.map((f) => f.sha256),
+            }),
+          )}`;
+          const providedAckHash = typeof raw.acknowledgment_hash === 'string' ? raw.acknowledgment_hash.trim() : '';
+          const directNoSideEffectsAck =
+            raw.acknowledge_sensitive_data === true && !council.projectId && attachmentFiles.length === 0;
+          if (providedAckHash !== expectedAckHash && !directNoSideEffectsAck) {
+            const hint =
+              council.projectId || attachmentFiles.length > 0
+                ? `Redact or resend with acknowledgment_hash="${expectedAckHash}".`
+                : `Redact or pass acknowledge_sensitive_data=true (or acknowledgment_hash="${expectedAckHash}").`;
+            fail(-32000, `Sensitive credentials or PII detected (${matches.join(', ')}). ${hint}`, {
+              code: 'SENSITIVE_DATA_DETECTED',
+              acknowledgmentHash: expectedAckHash,
+            });
+            return;
+          }
+        }
+        const created = await deps.store.createCouncilIfAbsent(council, 'council.created', authCtx.seatId, attachmentFiles);
         if (!created) {
           throw new ProtocolError('COUNCIL_EXISTS', `Council '${council.id}' already exists.`);
         }
@@ -1455,7 +1647,13 @@ export function mountMcpEndpoint(
         });
         deps.onHostedCloudTrigger?.(council);
         const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
-        toolResult({ councilId: council.id, warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(council.id)}`, wakes });
+        toolResult({
+          councilId: council.id,
+          warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(council.id)}`,
+          enableWebGrounding: Boolean(council.enableWebGrounding),
+          decisionMemoryAttached: attachmentFiles.length > 0,
+          wakes,
+        });
         return;
       }
 

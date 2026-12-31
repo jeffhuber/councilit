@@ -97,6 +97,10 @@ export class WakeDispatcher {
     return null;
   }
 
+  hasGrokWebhook(workspaceId: WorkspaceId): boolean {
+    return workspaceId === 'personal' && Boolean(this.config.grokWebhookUrl);
+  }
+
   async dispatch(event: WakeEventPayload): Promise<Array<{ seatId: string; channel: string; ok: boolean; detail: string }>> {
     const results: Array<{ seatId: string; channel: string; ok: boolean; detail: string }> = [];
     const { council } = event;
