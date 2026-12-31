@@ -10,10 +10,22 @@ import { PhaseStepper } from './PhaseStepper';
 
 export type CouncilSubTab = 'canvas' | 'proposals' | 'dispositions' | 'ledger';
 
+export interface CouncilDiagnostics {
+  blockerCode: string;
+  blockerDetail: string;
+  blockerRemediation?: string;
+  assuranceLevel: string;
+  relayedContributionCount: number;
+  handoffCount: number;
+}
+
 interface CanvasProps {
   council: Council;
   ownerKey: string;
   currentUserId?: string;
+  isAdmin?: boolean;
+  diagnostics?: CouncilDiagnostics | null;
+  canSwitchToHubChair?: boolean;
   subTab: CouncilSubTab;
   selectedDraftIdx: number | null;
   onSelectDraftIdx: (idx: number | null) => void;
@@ -22,6 +34,7 @@ interface CanvasProps {
   onBlindVote: (seatId: string) => Promise<void>;
   onVerifyCrux: () => Promise<void>;
   onRecordRetro: (rating: OutcomeRetroRating, notes: string) => Promise<void>;
+  onRecoverChair?: (action: 'retry_assignment' | 'reassign_chair', chair?: string) => Promise<void>;
 }
 
 const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
@@ -30,8 +43,9 @@ const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
   reversed: 'Reversed',
 };
 
-export function DecisionCanvas({ council, ownerKey, currentUserId, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro }: CanvasProps) {
+export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, canSwitchToHubChair, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onRecoverChair }: CanvasProps) {
   const [verifyingCrux, setVerifyingCrux] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const [retroRating, setRetroRating] = useState<OutcomeRetroRating | null>(council.outcomeRetro?.rating ?? null);
   const [retroNotes, setRetroNotes] = useState(council.outcomeRetro?.notes ?? '');
   const [savingRetro, setSavingRetro] = useState(false);
@@ -49,6 +63,15 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, subTab, selec
   const isInFlight =
     council.status === 'round1_blind' || council.status === 'synthesizing' || council.status === 'critiquing';
   const blockingCount = council.findings.filter((f) => f.severity === 'P0' || f.severity === 'P1').length;
+  const hasSealedR1 = council.contributions.some((c) => c.sealed && !c.stale);
+  const canRecoverChair = Boolean(
+    isAdmin &&
+      onRecoverChair &&
+      !council.paused &&
+      !hasSealedR1 &&
+      (council.status === 'degraded' || council.status === 'synthesizing' || council.status === 'revising') &&
+      (council.drafts.length > 0 || council.assignments.some((a) => a.phase === 'synthesizing' && a.briefRevision === council.briefRevision)),
+  );
 
   return (
     <div className="editorial-measure">
@@ -102,6 +125,59 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, subTab, selec
 
       {subTab === 'canvas' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {((diagnostics && diagnostics.blockerCode !== 'NONE') || council.status === 'degraded') && (
+            <div className="card" style={{ borderLeft: '4px solid var(--warn)', background: 'var(--warn-soft)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <ShieldAlert size={16} style={{ color: 'var(--warn)' }} />
+                  <strong>Chair / Quorum Action Needed</strong>
+                  {diagnostics?.blockerCode && diagnostics.blockerCode !== 'NONE' && (
+                    <span className="pill" style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{diagnostics.blockerCode}</span>
+                  )}
+                </div>
+                {diagnostics && (
+                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                    Assurance: {diagnostics.assuranceLevel.replaceAll('_', ' ')}
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--ink)' }}>
+                {diagnostics?.blockerDetail || 'This council is degraded or stalled awaiting Chair synthesis.'}
+              </div>
+              {diagnostics?.blockerRemediation && (
+                <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                  Next action: {diagnostics.blockerRemediation}
+                </div>
+              )}
+              {diagnostics && (diagnostics.relayedContributionCount > 0 || diagnostics.handoffCount > 0) && (
+                <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+                  External material recorded: {diagnostics.relayedContributionCount} relayed contribution(s), {diagnostics.handoffCount} Chair handoff(s).
+                </div>
+              )}
+              {canRecoverChair && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={recovering}
+                    onClick={async () => { setRecovering(true); try { await onRecoverChair!('retry_assignment'); } finally { setRecovering(false); } }}
+                  >
+                    Retry Chair Assignment
+                  </button>
+                  {canSwitchToHubChair && council.chairSeatId !== 'hub-chair' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={recovering}
+                      onClick={async () => { setRecovering(true); try { await onRecoverChair!('reassign_chair', 'hub-chair'); } finally { setRecovering(false); } }}
+                    >
+                      Switch to Built-in Hub Chair
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {isInFlight && <BlindChoreography council={council} onUnseal={onUnseal} />}
 
           <AttachmentsStrip council={council} imageUris={imageUris} ownerKey={ownerKey} />

@@ -7,6 +7,7 @@ import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
 import { AdminAccessModal } from '../src/components/AdminAccessModal';
 import { BootstrapWizard } from '../src/components/BootstrapWizard';
 import { buildSeats, getHostedGatewayNote, pickDefaultOllamaModels, validateLocalOllamaSlug } from '../src/components/composerConfig';
+import { DecisionCanvas } from '../src/components/DecisionCanvas';
 import { formatWorkspaceLabel, Sidebar } from '../src/components/Sidebar';
 
 const WEB_SRC_DIR = resolve(import.meta.dirname, '../src');
@@ -207,5 +208,48 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     const hosted = buildSeats('hosted_cloud', { hostedProviders: { anthropic: false, openai: true, google: true } });
     expect(hosted.seats[0]?.vendor).toBe('openai');
     expect(hosted.seats.map((s) => s.seatId)).toEqual(['hub-chair', 'cloud-openai', 'cloud-gemini']);
+  });
+
+  it('renders actionable Chair blocker banner with recovery buttons in DecisionCanvas', () => {
+    const stalled = {
+      id: 'CI-STALL-UI', workspaceId: 'personal', title: 'Stalled Council', problem: 'Chair blocked.',
+      category: 'general', dataClass: 'internal', mode: 'full', status: 'degraded', paused: false,
+      round: 1, maxRounds: 2, quorumCount: 2, budgetCapUsd: 0, briefRevision: 1, constraints: [],
+      evaluationCriteria: [], criteriaLocked: true, chairSeatId: 'devin-council-bot',
+      seats: [{ seatId: 'devin-council-bot', displayName: 'Devin', vendor: 'cognition', modelId: 'devin-bot', wakeMode: 'push_devin_api', role: 'chair', leaseSeconds: 900 }],
+      assignments: [{ id: 'asgn_1', councilId: 'CI-STALL-UI', seatId: 'devin-council-bot', round: 1, phase: 'synthesizing', briefRevision: 1, draftHash: null, attemptId: 'att_1', status: 'timed_out', leaseExpiresAt: new Date(0).toISOString(), createdAt: new Date(0).toISOString() }],
+      contributions: [], drafts: [], findings: [], signOffs: {}, ownerQueue: [], handoffTrace: [],
+      seatMetrics: {}, evaluations: [], seatCursors: {}, anonMap: {}, nextCursor: 1,
+      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    } as Parameters<typeof DecisionCanvas>[0]['council'];
+    const html = renderToStaticMarkup(
+      React.createElement(DecisionCanvas, {
+        council: stalled,
+        ownerKey: '',
+        isAdmin: true,
+        canSwitchToHubChair: true,
+        diagnostics: {
+          blockerCode: 'TOKEN_ROOM_MISMATCH',
+          blockerDetail: 'Chair token is bound to another council.',
+          blockerRemediation: 'Issue a workspace-scoped Chair token or switch Chair.',
+          assuranceLevel: 'advisory_insufficient_quorum',
+          relayedContributionCount: 4,
+          handoffCount: 1,
+        },
+        subTab: 'canvas',
+        selectedDraftIdx: null,
+        onSelectDraftIdx: () => {},
+        onChangeSubTab: () => {},
+        onUnseal: async () => {},
+        onBlindVote: async () => {},
+        onVerifyCrux: async () => {},
+        onRecordRetro: async () => {},
+        onRecoverChair: async () => {},
+      }),
+    );
+    expect(html).toContain('TOKEN_ROOM_MISMATCH');
+    expect(html).toContain('Retry Chair Assignment');
+    expect(html).toContain('Switch to Built-in Hub Chair');
+    expect(html).toContain('4 relayed contribution(s), 1 Chair handoff(s)');
   });
 });
