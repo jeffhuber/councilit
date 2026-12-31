@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -5,7 +6,7 @@ import { Pool } from 'pg';
 import { formatWorkspaceLabel, normalizeVendor, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
-export const CURRENT_SCHEMA_VERSION = '015_m10_member_capabilities';
+export const CURRENT_SCHEMA_VERSION = '016_m11_invites_and_quotas';
 
 export interface WorkspaceRecord {
   id: WorkspaceId;
@@ -144,6 +145,14 @@ export interface OAuthCodeRecord {
 export type CookieSessionAuthMethod = 'google' | 'magic_link' | 'bootstrap';
 export interface MagicLinkTokenRecord { tokenHash: string; email: string; purpose: 'login'; expiresAt: string; createdAt: string; }
 export interface HubBootstrapStateRecord { ownerEmail: string; ownerName: string; bootstrappedAt: string; }
+export interface UserQuotaRecord {
+  email: string; workspaceId: WorkspaceId | null; inviteId: string | null;
+  maxCouncils: number; creditCapUsd: number; perCouncilCapUsd: number;
+  councilsUsed: number; spendUsd: number; createdAt: string; updatedAt: string;
+}
+export type QuotaReserveOutcome =
+  | { ok: true; quota: UserQuotaRecord | null; reserved: boolean }
+  | { ok: false; code: 'quota_councils_exhausted' | 'quota_credit_exhausted' | 'rate_limited_concurrent' | 'rate_limited_hourly'; quota: UserQuotaRecord };
 
 export interface UserSessionRecord {
   id: string;
@@ -301,6 +310,21 @@ export interface CouncilStore {
   savePushSubscription(record: PushSubscriptionRecord): Promise<boolean>;
   deletePushSubscription(endpoint: string, userEmail?: string): Promise<boolean>;
   listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]>;
+  getUserQuota(email: string): Promise<UserQuotaRecord | null>;
+  getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null>;
+  upsertUserQuota(record: UserQuotaRecord): Promise<void>;
+  reserveUserCouncilQuota(input: {
+    email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number;
+  }): Promise<QuotaReserveOutcome>;
+  refundUserCouncilQuota(email: string): Promise<void>;
+  claimHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number;
+  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }>;
+  settleHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number;
+  }): Promise<void>;
+  recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void>;
+  getGlobalHostedSpendLast24h(): Promise<number>;
 }
 
 function hydrateCouncil(council: Council): Council {
@@ -334,6 +358,8 @@ export class MemoryCouncilStore implements CouncilStore {
   private workspaceGoogleAccounts = new Map<WorkspaceId, string | null>();
   private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
   private magicLinkTokens = new Map<string, MagicLinkTokenRecord>();
+  private userQuotas = new Map<string, UserQuotaRecord>();
+  private hostedSpendEvents = new Map<string, { id: string; workspaceId: WorkspaceId; councilId: string; costUsd: number; status: 'reserved' | 'settled'; atMs: number }>();
   private pushSubscriptions = new Map<string, PushSubscriptionRecord>();
   private workspaces = new Map<WorkspaceId, string>([['personal', 'Personal']]);
   private bootstrapState: HubBootstrapStateRecord | null = null;
@@ -409,6 +435,8 @@ export class MemoryCouncilStore implements CouncilStore {
     for (const s of this.shareLinks.values()) if (s.workspaceId === id) return 'not_empty';
     for (const e of this.emailIntakeJobs.values()) if (e.workspaceId === id) return 'not_empty';
     for (const p of this.pushSubscriptions.values()) if (p.workspaceId === id) return 'not_empty';
+    for (const q of this.userQuotas.values()) if (q.workspaceId === id) return 'not_empty';
+    for (const e of this.hostedSpendEvents.values()) if (e.workspaceId === id) return 'not_empty';
     this.workspaces.delete(id);
     return 'deleted';
   }
@@ -852,6 +880,84 @@ export class MemoryCouncilStore implements CouncilStore {
   }
   async listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> {
     return Array.from(this.pushSubscriptions.values()).filter((s) => s.workspaceId === workspaceId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((s) => ({ ...s }));
+  }
+  async getUserQuota(email: string): Promise<UserQuotaRecord | null> {
+    const q = this.userQuotas.get(email.trim().toLowerCase());
+    return q ? { ...q } : null;
+  }
+  async getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> {
+    for (const q of this.userQuotas.values()) if (q.workspaceId === workspaceId) return { ...q };
+    return null;
+  }
+  async upsertUserQuota(record: UserQuotaRecord): Promise<void> {
+    const norm = record.email.trim().toLowerCase();
+    this.userQuotas.set(norm, { ...record, email: norm });
+  }
+  async reserveUserCouncilQuota(input: {
+    email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number;
+  }): Promise<QuotaReserveOutcome> {
+    const norm = input.email.trim().toLowerCase();
+    const q = this.userQuotas.get(norm);
+    if (!q) return { ok: true, quota: null, reserved: false };
+    if (q.councilsUsed >= q.maxCouncils) return { ok: false, code: 'quota_councils_exhausted', quota: { ...q } };
+    if (input.isPaidCloud && q.spendUsd >= q.creditCapUsd) return { ok: false, code: 'quota_credit_exhausted', quota: { ...q } };
+    const runningStatuses = new Set(['briefed', 'round1_blind', 'synthesizing', 'critiquing', 'revising']);
+    const activeCount = [...this.councils.values()].filter(
+      (c) => c.workspaceId === input.workspaceId && !c.paused && runningStatuses.has(c.status),
+    ).length;
+    if (activeCount >= input.maxActiveCouncils) return { ok: false, code: 'rate_limited_concurrent', quota: { ...q } };
+    const sinceMs = Date.now() - 60 * 60 * 1000;
+    const recentStarts = this.councilCreations.filter((e) => (e.actorSeatId === norm || e.actorSeatId === `email:${norm}`) && e.atMs >= sinceMs).length;
+    if (recentStarts >= input.maxPerHour) return { ok: false, code: 'rate_limited_hourly', quota: { ...q } };
+    q.councilsUsed += 1;
+    q.updatedAt = new Date().toISOString();
+    return { ok: true, quota: { ...q }, reserved: true };
+  }
+  async refundUserCouncilQuota(email: string): Promise<void> {
+    const q = this.userQuotas.get(email.trim().toLowerCase());
+    if (q && q.councilsUsed > 0) { q.councilsUsed -= 1; q.updatedAt = new Date().toISOString(); }
+  }
+  async claimHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number;
+  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> {
+    const now = Date.now(), cutoff = now - 24 * 60 * 60 * 1000;
+    if (this.hostedSpendEvents.has(input.reservationId)) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
+    let globalTotal = 0, wsReserved = 0;
+    for (const e of this.hostedSpendEvents.values()) {
+      if (e.atMs < cutoff) continue;
+      globalTotal += e.costUsd;
+      if (e.status === 'reserved' && e.workspaceId === input.workspaceId) wsReserved += e.costUsd;
+    }
+    const safeReserve = Number.isFinite(input.reserveUsd) && input.reserveUsd > 0 ? input.reserveUsd : 0;
+    if (globalTotal + safeReserve > input.dailyCapUsd) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
+    const q = [...this.userQuotas.values()].find((item) => item.workspaceId === input.workspaceId);
+    if (q && q.spendUsd + wsReserved + safeReserve > q.creditCapUsd) return { ok: false, code: 'credit_cap', limitUsd: q.creditCapUsd };
+    this.hostedSpendEvents.set(input.reservationId, { id: input.reservationId, workspaceId: input.workspaceId, councilId: input.councilId, costUsd: safeReserve, status: 'reserved', atMs: now });
+    return { ok: true };
+  }
+  async settleHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number;
+  }): Promise<void> {
+    const cost = Number.isFinite(input.actualCostUsd) && input.actualCostUsd > 0 ? input.actualCostUsd : 0;
+    const prev = this.hostedSpendEvents.get(input.reservationId);
+    if (cost <= 0) {
+      if (prev?.status === 'reserved') this.hostedSpendEvents.delete(input.reservationId);
+      return;
+    }
+    if (prev?.status === 'settled') return;
+    this.hostedSpendEvents.set(input.reservationId, { id: input.reservationId, workspaceId: input.workspaceId, councilId: input.councilId, costUsd: cost, status: 'settled', atMs: Date.now() });
+    for (const q of this.userQuotas.values()) {
+      if (q.workspaceId === input.workspaceId) { q.spendUsd += cost; q.updatedAt = new Date().toISOString(); }
+    }
+  }
+  async recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void> {
+    await this.settleHostedSpendReservation({ reservationId: `sp_${randomUUID().slice(0, 12)}`, ...input, actualCostUsd: input.costUsd });
+  }
+  async getGlobalHostedSpendLast24h(): Promise<number> {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    let total = 0;
+    for (const e of this.hostedSpendEvents.values()) if (e.atMs >= cutoff) total += e.costUsd;
+    return total;
   }
 }
 
@@ -1887,6 +1993,8 @@ export class PostgresCouncilStore implements CouncilStore {
         c.query('SELECT 1 FROM workspace_google_docs_auth WHERE workspace_id = $1 LIMIT 1', [id]),
         c.query('SELECT 1 FROM email_intake_jobs WHERE workspace_id = $1 LIMIT 1', [id]),
         c.query('SELECT 1 FROM push_subscriptions WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM user_quotas WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM hosted_spend_events WHERE workspace_id = $1 LIMIT 1', [id]),
         c.query('SELECT 1 FROM user_workspace_access WHERE $1 = ANY(allowed_workspaces) LIMIT 1', [id]),
         c.query('SELECT 1 FROM user_sessions WHERE $1 = ANY(allowed_workspaces) LIMIT 1', [id]),
       ];
@@ -1935,5 +2043,115 @@ export class PostgresCouncilStore implements CouncilStore {
   async listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> {
     const res = await this.pool.query('SELECT id, user_email, workspace_id, endpoint, p256dh, auth_secret, created_at FROM push_subscriptions WHERE workspace_id = $1 ORDER BY created_at DESC', [workspaceId]);
     return res.rows.map((r) => ({ id: String(r.id), userEmail: String(r.user_email), workspaceId: r.workspace_id as WorkspaceId, endpoint: String(r.endpoint), p256dh: String(r.p256dh), authSecret: String(r.auth_secret), createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at) }));
+  }
+  private mapQuotaRow(r: Record<string, unknown>): UserQuotaRecord {
+    const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : String(v));
+    return {
+      email: String(r.email), workspaceId: typeof r.workspace_id === 'string' && r.workspace_id ? (r.workspace_id as WorkspaceId) : null,
+      inviteId: typeof r.invite_id === 'string' && r.invite_id ? r.invite_id : null,
+      maxCouncils: Number(r.max_councils), creditCapUsd: Number(r.credit_cap_usd), perCouncilCapUsd: Number(r.per_council_cap_usd),
+      councilsUsed: Number(r.councils_used), spendUsd: Number(r.spend_usd), createdAt: iso(r.created_at), updatedAt: iso(r.updated_at),
+    };
+  }
+  async getUserQuota(email: string): Promise<UserQuotaRecord | null> {
+    const res = await this.pool.query('SELECT * FROM user_quotas WHERE email = $1', [email.trim().toLowerCase()]);
+    return res.rowCount ? this.mapQuotaRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> {
+    const res = await this.pool.query('SELECT * FROM user_quotas WHERE workspace_id = $1 LIMIT 1', [workspaceId]);
+    return res.rowCount ? this.mapQuotaRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async upsertUserQuota(r: UserQuotaRecord): Promise<void> {
+    const norm = r.email.trim().toLowerCase();
+    if (r.workspaceId) await this.ensureWorkspaces([r.workspaceId]);
+    await this.pool.query(
+      `INSERT INTO user_quotas (email, workspace_id, invite_id, max_councils, credit_cap_usd, per_council_cap_usd, councils_used, spend_usd, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+       ON CONFLICT (email) DO UPDATE SET workspace_id=EXCLUDED.workspace_id, invite_id=EXCLUDED.invite_id, max_councils=EXCLUDED.max_councils, credit_cap_usd=EXCLUDED.credit_cap_usd, per_council_cap_usd=EXCLUDED.per_council_cap_usd, councils_used=EXCLUDED.councils_used, spend_usd=EXCLUDED.spend_usd, updated_at=EXCLUDED.updated_at`,
+      [norm, r.workspaceId, r.inviteId, r.maxCouncils, r.creditCapUsd, r.perCouncilCapUsd, r.councilsUsed, r.spendUsd, r.createdAt, r.updatedAt],
+    );
+  }
+  async reserveUserCouncilQuota(input: {
+    email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number;
+  }): Promise<QuotaReserveOutcome> {
+    const norm = input.email.trim().toLowerCase();
+    return this.runAccessTx(async (c) => {
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`quota:${norm}`]);
+      const qRes = await c.query('SELECT * FROM user_quotas WHERE email = $1 FOR UPDATE', [norm]);
+      if (!qRes.rowCount) return { ok: true, quota: null, reserved: false };
+      const q = this.mapQuotaRow(qRes.rows[0] as Record<string, unknown>);
+      if (q.councilsUsed >= q.maxCouncils) return { ok: false, code: 'quota_councils_exhausted', quota: q };
+      if (input.isPaidCloud && q.spendUsd >= q.creditCapUsd) return { ok: false, code: 'quota_credit_exhausted', quota: q };
+      const activeRes = await c.query(
+        `SELECT COUNT(*)::int AS n FROM councils WHERE workspace_id = $1 AND status IN ('briefed','round1_blind','synthesizing','critiquing','revising') AND COALESCE((state_json->>'paused')::boolean, FALSE) = FALSE`,
+        [input.workspaceId],
+      );
+      if (Number(activeRes.rows[0]?.n ?? 0) >= input.maxActiveCouncils) return { ok: false, code: 'rate_limited_concurrent', quota: q };
+      const hrRes = await c.query(
+        `SELECT COUNT(*)::int AS n FROM event_log WHERE event_type = 'council.created' AND actor_seat_id IN ($1, $2) AND created_at >= NOW() - INTERVAL '1 hour'`,
+        [norm, `email:${norm}`],
+      );
+      if (Number(hrRes.rows[0]?.n ?? 0) >= input.maxPerHour) return { ok: false, code: 'rate_limited_hourly', quota: q };
+      const upd = await c.query('UPDATE user_quotas SET councils_used = councils_used + 1, updated_at = NOW() WHERE email = $1 RETURNING *', [norm]);
+      return { ok: true, quota: this.mapQuotaRow(upd.rows[0] as Record<string, unknown>), reserved: true };
+    });
+  }
+  async refundUserCouncilQuota(email: string): Promise<void> {
+    await this.pool.query('UPDATE user_quotas SET councils_used = GREATEST(0, councils_used - 1), updated_at = NOW() WHERE email = $1', [email.trim().toLowerCase()]);
+  }
+  async claimHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number;
+  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> {
+    const safeReserve = Number.isFinite(input.reserveUsd) && input.reserveUsd > 0 ? input.reserveUsd : 0;
+    return this.runAccessTx(async (c) => {
+      await c.query("SELECT pg_advisory_xact_lock(hashtext('hosted_spend_global'))");
+      const gRes = await c.query(
+        `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total FROM hosted_spend_events WHERE created_at >= NOW() - INTERVAL '24 hours'`,
+      );
+      if (Number(gRes.rows[0]?.total ?? 0) + safeReserve > input.dailyCapUsd) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
+      const qRes = await c.query('SELECT credit_cap_usd, spend_usd FROM user_quotas WHERE workspace_id = $1 FOR UPDATE', [input.workspaceId]);
+      if (qRes.rowCount) {
+        const wsRes = await c.query(
+          `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total FROM hosted_spend_events WHERE workspace_id = $1 AND status = 'reserved' AND created_at >= NOW() - INTERVAL '24 hours'`,
+          [input.workspaceId],
+        );
+        const cap = Number(qRes.rows[0].credit_cap_usd), spent = Number(qRes.rows[0].spend_usd);
+        if (spent + Number(wsRes.rows[0]?.total ?? 0) + safeReserve > cap) return { ok: false, code: 'credit_cap', limitUsd: cap };
+      }
+      const ins = await c.query(
+        `INSERT INTO hosted_spend_events (id, workspace_id, council_id, cost_usd, status, created_at) VALUES ($1,$2,$3,$4,'reserved',NOW()) ON CONFLICT (id) DO NOTHING RETURNING id`,
+        [input.reservationId, input.workspaceId, input.councilId, safeReserve],
+      );
+      return (ins.rowCount ?? 0) > 0 ? { ok: true } : { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
+    });
+  }
+  async settleHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number;
+  }): Promise<void> {
+    const cost = Number.isFinite(input.actualCostUsd) && input.actualCostUsd > 0 ? input.actualCostUsd : 0;
+    await this.runAccessTx(async (c) => {
+      await c.query("SELECT pg_advisory_xact_lock(hashtext('hosted_spend_global'))");
+      if (cost <= 0) {
+        await c.query(`DELETE FROM hosted_spend_events WHERE id = $1 AND status = 'reserved'`, [input.reservationId]);
+        return;
+      }
+      const prev = await c.query('SELECT status FROM hosted_spend_events WHERE id = $1 FOR UPDATE', [input.reservationId]);
+      if (prev.rowCount && prev.rows[0].status === 'settled') return;
+      await c.query(
+        `INSERT INTO hosted_spend_events (id, workspace_id, council_id, cost_usd, status, created_at) VALUES ($1,$2,$3,$4,'settled',NOW())
+         ON CONFLICT (id) DO UPDATE SET cost_usd = EXCLUDED.cost_usd, status = 'settled', created_at = NOW() WHERE hosted_spend_events.status = 'reserved'`,
+        [input.reservationId, input.workspaceId, input.councilId, cost],
+      );
+      await c.query('UPDATE user_quotas SET spend_usd = spend_usd + $1, updated_at = NOW() WHERE workspace_id = $2', [cost, input.workspaceId]);
+    });
+  }
+  async recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void> {
+    await this.settleHostedSpendReservation({ reservationId: `sp_${randomUUID().slice(0, 12)}`, ...input, actualCostUsd: input.costUsd });
+  }
+  async getGlobalHostedSpendLast24h(): Promise<number> {
+    const res = await this.pool.query(
+      `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total FROM hosted_spend_events WHERE created_at >= NOW() - INTERVAL '24 hours'`,
+    );
+    return Number(res.rows[0]?.total ?? 0);
   }
 }

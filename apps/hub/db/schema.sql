@@ -117,10 +117,50 @@ CREATE TABLE IF NOT EXISTS magic_link_tokens (
   token_hash TEXT PRIMARY KEY,
   email TEXT NOT NULL,
   purpose TEXT NOT NULL DEFAULT 'login',
+  invite_code_hash TEXT,
   expires_at TIMESTAMPTZ NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE magic_link_tokens ADD COLUMN IF NOT EXISTS invite_code_hash TEXT;
 CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_expires ON magic_link_tokens (expires_at);
+
+CREATE TABLE IF NOT EXISTS beta_invites (
+  id TEXT PRIMARY KEY,
+  code_hash TEXT NOT NULL UNIQUE,
+  label TEXT NOT NULL DEFAULT '',
+  max_uses INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
+  used_count INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+  max_councils INTEGER NOT NULL DEFAULT 20 CHECK (max_councils > 0),
+  credit_cap_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (credit_cap_usd >= 0),
+  per_council_cap_usd DOUBLE PRECISION NOT NULL DEFAULT 2.0 CHECK (per_council_cap_usd >= 0),
+  created_by TEXT NOT NULL,
+  expires_at TIMESTAMPTZ,
+  revoked_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS user_quotas (
+  email TEXT PRIMARY KEY,
+  workspace_id TEXT UNIQUE REFERENCES workspaces(id),
+  invite_id TEXT REFERENCES beta_invites(id) ON DELETE SET NULL,
+  max_councils INTEGER NOT NULL DEFAULT 20 CHECK (max_councils >= 0),
+  credit_cap_usd DOUBLE PRECISION NOT NULL DEFAULT 20.0 CHECK (credit_cap_usd >= 0),
+  per_council_cap_usd DOUBLE PRECISION NOT NULL DEFAULT 2.0 CHECK (per_council_cap_usd >= 0),
+  councils_used INTEGER NOT NULL DEFAULT 0 CHECK (councils_used >= 0),
+  spend_usd DOUBLE PRECISION NOT NULL DEFAULT 0.0 CHECK (spend_usd >= 0),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS hosted_spend_events (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+  council_id TEXT,
+  cost_usd DOUBLE PRECISION NOT NULL CHECK (cost_usd >= 0),
+  status TEXT NOT NULL DEFAULT 'settled' CHECK (status IN ('reserved', 'settled')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_hosted_spend_events_created ON hosted_spend_events (status, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS hub_bootstrap_state (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -428,4 +468,8 @@ END $$;
 
 INSERT INTO schema_migrations (version, description)
 VALUES ('015_m10_member_capabilities', 'Per-workspace member finalizeWorkspaces capability replacing hardcoded workspace-name checks')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('016_m11_invites_and_quotas', 'Milestone 11 beta invites, per-user introductory quotas, and global hosted spend ledger')
 ON CONFLICT (version) DO NOTHING;

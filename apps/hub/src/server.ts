@@ -389,7 +389,10 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
 
   const triggerRubricJudgeAsync = (council: Council) => {
     if (council.status !== 'accepted' || !council.allowPaidCloudSeats || council.paused) return;
-    void cloudSeats.runRubricJudge(council.id).catch((err) => {
+    void store.getUserQuotaByWorkspace(council.workspaceId).then((quota) => {
+      if (quota) return;
+      return cloudSeats.runRubricJudge(council.id);
+    }).catch((err) => {
       console.error(`[councilit-hub] rubric judge error on ${council.id}:`, err);
     });
   };
@@ -618,6 +621,21 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     res.json({ councils, runnerOnline });
   });
 
+  const userStartLocks = new Map<string, Promise<unknown>>();
+  const runUserStartLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const norm = key.trim().toLowerCase();
+    const prev = userStartLocks.get(norm) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const chained = prev.catch(() => undefined).then(() => gate);
+    userStartLocks.set(norm, chained);
+    await prev.catch(() => undefined);
+    try { return await fn(); } finally {
+      release();
+      if (userStartLocks.get(norm) === chained) userStartLocks.delete(norm);
+    }
+  };
+
   app.post('/api/councils', async (req: Request, res: Response) => {
     const user = await requireWarRoomUser(req, res, true);
     if (!user) return;
@@ -636,7 +654,35 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         return;
       }
     }
+    await runUserStartLock(user.email || user.actorId, async () => {
     try {
+      if (rawBody.budgetCapUsd !== undefined && (typeof rawBody.budgetCapUsd !== 'number' || !Number.isFinite(rawBody.budgetCapUsd) || rawBody.budgetCapUsd < 0)) {
+        res.status(400).json({ error: 'invalid_budget_cap_usd' });
+        return;
+      }
+      const isPaidRequest = rawBody.allowPaidCloudSeats === true;
+      const userQuota = !user.isAdmin ? ((await store.getUserQuota(user.email)) ?? (await store.getUserQuotaByWorkspace(resolvedWs))) : null;
+      if (userQuota && isPaidRequest && userQuota.workspaceId && userQuota.workspaceId !== resolvedWs) {
+        res.status(403).json({ error: 'quota_workspace_mismatch', message: 'Paid introductory credits can only be used in your personal workspace.' });
+        return;
+      }
+      if (isPaidRequest) {
+        const dailyCap = cloudSeats.getDailySpendCapUsd();
+        if ((await store.getGlobalHostedSpendLast24h()) >= dailyCap) {
+          res.status(503).json({ error: 'hub_daily_spend_cap_reached', message: `Daily hosted spend limit ($${dailyCap.toFixed(2)}) reached. Please try again tomorrow.` });
+          return;
+        }
+      }
+      let effectiveBudgetCapUsd = rawBody.budgetCapUsd;
+      if (userQuota && isPaidRequest) {
+        const remainingCredit = Math.max(0, userQuota.creditCapUsd - userQuota.spendUsd);
+        if (remainingCredit <= 0) {
+          res.status(402).json({ error: 'quota_exhausted', message: `Your introductory credit allowance ($${userQuota.creditCapUsd.toFixed(2)}) has been used.`, quota: userQuota });
+          return;
+        }
+        const requestedCap = typeof rawBody.budgetCapUsd === 'number' ? rawBody.budgetCapUsd : userQuota.perCouncilCapUsd;
+        effectiveBudgetCapUsd = Math.min(requestedCap, userQuota.perCouncilCapUsd, remainingCredit);
+      }
       const seeded = await applyProjectDefaults(store, resolvedWs, rawBody.projectId, rawBody.problem, rawBody.constraints);
       const rawSeats = Array.isArray(rawBody.seats) ? rawBody.seats : undefined;
       // Non-admin callers cannot self-attest vendorVerified on non-hosted seats (hosted seats verify server-side).
@@ -650,6 +696,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
           : rawSeats;
       const baseInput = {
         ...(rawBody as unknown as Parameters<typeof createCouncil>[0]),
+        ...(effectiveBudgetCapUsd !== undefined ? { budgetCapUsd: effectiveBudgetCapUsd as number } : {}),
         ...(sanitizedSeats !== undefined ? { seats: sanitizedSeats as Parameters<typeof createCouncil>[0]['seats'] } : {}),
         workspaceId: resolvedWs,
         projectId: seeded.projectId,
@@ -765,13 +812,44 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
           return;
         }
       }
-      const created = await store.createCouncilIfAbsent(
-        council,
-        'council.created',
-        user.actorId,
-        preparedAttachments.map((item) => item.file),
-      );
+      let quotaReserved = false;
+      if (!user.isAdmin && userQuota) {
+        const reserved = await store.reserveUserCouncilQuota({ email: user.email, workspaceId: resolvedWs, isPaidCloud: Boolean(council.allowPaidCloudSeats), maxActiveCouncils: 2, maxPerHour: 5 });
+        if (!reserved.ok) {
+          if (reserved.code === 'rate_limited_concurrent' || reserved.code === 'rate_limited_hourly') {
+            res.status(429).json({
+              error: 'rate_limited',
+              message: reserved.code === 'rate_limited_concurrent'
+                ? 'You already have 2 councils running. Wait for one to finish before starting another.'
+                : 'Hourly council limit reached (5/hr). Please wait a few minutes before starting another.',
+            });
+            return;
+          }
+          res.status(402).json({
+            error: 'quota_exhausted',
+            message: reserved.code === 'quota_councils_exhausted'
+              ? `You have used all ${reserved.quota.maxCouncils} introductory councils.`
+              : `Your introductory credit allowance ($${reserved.quota.creditCapUsd.toFixed(2)}) has been used.`,
+            quota: reserved.quota,
+          });
+          return;
+        }
+        quotaReserved = reserved.reserved;
+      }
+      let created = false;
+      try {
+        created = await store.createCouncilIfAbsent(
+          council,
+          'council.created',
+          user.actorId,
+          preparedAttachments.map((item) => item.file),
+        );
+      } catch (createErr) {
+        if (quotaReserved) await store.refundUserCouncilQuota(user.email).catch(() => undefined);
+        throw createErr;
+      }
       if (!created) {
+        if (quotaReserved) await store.refundUserCouncilQuota(user.email).catch(() => undefined);
         res.status(409).json({ error: `Council '${council.id}' already exists.` });
         return;
       }
@@ -804,6 +882,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
               : 400;
       res.status(status).json({ error: err instanceof Error ? err.message : 'Invalid council payload' });
     }
+    });
   });
 
   app.patch('/api/councils/:id/project', async (req: Request, res: Response) => {
@@ -1376,6 +1455,17 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         error: 'paid_seats_not_opted_in',
         message: 'Explicit allowPaidCloudSeats=true is required to run the hosted cross-vendor rubric judge (zero silent spillover).',
       });
+      return;
+    }
+    if (!user.isAdmin) {
+      const q = await store.getUserQuota(user.email);
+      if (q && (q.spendUsd >= q.creditCapUsd || existing.budgetCapUsd > q.perCouncilCapUsd || existing.budgetCapUsd <= 0)) {
+        res.status(402).json({ error: 'quota_exhausted', message: 'Introductory credit or per-council budget cap reached.' });
+        return;
+      }
+    }
+    if ((await store.getGlobalHostedSpendLast24h()) >= cloudSeats.getDailySpendCapUsd()) {
+      res.status(503).json({ error: 'hub_daily_spend_cap_reached', message: 'Daily hosted spend limit reached.' });
       return;
     }
     const force = req.body?.force === true;

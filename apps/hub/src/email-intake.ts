@@ -239,24 +239,45 @@ export class EmailIntakeService {
     const [models, cfg] = [await this.deps.cloudSeats.getEffectiveModels(workspaceId), this.deps.cloudSeats.getConfiguredProviders()];
     const hosted: SeatConfig[] = ([cfg.anthropic && ['cloud-claude', 'Claude', 'anthropic', models.anthropic], cfg.openai && ['cloud-openai', 'OpenAI', 'openai', models.openai], cfg.google && ['cloud-gemini', 'Gemini', 'google', models.google]].filter(Boolean) as Array<[string, string, string, string]>).map(([seatId, displayName, vendor, modelId]) => ({ seatId, displayName, vendor, vendorVerified: true, modelId, wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 300 }));
     const usePaidCloud = this.allowPaid && this.budgetCap > 0 && hosted.length > 0;
+    const senderQuota = !access.isAdmin ? await this.deps.store.getUserQuota(routed.senderEmail) : null;
+    if (usePaidCloud && (await this.deps.store.getGlobalHostedSpendLast24h()) >= this.deps.cloudSeats.getDailySpendCapUsd()) {
+      return { status: 503, body: { error: 'hub_daily_spend_cap_reached' } };
+    }
+    let effectiveEmailCap = this.budgetCap;
+    if (senderQuota && usePaidCloud) {
+      const remaining = Math.max(0, senderQuota.creditCapUsd - senderQuota.spendUsd);
+      if (remaining <= 0) return { status: 402, body: { error: 'quota_exhausted' } };
+      effectiveEmailCap = Math.min(this.budgetCap, senderQuota.perCouncilCapUsd, remaining);
+    }
     const seats: SeatConfig[] = usePaidCloud
       ? [{ seatId: 'hub-chair', displayName: 'Hub Chair', vendor: hosted[0].vendor, vendorVerified: true, modelId: hosted[0].modelId, wakeMode: 'byok_api', role: 'chair', leaseSeconds: 300 }, ...hosted]
       : [{ seatId: 'hub-chair', displayName: 'Hub Chair', vendor: 'anthropic', vendorVerified: false, modelId: 'vendor-managed', wakeMode: 'manual', role: 'chair', leaseSeconds: 900 }, ...([['claude-code', 'Claude Code', 'anthropic'], ['codex', 'Codex', 'openai'], ['antigravity', 'Antigravity', 'google']] as const).map(([seatId, displayName, vendor]) => ({ seatId, displayName, vendor, vendorVerified: true, modelId: 'vendor-managed', wakeMode: 'push_runner' as const, role: 'proposer' as const, leaseSeconds: 900 }))];
-    const council = createCouncil({ id: councilId, workspaceId, title, problem, dataClass, deliberationDepth, enableWebGrounding, allowPaidCloudSeats: usePaidCloud, budgetCapUsd: this.budgetCap, chairSeatId: 'hub-chair', seats });
+    const council = createCouncil({ id: councilId, workspaceId, title, problem, dataClass, deliberationDepth, enableWebGrounding, allowPaidCloudSeats: usePaidCloud, budgetCapUsd: effectiveEmailCap, chairSeatId: 'hub-chair', seats });
     council.attachments = atts.map((a) => a.meta);
     const job: EmailIntakeJobRecord = { id: `emj_${randomUUID().slice(0, 10)}`, providerMessageId, councilId: null, workspaceId, senderEmail: routed.senderEmail, recipientAlias: routed.alias, replySubject: stripRe(rawSubject), inReplyTo: messageId, status: 'queued', error: null, createdAt: nowIso, sentAt: null };
     if (!(await this.deps.store.createEmailIntakeJobIfAbsent(job))) return { status: 200, body: { ok: true, ignored: true, reason: 'duplicate_message' } };
 
+    let quotaReserved = false;
     let councilCreated = false;
     try {
+      if (senderQuota) {
+        const reserved = await this.deps.store.reserveUserCouncilQuota({ email: routed.senderEmail, workspaceId, isPaidCloud: usePaidCloud, maxActiveCouncils: 2, maxPerHour: 5 });
+        if (!reserved.ok) {
+          await this.deps.store.deleteUnattachedEmailIntakeJob(job.id).catch(() => undefined);
+          return { status: reserved.code.startsWith('rate_limited') ? 429 : 402, body: { error: reserved.code.startsWith('rate_limited') ? 'rate_limited' : 'quota_exhausted' } };
+        }
+        quotaReserved = reserved.reserved;
+      }
       if (!(await this.deps.store.createCouncilIfAbsent(council, 'council.created', `email:${routed.senderEmail}`, atts.map((a) => a.file)))) throw new Error('council_id_collision');
       councilCreated = true;
       await this.deps.store.attachCouncilToEmailIntakeJob(job.id, council.id);
       await this.deps.onCouncilCreated(council);
       return { status: 202, body: { ok: true, councilId: council.id, workspaceId, status: council.status } };
     } catch (err) {
-      if (!councilCreated) await this.deps.store.deleteUnattachedEmailIntakeJob(job.id).catch(() => undefined);
-      else await this.deps.store.markEmailIntakeJobStatus(job.id, 'failed', err instanceof Error ? err.message.slice(0, 200) : 'intake_failed');
+      if (!councilCreated) {
+        if (quotaReserved) await this.deps.store.refundUserCouncilQuota(routed.senderEmail).catch(() => undefined);
+        await this.deps.store.deleteUnattachedEmailIntakeJob(job.id).catch(() => undefined);
+      } else await this.deps.store.markEmailIntakeJobStatus(job.id, 'failed', err instanceof Error ? err.message.slice(0, 200) : 'intake_failed');
       return { status: 500, body: { error: 'email_intake_failed' } };
     }
   }
