@@ -1,13 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { Council, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
 import { redactSensitiveData } from '@councilit/shared/pii';
-import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText, Link2, Mail, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
+import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText, Link2, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
 import { AdminAccessModal } from './components/AdminAccessModal';
 import { BootstrapWizard } from './components/BootstrapWizard';
 import { CommandPalette } from './components/CommandPalette';
 import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSubTab } from './components/DecisionCanvas';
 import { DemoShowcaseView } from './components/DemoShowcaseView';
 import { InspectorDrawer } from './components/InspectorDrawer';
+import { INVITE_CODE_FORMAT_RE, LandingView, PENDING_DRAFT_STORAGE_KEY, PENDING_INVITE_STORAGE_KEY, type InvitePreview } from './components/LandingView';
 import { NewCouncilComposer, type CapabilitiesInfo } from './components/NewCouncilComposer';
 import { SettingsView } from './components/SettingsView';
 import { ShareExportModal, safeHttpsUrl, type GoogleDocConflict } from './components/ShareExportModal';
@@ -72,6 +73,21 @@ function StudioApp() {
   const [magicEmail, setMagicEmail] = useState('');
   const [magicBusy, setMagicBusy] = useState(false);
   const [magicNotice, setMagicNotice] = useState<{ text: string; ok: boolean } | null>(null);
+  const [inviteCode, setInviteCode] = useState<string>(() => {
+    const q = new URLSearchParams(window.location.search).get('invite')?.trim() ?? '';
+    if (INVITE_CODE_FORMAT_RE.test(q)) {
+      try { sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, q); } catch { /* ignore */ }
+      const url = new URL(window.location.href);
+      url.searchParams.delete('invite');
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+      return q;
+    }
+    try {
+      const saved = sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) ?? '';
+      return INVITE_CODE_FORMAT_RE.test(saved) ? saved : '';
+    } catch { return ''; }
+  });
+  const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [user, setUser] = useState<SessionUser | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
   const [capabilities, setCapabilities] = useState<StudioCapabilities | null>(null);
@@ -180,8 +196,15 @@ function StudioApp() {
         setRunnerOnline(cap.runnerOnline);
       }
       if (meRes.ok && meRes.headers.get('content-type')?.includes('application/json')) {
-        const me = (await meRes.json()) as { authenticated: boolean; user: SessionUser | null };
+        const me = (await meRes.json()) as {
+          authenticated: boolean;
+          user: SessionUser | null;
+        };
         setUser(me.user);
+        if (me.user) {
+          try { sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY); } catch { /* ignore */ }
+          setInviteCode('');
+        }
         if (me.user && !me.user.allowedWorkspaces.includes(workspace)) {
           setWorkspace(me.user.allowedWorkspaces[0]);
         }
@@ -241,6 +264,16 @@ function StudioApp() {
       if (seq === loadSeqRef.current) setNotice('Unable to reach Council It Hub API.');
     }
   };
+
+  useEffect(() => {
+    if (user || !inviteCode) { setInvitePreview(null); return; }
+    let cancelled = false;
+    void fetch(`/api/invites/preview?code=${encodeURIComponent(inviteCode)}`, { credentials: 'include' })
+      .then(async (r) => (r.ok ? ((await r.json()) as InvitePreview) : null))
+      .then((data) => { if (!cancelled && data) setInvitePreview(data); })
+      .catch(() => { if (!cancelled) setInvitePreview(null); });
+    return () => { cancelled = true; };
+  }, [user, inviteCode]);
 
   useEffect(() => {
     if (ownerKey) localStorage.setItem('councilit_owner_key', ownerKey);
@@ -758,6 +791,10 @@ function StudioApp() {
 
   const handleSignOut = async () => {
     await fetch('/auth/logout', { method: 'POST', credentials: 'include' });
+    try {
+      sessionStorage.removeItem(PENDING_DRAFT_STORAGE_KEY);
+      sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+    } catch { /* ignore */ }
     setOwnerKey('');
     setUser(null);
     setCouncils([]);
@@ -777,7 +814,7 @@ function StudioApp() {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: trimmed }),
+        body: JSON.stringify({ email: trimmed, ...(inviteCode ? { inviteCode } : {}) }),
       });
       const body = (await res.json().catch(() => ({}))) as { ok?: boolean; message?: string; error?: string };
       if (res.ok) {
@@ -829,91 +866,24 @@ function StudioApp() {
       );
     }
 
-    const hasPasswordlessAuth = Boolean(capabilities?.googleSignInEnabled || capabilities?.magicLinkEnabled);
     return (
-      <div className="auth-stage">
-        <div className="card auth-card" style={{ maxWidth: 420 }}>
-          <div className="brand-mark" style={{ fontSize: 24, marginBottom: 8 }}>
-            <span className="brand-dot" />
-            Council It
-          </div>
-          <p style={{ margin: '0 0 22px', fontSize: 14, color: 'var(--ink-secondary)' }}>
-            Blind multi-model deliberation with anti-whitewashing peer critique and versioned executive briefs.
-          </p>
-          <a
-            href="/demo"
-            className="btn btn-secondary"
-            style={{ width: '100%', justifyContent: 'center', marginBottom: 14, textDecoration: 'none' }}
-          >
-            Explore Interactive Demo →
-          </a>
-          {capabilities?.googleSignInEnabled && (
-            <a href="/auth/google/start" className="btn btn-primary" style={{ width: '100%', padding: '10px 14px', marginBottom: 10 }}>
-              Continue with Google
-            </a>
-          )}
-          {capabilities?.magicLinkEnabled && (
-            <>
-              {capabilities.googleSignInEnabled && <div className="auth-divider"><span>or</span></div>}
-              <form onSubmit={(e) => void handleMagicLinkRequest(e)} style={{ marginBottom: 12 }}>
-                <label className="field-label" style={{ marginBottom: 8 }}>
-                  Sign in with Email Link
-                  <input
-                    type="email"
-                    className="input"
-                    required
-                    autoComplete="email"
-                    disabled={magicBusy}
-                    value={magicEmail}
-                    onChange={(e) => { setMagicEmail(e.target.value); if (magicNotice) setMagicNotice(null); }}
-                    placeholder="you@example.com"
-                  />
-                </label>
-                <button
-                  type="submit"
-                  className={`btn ${capabilities.googleSignInEnabled ? '' : 'btn-primary'}`}
-                  style={{ width: '100%', padding: '9px 14px' }}
-                  disabled={magicBusy || !magicEmail.trim()}
-                >
-                  <Mail size={14} />
-                  {magicBusy ? 'Sending sign-in link...' : 'Send sign-in link'}
-                </button>
-                {magicNotice && (
-                  <div
-                    className={`auth-alert ${magicNotice.ok ? 'auth-alert-ok' : 'auth-alert-error'}`}
-                    role={magicNotice.ok ? 'status' : 'alert'}
-                    style={{ marginTop: 10 }}
-                  >
-                    {magicNotice.text}
-                  </div>
-                )}
-              </form>
-            </>
-          )}
-          <button type="button" className="btn" style={{ width: '100%' }} onClick={() => setShowKeyLogin((v) => !v)}>
-            {showKeyLogin ? 'Hide Owner Token' : 'Sign in with Owner Token'}
-          </button>
-          {(showKeyLogin || !hasPasswordlessAuth) && (
-            <div style={{ marginTop: 14 }}>
-              <label className="field-label" style={{ marginBottom: 0 }}>
-                Owner Token
-                <input
-                  type="password"
-                  className="input"
-                  value={ownerKey}
-                  onChange={(e) => setOwnerKey(e.target.value)}
-                  placeholder="Paste COUNCIL_OWNER_KEY"
-                />
-              </label>
-            </div>
-          )}
-          {capabilities?.needsBootstrap === true && (
-            <button type="button" className="btn btn-ghost" style={{ width: '100%', marginTop: 10 }} onClick={() => setBypassBootstrap(false)}>
-              First-time setup? Claim Hub Ownership
-            </button>
-          )}
-        </div>
-      </div>
+      <LandingView
+        googleSignInEnabled={Boolean(capabilities?.googleSignInEnabled)}
+        magicLinkEnabled={Boolean(capabilities?.magicLinkEnabled)}
+        needsBootstrap={Boolean(capabilities?.needsBootstrap)}
+        inviteCode={inviteCode}
+        invitePreview={invitePreview}
+        magicEmail={magicEmail}
+        magicBusy={magicBusy}
+        magicNotice={magicNotice}
+        ownerKey={ownerKey}
+        showKeyLogin={showKeyLogin}
+        onMagicEmailChange={(v) => { setMagicEmail(v); if (magicNotice) setMagicNotice(null); }}
+        onMagicSubmit={(e) => void handleMagicLinkRequest(e)}
+        onOwnerKeyChange={setOwnerKey}
+        onToggleKeyLogin={() => setShowKeyLogin((v) => !v)}
+        onOpenBootstrap={() => setBypassBootstrap(false)}
+      />
     );
   }
 
