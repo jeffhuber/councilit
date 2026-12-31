@@ -643,6 +643,7 @@ export function mountMcpEndpoint(
     auth: HubAuthService;
     wakes: WakeDispatcher;
     publicBaseUrl: string;
+    warRoomBaseUrl?: string;
     onCouncilMutated: (council: Council) => void;
     onHostedCloudTrigger?: (council: Council) => void;
     onAcceptedRubricTrigger?: (council: Council) => void;
@@ -1453,7 +1454,8 @@ export function mountMcpEndpoint(
           detail: `Round 1 blind brief locked: ${council.title}`,
         });
         deps.onHostedCloudTrigger?.(council);
-        toolResult({ councilId: council.id, warRoomUrl: `${deps.publicBaseUrl}/?council=${council.id}`, wakes });
+        const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
+        toolResult({ councilId: council.id, warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(council.id)}`, wakes });
         return;
       }
 

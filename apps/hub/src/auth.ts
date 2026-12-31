@@ -438,6 +438,49 @@ export class HubAuthService {
     return null;
   }
 
+  getWarRoomBaseUrl(): string {
+    const fallback = this.publicBaseUrl.replace(/\/+$/, '');
+    const mcpRoot = this.getMcpRootHostname();
+    if (!mcpRoot || !this.allowedPublicHosts.has(mcpRoot)) return fallback;
+    try {
+      const parsed = new URL(this.publicBaseUrl);
+      if (parsed.protocol === 'https:') {
+        return `https://${mcpRoot}${parsed.port ? `:${parsed.port}` : ''}`;
+      }
+    } catch { /* fallback */ }
+    return fallback;
+  }
+
+  getCanonicalWarRoomRedirectOrigin(req: Request): string | null {
+    const mcpRoot = this.getMcpRootHostname();
+    if (!mcpRoot || !this.allowedPublicHosts.has(mcpRoot)) return null;
+    const rawHost = (req.get('x-forwarded-host') || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase()
+      .replace(/:\d+$/, '');
+    if (rawHost !== `mcp.${mcpRoot}`) return null;
+    const reqOrigin = this.getRequestOrigin(req);
+    try {
+      const reqUrl = new URL(reqOrigin);
+      const baseUrl = new URL(this.publicBaseUrl);
+      if (
+        baseUrl.protocol === 'https:' &&
+        reqUrl.protocol === 'https:' &&
+        reqUrl.hostname.toLowerCase() === `mcp.${mcpRoot}`
+      ) {
+        return `https://${mcpRoot}${baseUrl.port ? `:${baseUrl.port}` : ''}`;
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  canShareSessionAcrossOrigins(originA: string, originB: string): boolean {
+    const domA = this.getSessionCookieDomain(originA);
+    const domB = this.getSessionCookieDomain(originB);
+    return Boolean(domA && domB && domA === domB);
+  }
+
   private getSessionCookieDomain(origin: string): string | undefined {
     if (!this.configuredCookieDomain) return undefined;
     let hostname: string;
@@ -769,6 +812,18 @@ export class HubAuthService {
       const state = randomBytes(20).toString('base64url');
       const returnTo = this.sanitizeOAuthReturnTo(typeof req.query.return_to === 'string' ? req.query.return_to : undefined, req);
       const origin = this.getRequestOrigin(req);
+      const canonicalOrigin = this.getCanonicalWarRoomRedirectOrigin(req);
+      if (canonicalOrigin) {
+        if (!returnTo) {
+          res.redirect(302, `${canonicalOrigin}/auth/google/start`);
+          return;
+        }
+        const absReturnTo = returnTo.startsWith('/') ? `${origin}${returnTo}` : returnTo;
+        if (this.canShareSessionAcrossOrigins(canonicalOrigin, origin) && absReturnTo.length <= 2048) {
+          res.redirect(302, `${canonicalOrigin}/auth/google/start?return_to=${encodeURIComponent(absReturnTo)}`);
+          return;
+        }
+      }
       const isHttps = origin.startsWith('https://');
       const redirectUri = `${origin}/auth/google/callback`;
       const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');

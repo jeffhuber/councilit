@@ -193,8 +193,101 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
       const cleared = logout.headers.getSetCookie();
       expect(cleared.some((c) => c.startsWith('ci_session=') && c.includes('Max-Age=0') && !c.includes('Domain='))).toBe(true);
       expect(cleared.some((c) => c.startsWith('ci_session=') && c.includes('Max-Age=0') && c.includes('Domain=.councilit.ai'))).toBe(true);
+
+      // Browser visits to mcp.councilit.ai/?council=... redirect cleanly to canonical https://councilit.ai/?council=...
+      const rootBounce = await fetch(`${baseUrl}/?council=CI-308110`, { headers: mcpHeaders, redirect: 'manual' });
+      expect([rootBounce.status, rootBounce.headers.get('location')]).toEqual([302, 'https://councilit.ai/?council=CI-308110']);
+
+      // /auth/google/start on mcp.councilit.ai bounces to councilit.ai (avoiding redirect_uri_mismatch), stripping invalid return_to and preserving valid shared-cookie return_to
+      const googleStartBounce = await fetch(`${baseUrl}/auth/google/start`, { headers: mcpHeaders, redirect: 'manual' });
+      expect([googleStartBounce.status, googleStartBounce.headers.get('location')]).toEqual([302, 'https://councilit.ai/auth/google/start']);
+
+      const evilBounce = await fetch(`${baseUrl}/auth/google/start?return_to=${encodeURIComponent('https://evil.example/oauth/authorize?client_id=x')}`, { headers: mcpHeaders, redirect: 'manual' });
+      expect([evilBounce.status, evilBounce.headers.get('location')]).toEqual([302, 'https://councilit.ai/auth/google/start']);
+
+      const validBounce = await fetch(`${baseUrl}/auth/google/start?return_to=${encodeURIComponent(`/oauth/authorize?${authQuery}`)}`, { headers: mcpHeaders, redirect: 'manual' });
+      expect(validBounce.status).toBe(302);
+      expect(validBounce.headers.get('location')).toBe(`https://councilit.ai/auth/google/start?return_to=${encodeURIComponent(targetAuthUrl)}`);
+
+      // Relative return_to that would exceed 2048 chars once expanded to absolute URL does not break downstream validation
+      const longRelReturnTo = `/oauth/authorize?${authQuery}&pad=${'a'.repeat(2035 - `/oauth/authorize?${authQuery}&pad=`.length)}`;
+      expect(longRelReturnTo.length).toBeLessThanOrEqual(2048);
+      const longStart = await fetch(`${baseUrl}/auth/google/start?return_to=${encodeURIComponent(longRelReturnTo)}`, { headers: mcpHeaders, redirect: 'manual' });
+      expect(longStart.status).toBe(302);
+      expect(longStart.headers.get('location')).toMatch(/^https:\/\/accounts\.google\.com\//);
+
+      // MCP council_start emits canonical https://councilit.ai/?council=... while OAuth metadata stays on https://mcp.councilit.ai
+      const ownerToken = deriveHkdfKey('oauth-session-test-master-secret-999', 'councilit:owner-bootstrap:v1', 'base64url');
+      const mcpStart = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { ...mcpHeaders, 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${ownerToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'council_start', arguments: { title: 'Canonical URL Test', problem: 'Verify canonical War Room link.' } } }),
+      });
+      expect(mcpStart.status).toBe(200);
+      const mcpBody = (await mcpStart.json()) as { result: { content: Array<{ text: string }> } };
+      const parsedStart = JSON.parse(mcpBody.result.content[0].text) as { councilId: string; warRoomUrl: string };
+      expect(parsedStart.warRoomUrl).toBe(`https://councilit.ai/?council=${parsedStart.councilId}`);
+      const meta = (await (await fetch(`${baseUrl}/.well-known/oauth-authorization-server`, { headers: mcpHeaders })).json()) as { issuer: string };
+      expect(meta.issuer).toBe('https://mcp.councilit.ai');
     } finally {
       await hub.close();
+    }
+
+    // Fail closed: unlisted mcp.<root> never redirects to an unapproved root host
+    const unlistedHub = createHubApp({
+      masterSecret: 'oauth-session-test-master-secret-999',
+      publicBaseUrl: 'https://mcp.unlisted.example',
+      googleAuth: { clientId: 'cid', clientSecret: 'csec' },
+    });
+    await new Promise<void>((resolve) => unlistedHub.server.listen(0, '127.0.0.1', () => resolve()));
+    const unlistedUrl = `http://127.0.0.1:${(unlistedHub.server.address() as AddressInfo).port}`;
+    try {
+      expect(unlistedHub.auth.getWarRoomBaseUrl()).toBe('https://mcp.unlisted.example');
+      const startRes = await fetch(`${unlistedUrl}/auth/google/start`, {
+        headers: { 'X-Forwarded-Host': 'mcp.unlisted.example', 'X-Forwarded-Proto': 'https' },
+        redirect: 'manual',
+      });
+      expect(startRes.status).toBe(302);
+      expect(startRes.headers.get('location')).toMatch(/^https:\/\/accounts\.google\.com\//);
+    } finally {
+      await unlistedHub.close();
+    }
+
+    // Without shared sessionCookieDomain, an active host-only session on mcp.councilit.ai is not stranded by GET / redirect, while unauthenticated visitors still bounce
+    const hostOnlySecret = 'host-only-session-test-secret-999';
+    const hostOnlyHub = createHubApp({
+      masterSecret: hostOnlySecret,
+      publicBaseUrl: 'https://mcp.councilit.ai',
+      googleAuth: {
+        sessionSecret: hostOnlySecret,
+        userWorkspaces: { 'owner@example.com': ['personal'] },
+      },
+    });
+    await new Promise<void>((resolve) => hostOnlyHub.server.listen(0, '127.0.0.1', () => resolve()));
+    const hostOnlyUrl = `http://127.0.0.1:${(hostOnlyHub.server.address() as AddressInfo).port}`;
+    try {
+      const unauthRoot = await fetch(`${hostOnlyUrl}/?council=CI-308110`, { headers: mcpHeaders, redirect: 'manual' });
+      expect([unauthRoot.status, unauthRoot.headers.get('location')]).toEqual([302, 'https://councilit.ai/?council=CI-308110']);
+
+      await hostOnlyHub.store.saveUserSession({
+        id: 'sess_host_only_magic',
+        email: 'owner@example.com',
+        name: 'Owner',
+        picture: null,
+        allowedWorkspaces: ['personal'],
+        isAdmin: true,
+        authMethod: 'magic_link',
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        createdAt: new Date().toISOString(),
+      });
+      const sig = createHmac('sha256', hostOnlySecret).update('sess_host_only_magic').digest('base64url');
+      const authRoot = await fetch(`${hostOnlyUrl}/`, {
+        headers: { ...mcpHeaders, Cookie: `ci_session=sess_host_only_magic.${sig}` },
+        redirect: 'manual',
+      });
+      expect(authRoot.status).not.toBe(302);
+    } finally {
+      await hostOnlyHub.close();
     }
   });
 });
