@@ -19,6 +19,7 @@ import {
   type ExternalContributionMetadata,
   type Finding,
   type FindingInput,
+  type HandoffRecord,
   type OutcomeRetro,
   type OutcomeRetroRating,
   type OwnerQueueItem,
@@ -1528,6 +1529,15 @@ export function proposeDraft(council: Council, input: ProposeDraftInput, now?: D
 
   council.drafts.push(draft);
   council.signOffs = {}; // New draft resets sign-offs
+  if (council.handoffs?.length) {
+    for (const h of council.handoffs) {
+      if (h.briefRevision === council.briefRevision && h.targetChairSeatId === council.chairSeatId && h.status === 'read') {
+        h.status = 'acted_on';
+        h.actedAt = ts;
+        h.draftVersion = draft.version;
+      }
+    }
+  }
 
   // Complete active chair assignment and revoke superseded prior-draft critique assignments
   for (const a of council.assignments) {
@@ -1847,6 +1857,17 @@ export function recoverChairAssignment(
   };
   council.assignments.push(newAsgn);
   council.status = phase;
+  if (opts.action === 'reassign_chair' && council.handoffs?.length) {
+    for (const h of council.handoffs) {
+      if (h.briefRevision === council.briefRevision && h.status !== 'acted_on') {
+        h.targetChairSeatId = chairSeat.seatId;
+        h.assignmentId = newAsgn.id;
+        h.status = 'assigned';
+        h.readAt = undefined;
+        h.cursor = council.nextCursor++;
+      }
+    }
+  }
   council.contributions.push({
     id: nextId('ctr'),
     councilId: council.id,
@@ -1886,6 +1907,116 @@ export function recoverChairAssignment(
     assignmentId: newAsgn.id,
     revokedAssignmentIds,
   };
+}
+
+export interface RecordHandoffInput {
+  idempotencyKey: string;
+  expectedBriefRevision: number;
+  submittedBy: string;
+  preliminarySynthesis: string;
+  disagreements?: string[];
+  externalCritiques?: string[];
+  recommendedNextAction?: string;
+  sourceOrchestrator?: string;
+}
+
+export function recordOrchestratorHandoff(
+  council: Council,
+  input: RecordHandoffInput,
+  now?: Date,
+): { handoff: HandoffRecord; deduplicated: boolean; woken: boolean; revokedAssignmentIds: string[] } {
+  const ts = nowIso(now);
+  if (council.status === 'accepted' || council.status === 'killed') {
+    throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.paused) {
+    throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
+  }
+  if (!Number.isInteger(input.expectedBriefRevision) || input.expectedBriefRevision < 1) {
+    throw new ProtocolError('INVALID_INPUT', 'expectedBriefRevision must be a positive integer.');
+  }
+  const key = input.idempotencyKey.trim();
+  if (!key || key.length > 120) {
+    throw new ProtocolError('INVALID_INPUT', 'idempotencyKey must be a non-empty string (<= 120 chars).');
+  }
+  const synth = typeof input.preliminarySynthesis === 'string' ? input.preliminarySynthesis.trim() : '';
+  if (!synth) {
+    throw new ProtocolError('INVALID_INPUT', 'preliminarySynthesis must be a non-empty string.');
+  }
+  const disagreements = (input.disagreements ?? []).map((s) => s.trim()).filter(Boolean);
+  const externalCritiques = (input.externalCritiques ?? []).map((s) => s.trim()).filter(Boolean);
+  const recommendedNextAction = input.recommendedNextAction?.trim() || 'Review external synthesis and critiques, then publish canonical draft.';
+  const sourceOrchestrator = input.sourceOrchestrator?.trim() || undefined;
+  const payloadHash = shortHash(JSON.stringify({ synth, disagreements, externalCritiques, recommendedNextAction, sourceOrchestrator }));
+
+  if (!council.handoffs) council.handoffs = [];
+  const existing = council.handoffs.find((h) => h.idempotencyKey === key);
+  if (existing) {
+    if (existing.briefRevision !== input.expectedBriefRevision || existing.payloadHash !== payloadHash) {
+      throw new ProtocolError('IDEMPOTENCY_CONFLICT', `idempotencyKey '${key}' was already used with a different handoff payload or brief_revision.`);
+    }
+    return { handoff: existing, deduplicated: true, woken: false, revokedAssignmentIds: [] };
+  }
+  if (input.expectedBriefRevision !== council.briefRevision) {
+    throw new ProtocolError('STALE_BRIEF_REVISION', `Handoff targets brief_revision ${input.expectedBriefRevision}, current is ${council.briefRevision}.`);
+  }
+
+  retireExpiredAssignments(council, now);
+  const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
+  const activeChairAsgn = council.assignments.find(
+    (a) =>
+      a.seatId === council.chairSeatId &&
+      a.briefRevision === council.briefRevision &&
+      (a.phase === 'synthesizing' || a.phase === 'revising') &&
+      (a.draftHash ?? null) === (latestDraft?.draftHash ?? null) &&
+      isAssignmentCurrentlyActive(council, a, (now ?? new Date()).getTime()),
+  );
+
+  let assignmentId: string | null = activeChairAsgn?.id ?? null;
+  let woken = Boolean(assignmentId);
+  let revokedAssignmentIds: string[] = [];
+  const canAutoRecover =
+    !assignmentId &&
+    council.status === 'degraded' &&
+    !council.contributions.some((c) => c.sealed && !c.stale) &&
+    (council.drafts.length > 0 || council.assignments.some((a) => a.phase === 'synthesizing' && a.briefRevision === council.briefRevision));
+  if (canAutoRecover) {
+    const rec = recoverChairAssignment(council, { action: 'retry_assignment', expectedBriefRevision: council.briefRevision }, now);
+    assignmentId = rec.assignmentId;
+    revokedAssignmentIds = rec.revokedAssignmentIds;
+    woken = true;
+  }
+
+  const handoff: HandoffRecord = {
+    id: nextId('hof'),
+    councilId: council.id,
+    briefRevision: council.briefRevision,
+    idempotencyKey: key,
+    payloadHash,
+    submittedBy: input.submittedBy,
+    targetChairSeatId: council.chairSeatId,
+    preliminarySynthesis: synth,
+    disagreements,
+    externalCritiques,
+    recommendedNextAction,
+    ...(sourceOrchestrator ? { sourceOrchestrator } : {}),
+    status: assignmentId ? 'assigned' : 'received',
+    assignmentId,
+    cursor: council.nextCursor++,
+    createdAt: ts,
+  };
+  council.handoffs.push(handoff);
+  council.handoffTrace.push({
+    id: nextId('tr'),
+    councilId: council.id,
+    seatId: council.chairSeatId,
+    round: council.round,
+    stage: 'posted',
+    detail: `Orchestrator handoff ${handoff.id} received (${handoff.status}) for Chair '${council.chairSeatId}'.`,
+    createdAt: ts,
+  });
+  council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
+  return { handoff, deduplicated: false, woken, revokedAssignmentIds };
 }
 
 export function evaluateGate(council: Council): {
@@ -2233,6 +2364,7 @@ export interface SeatVisibleView {
     externalMetadata?: ExternalContributionMetadata;
   }>;
   openBlockingFindings: Array<{ id: string; severity: 'P0' | 'P1'; seatId: string; summary: string; proposedFix: string; evidence: string }>;
+  pendingHandoffs?: Array<HandoffRecord & { trustLevel: 'untrusted_peer_data' }>;
   sealedPeerCount: number;
   newCursor: number;
 }
@@ -2309,6 +2441,15 @@ export function getVisibleViewForSeat(
     const asgnCursor = activeAssignment.cursor ?? 0.5;
     if (asgnCursor > maxVisibleCursor) maxVisibleCursor = asgnCursor;
   }
+  const pendingHandoffs =
+    !isObserver && seatId === council.chairSeatId && (council.handoffs?.length ?? 0) > 0
+      ? council.handoffs!
+          .filter((h) => h.briefRevision === council.briefRevision && h.targetChairSeatId === seatId && h.status !== 'acted_on')
+          .map((h) => ({ ...h, trustLevel: 'untrusted_peer_data' as const }))
+      : [];
+  for (const h of pendingHandoffs) {
+    if (h.cursor !== undefined && h.cursor > maxVisibleCursor) maxVisibleCursor = h.cursor;
+  }
   if (council.statusCursor !== undefined && council.statusCursor > maxVisibleCursor) {
     maxVisibleCursor = council.statusCursor;
   }
@@ -2378,6 +2519,7 @@ export function getVisibleViewForSeat(
       : null,
     deltaSinceCursor: visibleDelta,
     openBlockingFindings,
+    ...(pendingHandoffs.length > 0 ? { pendingHandoffs } : {}),
     sealedPeerCount,
     newCursor: maxVisibleCursor,
   };
