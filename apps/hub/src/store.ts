@@ -215,6 +215,7 @@ export interface CouncilStore {
     workspace: WorkspaceRecord,
     grantToOwner?: { email: string; displayName: string; fallbackWorkspaces: WorkspaceId[] },
   ): Promise<boolean>;
+  deleteEmptyWorkspace(id: WorkspaceId): Promise<'deleted' | 'not_found' | 'not_empty'>;
   createCouncilIfAbsent(
     council: Council,
     eventType?: string,
@@ -391,6 +392,25 @@ export class MemoryCouncilStore implements CouncilStore {
     }
     this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
     return true;
+  }
+  async deleteEmptyWorkspace(id: WorkspaceId): Promise<'deleted' | 'not_found' | 'not_empty'> {
+    if (id === 'personal') return 'not_empty';
+    if (!this.workspaces.has(id)) return 'not_found';
+    if (this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return 'not_empty';
+    for (const c of this.councils.values()) if (c.workspaceId === id) return 'not_empty';
+    for (const p of this.projects.values()) if (p.workspaceId === id) return 'not_empty';
+    for (const u of this.userAccess.values()) if (u.allowedWorkspaces.includes(id)) return 'not_empty';
+    for (const s of this.userSessions.values()) if (s.allowedWorkspaces.includes(id)) return 'not_empty';
+    for (const t of this.tokens.values()) if (t.workspaceId === id) return 'not_empty';
+    for (const o of this.oauthCodes.values()) if (o.workspaceId === id) return 'not_empty';
+    for (const s of this.subscriptions.values()) if (s.workspaceId === id) return 'not_empty';
+    for (const r of this.runnerTokens.values()) if (r.workspaceId === id) return 'not_empty';
+    for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return 'not_empty';
+    for (const s of this.shareLinks.values()) if (s.workspaceId === id) return 'not_empty';
+    for (const e of this.emailIntakeJobs.values()) if (e.workspaceId === id) return 'not_empty';
+    for (const p of this.pushSubscriptions.values()) if (p.workspaceId === id) return 'not_empty';
+    this.workspaces.delete(id);
+    return 'deleted';
   }
 
   private assertValidProjectRef(council: Council): void {
@@ -1836,6 +1856,41 @@ export class PostgresCouncilStore implements CouncilStore {
         );
       }
       return true;
+    });
+  }
+  async deleteEmptyWorkspace(id: WorkspaceId): Promise<'deleted' | 'not_found' | 'not_empty'> {
+    if (id === 'personal') return 'not_empty';
+    return this.runAccessTx(async (c) => {
+      await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
+      const exists = await c.query('SELECT drive_folder_id, google_account FROM workspaces WHERE id = $1 FOR UPDATE', [id]);
+      if ((exists.rowCount ?? 0) === 0) return 'not_found';
+      const wsRow = exists.rows[0] as { drive_folder_id?: unknown; google_account?: unknown };
+      if ((typeof wsRow.drive_folder_id === 'string' && wsRow.drive_folder_id.trim()) || (typeof wsRow.google_account === 'string' && wsRow.google_account.trim())) {
+        return 'not_empty';
+      }
+      const checks = [
+        c.query('SELECT 1 FROM councils WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM projects WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM council_files WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM seat_runs WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM seat_tokens WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM oauth_codes WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM sep3415_subscriptions WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM runner_pairing_codes WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM runner_tokens WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM workspace_settings WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM share_links WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM workspace_google_docs_auth WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM email_intake_jobs WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM push_subscriptions WHERE workspace_id = $1 LIMIT 1', [id]),
+        c.query('SELECT 1 FROM user_workspace_access WHERE $1 = ANY(allowed_workspaces) LIMIT 1', [id]),
+        c.query('SELECT 1 FROM user_sessions WHERE $1 = ANY(allowed_workspaces) LIMIT 1', [id]),
+      ];
+      for (const r of await Promise.all(checks)) {
+        if ((r.rowCount ?? 0) > 0) return 'not_empty';
+      }
+      const del = await c.query('DELETE FROM workspaces WHERE id = $1', [id]);
+      return (del.rowCount ?? 0) > 0 ? 'deleted' : 'not_found';
     });
   }
   async getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null> {

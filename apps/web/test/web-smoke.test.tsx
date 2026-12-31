@@ -208,6 +208,8 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     const hosted = buildSeats('hosted_cloud', { hostedProviders: { anthropic: false, openai: true, google: true } });
     expect(hosted.seats[0]?.vendor).toBe('openai');
     expect(hosted.seats.map((s) => s.seatId)).toEqual(['hub-chair', 'cloud-openai', 'cloud-gemini']);
+    const runner = buildSeats('local_runner', { runnerChairChoice: 'claude-code' });
+    expect(runner).toMatchObject({ chairSeatId: 'claude-chair', allowPaidCloudSeats: false, budgetCapUsd: 0 });
   });
 
   it('renders actionable Chair blocker banner with recovery buttons in DecisionCanvas', () => {

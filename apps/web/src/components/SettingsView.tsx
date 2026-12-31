@@ -269,7 +269,7 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
       <section className="card" style={COL}>
         <div style={ROW}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <Cpu size={16} style={{ color: 'var(--muted)' }} /><h2 style={H2}>Mac Studio / Local Runner &amp; 6-Digit Device Pairing</h2>
+            <Cpu size={16} style={{ color: 'var(--muted)' }} /><h2 style={H2}>Local Runner &amp; 6-Digit Device Pairing</h2>
             <span className={`pill ${runner.online ? 'pill-ok' : 'pill-warn'}`}>{runner.online ? 'Online' : 'Offline'}</span>
           </div>
           {data.canManage && (

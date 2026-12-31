@@ -21,7 +21,7 @@ import {
   validateLocalOllamaSlug,
   type CapabilitiesInfo,
   type HostedProviderSource,
-  type MacChairChoice,
+  type RunnerChairChoice,
   type SeatPreset,
   type StarterTemplate,
 } from './composerConfig';
@@ -140,10 +140,10 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   const defaultPreset: SeatPreset =
     workspace === 'personal'
       ? isRunnerOnline
-        ? 'mac_studio'
+        ? 'local_runner'
         : hostedAvailable
           ? 'hosted_cloud'
-          : 'mac_studio'
+          : 'local_runner'
       : hostedAvailable
         ? 'hosted_cloud'
         : 'mcp_connected';
@@ -161,7 +161,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     pickDefaultOllamaModels(discoveredOllamaModels),
   );
   const [customOllamaInput, setCustomOllamaInput] = useState('');
-  const [macChairChoice, setMacChairChoice] = useState<MacChairChoice>('devin-council-bot');
+  const [runnerChairChoice, setRunnerChairChoice] = useState<RunnerChairChoice>('devin-council-bot');
   const [ollamaChairModel, setOllamaChairModel] = useState<string>('');
   const ollamaTouchedRef = useRef(false);
   const [sensitiveMatches, setSensitiveMatches] = useState<Array<{ kind: string; label: string; preview: string; field: string }>>([]);
@@ -197,15 +197,15 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
       .map(getOllamaFamily)
       .filter(isConcreteOllamaFamily),
   );
-  const effectiveMacOllamaChairModel = ollamaChairModel && discoveredOllamaModels.includes(ollamaChairModel) ? ollamaChairModel : (discoveredOllamaModels[0] ?? '');
-  const macChairUnavailableReason =
-    macChairChoice === 'ollama-chair' && !effectiveMacOllamaChairModel
+  const effectiveRunnerOllamaChairModel = ollamaChairModel && discoveredOllamaModels.includes(ollamaChairModel) ? ollamaChairModel : (discoveredOllamaModels[0] ?? '');
+  const runnerChairUnavailableReason =
+    runnerChairChoice === 'ollama-chair' && !effectiveRunnerOllamaChairModel
       ? 'Selected Local Ollama Chair is unavailable (no local Ollama models detected). Start Ollama on your runner or pick another Chair.'
-      : macChairChoice === 'claude-code' && runnerCaps?.claude === false
+      : runnerChairChoice === 'claude-code' && runnerCaps?.claude === false
         ? 'Local Claude Code CLI is not detected on your online runner. Pick another Chair or install claude.'
-        : macChairChoice === 'antigravity' && runnerCaps?.agy === false
+        : runnerChairChoice === 'antigravity' && runnerCaps?.agy === false
           ? 'Local Antigravity CLI is not detected on your online runner. Pick another Chair or install agy.'
-          : macChairChoice === 'codex' && runnerCaps?.codex === false
+          : runnerChairChoice === 'codex' && runnerCaps?.codex === false
             ? 'Local Codex CLI is not detected on your online runner. Pick another Chair or install codex.'
             : null;
   const selectedProject = projects.find((p) => p.id === projectId) ?? null;
@@ -444,8 +444,8 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
       setErrorMsg('Hosted Cloud providers are not configured on this Hub yet.');
       return;
     }
-    if (preset === 'mac_studio' && macChairUnavailableReason) {
-      setErrorMsg(macChairUnavailableReason);
+    if (preset === 'local_runner' && runnerChairUnavailableReason) {
+      setErrorMsg(runnerChairUnavailableReason);
       return;
     }
     if (preset === 'offline_ollama') {
@@ -479,9 +479,9 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
       const cfg = buildSeats(preset, {
         hostedProviders: capabilities?.hostedProviders,
         effectiveHostedModels: capabilities?.effectiveHostedModels,
-        macChairChoice,
+        runnerChairChoice,
         ollamaModels: effectiveOllamaModels,
-        ollamaChairModel: preset === 'offline_ollama' ? effectiveOfflineChairModel : effectiveMacOllamaChairModel,
+        ollamaChairModel: preset === 'offline_ollama' ? effectiveOfflineChairModel : effectiveRunnerOllamaChairModel,
       });
       const constraints = cText.split('\n').map((l) => l.trim()).filter(Boolean);
       await onCreate({
@@ -551,7 +551,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
       <form className="composer-box" onSubmit={handleSubmit}>
         <input
           className="composer-title-input"
-          placeholder="Decision title (e.g. Dual-arm tabletop robot under $12k)"
+          placeholder="Decision title (e.g. Should we buy or lease our next car?)"
           value={title}
           onChange={(e) => { setTitle(e.target.value); invalidateScan(); }}
         />
@@ -683,7 +683,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
               <option value="hosted_cloud" disabled={!hostedAvailable}>
                 {hostedAvailable ? `Fast Cloud API (${hostedCount} Vendors · $10 cap)` : 'Fast Cloud API (unconfigured)'}
               </option>
-              <option value="mac_studio">Free Mac Studio CLIs (Subscriptions · $0)</option>
+              <option value="local_runner">Local Runner CLIs (Subscriptions · $0)</option>
               <option value="offline_ollama">
                 {discoveredOllamaModels.length > 0
                   ? `Local Ollama ($0 · zero cloud LLM APIs · ${discoveredOllamaModels.length} models)`
@@ -883,37 +883,37 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
 
         {showAdvanced && (
           <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {preset === 'mac_studio' && (
+            {preset === 'local_runner' && (
               <>
                 <label className="field-label" style={{ marginBottom: 0 }}>
                   Chair / Orchestrator
-                  <select className="select" aria-label="Chair / Orchestrator" value={macChairChoice} onChange={(e) => setMacChairChoice(e.target.value as MacChairChoice)}>
+                  <select className="select" aria-label="Chair / Orchestrator" value={runnerChairChoice} onChange={(e) => setRunnerChairChoice(e.target.value as RunnerChairChoice)}>
                     <option value="devin-council-bot">Devin Orchestrator Bot (default)</option>
-                    <option value="claude-code" disabled={runnerCaps?.claude === false && macChairChoice !== 'claude-code'}>
+                    <option value="claude-code" disabled={runnerCaps?.claude === false && runnerChairChoice !== 'claude-code'}>
                       Local Claude Code CLI (Runner){runnerCaps?.claude === false ? ' · not detected' : ''}
                     </option>
-                    <option value="antigravity" disabled={runnerCaps?.agy === false && macChairChoice !== 'antigravity'}>
+                    <option value="antigravity" disabled={runnerCaps?.agy === false && runnerChairChoice !== 'antigravity'}>
                       Local Antigravity CLI (Runner){runnerCaps?.agy === false ? ' · not detected' : ''}
                     </option>
-                    <option value="codex" disabled={runnerCaps?.codex === false && macChairChoice !== 'codex'}>
+                    <option value="codex" disabled={runnerCaps?.codex === false && runnerChairChoice !== 'codex'}>
                       Local Codex CLI (Runner){runnerCaps?.codex === false ? ' · not detected' : ''}
                     </option>
-                    {(discoveredOllamaModels.length > 0 || macChairChoice === 'ollama-chair') && (
+                    {(discoveredOllamaModels.length > 0 || runnerChairChoice === 'ollama-chair') && (
                       <option value="ollama-chair">
                         Local Ollama Chair (Runner){discoveredOllamaModels.length === 0 ? ' · unavailable' : ''}
                       </option>
                     )}
                   </select>
                 </label>
-                {macChairChoice === 'ollama-chair' && discoveredOllamaModels.length > 0 && (
+                {runnerChairChoice === 'ollama-chair' && discoveredOllamaModels.length > 0 && (
                   <label className="field-label" style={{ marginBottom: 0 }}>
                     Local Ollama Chair Model
-                    <select className="select" aria-label="Local Ollama Chair Model" value={effectiveMacOllamaChairModel} onChange={(e) => setOllamaChairModel(e.target.value)}>
+                    <select className="select" aria-label="Local Ollama Chair Model" value={effectiveRunnerOllamaChairModel} onChange={(e) => setOllamaChairModel(e.target.value)}>
                       {discoveredOllamaModels.map((m) => <option key={m} value={m}>{m}</option>)}
                     </select>
                   </label>
                 )}
-                {macChairUnavailableReason && <div style={{ fontSize: 11.5, color: 'var(--warn)' }}>{macChairUnavailableReason}</div>}
+                {runnerChairUnavailableReason && <div style={{ fontSize: 11.5, color: 'var(--warn)' }}>{runnerChairUnavailableReason}</div>}
               </>
             )}
             {preset === 'offline_ollama' && (

@@ -553,7 +553,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     isMagicLinkEnabled: magicAuth.isEnabled,
     getHostedProviders: () => cloudSeats.getConfiguredProviders(),
   });
-  mountAdminRoutes(app, { auth, store, requireWarRoomUser });
+  mountAdminRoutes(app, { auth, store, requireWarRoomUser, isRunnerOnline: (ws) => runnerBroker.isOnline(ws) });
   mountGoogleDocsRoutes(app, {
     auth, store, sessionSecret: secrets.sessionSecret, sessionVerifySecrets: [...secrets.sessionVerifySecrets, ...(options.googleAuth?.sessionVerifySecrets ?? [])],
     ...gdocsOpts, fetchImpl: options.googleDocsFetchImpl ?? options.googleAuth?.fetchImpl, requireWarRoomUser, resolveAllowedWorkspace, mutateAuthorizedCouncilCas,

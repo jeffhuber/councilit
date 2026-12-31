@@ -17,8 +17,8 @@ export interface CapabilitiesInfo {
   };
 }
 
-export type SeatPreset = 'hosted_cloud' | 'mac_studio' | 'offline_ollama' | 'mcp_connected';
-export type MacChairChoice = 'devin-council-bot' | 'claude-code' | 'antigravity' | 'codex' | 'ollama-chair';
+export type SeatPreset = 'hosted_cloud' | 'local_runner' | 'offline_ollama' | 'mcp_connected';
+export type RunnerChairChoice = 'devin-council-bot' | 'claude-code' | 'antigravity' | 'codex' | 'ollama-chair';
 
 const SAFE_OLLAMA_MODEL_RE = /^[a-zA-Z0-9._:-]{1,120}$/;
 const CLOUD_OLLAMA_TAG_RE = /(?:^|[:/._-])cloud(?:$|[:/._-])/i;
@@ -120,7 +120,7 @@ export const STARTER_TEMPLATES: StarterTemplate[] = [
 export interface BuildSeatsOptions {
   hostedProviders?: CapabilitiesInfo['hostedProviders'];
   effectiveHostedModels?: CapabilitiesInfo['effectiveHostedModels'];
-  macChairChoice?: MacChairChoice;
+  runnerChairChoice?: RunnerChairChoice;
   ollamaModels?: string[];
   ollamaChairModel?: string;
 }
@@ -134,7 +134,7 @@ export function buildSeats(
   allowPaidCloudSeats: boolean;
   budgetCapUsd: number;
 } {
-  const { hostedProviders, effectiveHostedModels, macChairChoice = 'devin-council-bot', ollamaModels = [], ollamaChairModel } = options;
+  const { hostedProviders, effectiveHostedModels, runnerChairChoice = 'devin-council-bot', ollamaModels = [], ollamaChairModel } = options;
   if (preset === 'hosted_cloud') {
     const models = {
       anthropic: effectiveHostedModels?.anthropic || 'vendor-managed',
@@ -169,15 +169,15 @@ export function buildSeats(
       ],
     };
   }
-  if (preset === 'mac_studio') {
+  if (preset === 'local_runner') {
     let chairSeat: SeatConfig;
-    if (macChairChoice === 'claude-code') {
+    if (runnerChairChoice === 'claude-code') {
       chairSeat = { seatId: 'claude-chair', displayName: 'Claude Code (Chair)', vendor: 'anthropic', modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 600 };
-    } else if (macChairChoice === 'antigravity') {
+    } else if (runnerChairChoice === 'antigravity') {
       chairSeat = { seatId: 'antigravity-chair', displayName: 'Antigravity CLI (Chair)', vendor: 'google', modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 600 };
-    } else if (macChairChoice === 'codex') {
+    } else if (runnerChairChoice === 'codex') {
       chairSeat = { seatId: 'codex-chair', displayName: 'Codex CLI (Chair)', vendor: 'openai', modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 600 };
-    } else if (macChairChoice === 'ollama-chair') {
+    } else if (runnerChairChoice === 'ollama-chair') {
       if (!ollamaChairModel || validateLocalOllamaSlug(ollamaChairModel)) {
         throw new Error('Selected Local Ollama Chair is unavailable. Start Ollama on your runner or pick another Chair.');
       }

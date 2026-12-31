@@ -140,7 +140,7 @@ export class WakeDispatcher {
         if (isChairSeat && !activeAsgn) {
           result = {
             seatId: seat.seatId,
-            channel: 'mac_studio_runner',
+            channel: 'local_runner',
             ok: false,
             detail: `No active matching assignment for Chair seat '${seat.seatId}' in phase '${council.status}'`,
           };
@@ -179,7 +179,7 @@ export class WakeDispatcher {
           }
           result = {
             seatId: seat.seatId,
-            channel: 'mac_studio_runner',
+            channel: 'local_runner',
             ok: sent,
             detail: sent ? 'Dispatched over outbound WS' : `Runner offline for workspace '${council.workspaceId}'`,
           };
