@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -143,8 +143,17 @@ export interface OAuthCodeRecord {
 }
 
 export type CookieSessionAuthMethod = 'google' | 'magic_link' | 'bootstrap';
-export interface MagicLinkTokenRecord { tokenHash: string; email: string; purpose: 'login'; expiresAt: string; createdAt: string; }
+export interface MagicLinkTokenRecord { tokenHash: string; email: string; purpose: 'login'; inviteCodeHash?: string | null; expiresAt: string; createdAt: string; }
 export interface HubBootstrapStateRecord { ownerEmail: string; ownerName: string; bootstrappedAt: string; }
+export interface BetaInviteRecord {
+  id: string; codeHash: string; label: string; maxUses: number; usedCount: number;
+  maxCouncils: number; creditCapUsd: number; perCouncilCapUsd: number;
+  createdBy: string; expiresAt: string | null; revokedAt: string | null; createdAt: string;
+}
+export interface ProvisionUserInput {
+  email: string; displayName: string; inviteCodeHash?: string | null; allowOpenBeta?: boolean;
+  defaultQuota: { maxCouncils: number; creditCapUsd: number; perCouncilCapUsd: number };
+}
 export interface UserQuotaRecord {
   email: string; workspaceId: WorkspaceId | null; inviteId: string | null;
   maxCouncils: number; creditCapUsd: number; perCouncilCapUsd: number;
@@ -276,6 +285,11 @@ export interface CouncilStore {
   completeBootstrapOnce(input: { ownerEmail: string; ownerName: string }): Promise<HubBootstrapStateRecord | null>;
   saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void>;
   consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null>;
+  createBetaInvite(record: BetaInviteRecord): Promise<void>;
+  listBetaInvites(): Promise<BetaInviteRecord[]>;
+  revokeBetaInvite(id: string): Promise<boolean>;
+  findActiveBetaInviteByCodeHash(codeHash: string): Promise<BetaInviteRecord | null>;
+  provisionInvitedOrOpenUser(input: ProvisionUserInput): Promise<UserAccessRecord | null>;
   saveSubscription(sub: Sep3415Subscription): Promise<void>;
   listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]>;
   deleteSubscription(
@@ -358,6 +372,7 @@ export class MemoryCouncilStore implements CouncilStore {
   private workspaceGoogleAccounts = new Map<WorkspaceId, string | null>();
   private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
   private magicLinkTokens = new Map<string, MagicLinkTokenRecord>();
+  private betaInvites = new Map<string, BetaInviteRecord>();
   private userQuotas = new Map<string, UserQuotaRecord>();
   private hostedSpendEvents = new Map<string, { id: string; workspaceId: WorkspaceId; councilId: string; costUsd: number; status: 'reserved' | 'settled'; atMs: number }>();
   private pushSubscriptions = new Map<string, PushSubscriptionRecord>();
@@ -733,13 +748,73 @@ export class MemoryCouncilStore implements CouncilStore {
   async saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void> {
     const now = Date.now();
     for (const [k, v] of this.magicLinkTokens.entries()) if (Date.parse(v.expiresAt) <= now) this.magicLinkTokens.delete(k);
-    this.magicLinkTokens.set(record.tokenHash, { ...record });
+    this.magicLinkTokens.set(record.tokenHash, { ...record, inviteCodeHash: record.inviteCodeHash ?? null });
   }
   async consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null> {
     const e = this.magicLinkTokens.get(tokenHash);
     if (!e) return null;
     this.magicLinkTokens.delete(tokenHash);
     return Date.parse(e.expiresAt) <= Date.now() ? null : { ...e };
+  }
+  async createBetaInvite(record: BetaInviteRecord): Promise<void> { this.betaInvites.set(record.id, { ...record }); }
+  async listBetaInvites(): Promise<BetaInviteRecord[]> {
+    return [...this.betaInvites.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((i) => ({ ...i }));
+  }
+  async revokeBetaInvite(id: string): Promise<boolean> {
+    const inv = this.betaInvites.get(id);
+    if (!inv || inv.revokedAt) return false;
+    inv.revokedAt = new Date().toISOString();
+    return true;
+  }
+  async findActiveBetaInviteByCodeHash(codeHash: string): Promise<BetaInviteRecord | null> {
+    const now = Date.now();
+    for (const inv of this.betaInvites.values()) {
+      if (inv.codeHash !== codeHash) continue;
+      if (inv.revokedAt || inv.usedCount >= inv.maxUses) return null;
+      if (inv.expiresAt && (!Number.isFinite(Date.parse(inv.expiresAt)) || Date.parse(inv.expiresAt) <= now)) return null;
+      return { ...inv };
+    }
+    return null;
+  }
+  async provisionInvitedOrOpenUser(input: ProvisionUserInput): Promise<UserAccessRecord | null> {
+    const email = input.email.trim().toLowerCase();
+    if (!email) return null;
+    const existing = this.userAccess.get(email);
+    if (existing) {
+      return existing.allowedWorkspaces.length > 0
+        ? { ...existing, allowedWorkspaces: [...existing.allowedWorkspaces], finalizeWorkspaces: normalizeFinalizeSubset(existing.finalizeWorkspaces, existing.allowedWorkspaces) }
+        : null;
+    }
+    // Fail closed if this email was previously provisioned and subsequently revoked.
+    if (this.userQuotas.has(email)) return null;
+    let inviteId: string | null = null;
+    let quotaCfg = input.defaultQuota;
+    const nowMs = Date.now();
+    const activeInv = input.inviteCodeHash
+      ? [...this.betaInvites.values()].find((i) => i.codeHash === input.inviteCodeHash && !i.revokedAt && i.usedCount < i.maxUses && (!i.expiresAt || Date.parse(i.expiresAt) > nowMs))
+      : undefined;
+    if (activeInv) {
+      activeInv.usedCount += 1;
+      inviteId = activeInv.id;
+      quotaCfg = { maxCouncils: activeInv.maxCouncils, creditCapUsd: activeInv.creditCapUsd, perCouncilCapUsd: activeInv.perCouncilCapUsd };
+    } else if (!input.allowOpenBeta) {
+      return null;
+    }
+    let wsId: WorkspaceId = `u_${randomBytes(6).toString('hex')}`;
+    for (let i = 0; i < 5 && this.hasWorkspaceInUse(wsId); i += 1) wsId = `u_${randomBytes(6).toString('hex')}`;
+    if (this.hasWorkspaceInUse(wsId)) return null;
+    const now = new Date().toISOString();
+    this.workspaces.set(wsId, 'Personal');
+    const access: UserAccessRecord = {
+      email, displayName: input.displayName.trim().slice(0, 120),
+      allowedWorkspaces: [wsId], finalizeWorkspaces: [wsId], isAdmin: false, createdAt: now, updatedAt: now,
+    };
+    this.userAccess.set(email, access);
+    this.userQuotas.set(email, {
+      email, workspaceId: wsId, inviteId, maxCouncils: quotaCfg.maxCouncils, creditCapUsd: quotaCfg.creditCapUsd,
+      perCouncilCapUsd: quotaCfg.perCouncilCapUsd, councilsUsed: 0, spendUsd: 0, createdAt: now, updatedAt: now,
+    });
+    return { ...access, allowedWorkspaces: [...access.allowedWorkspaces], finalizeWorkspaces: [...(access.finalizeWorkspaces ?? [])] };
   }
 
   async saveSubscription(sub: Sep3415Subscription): Promise<void> {
@@ -1692,13 +1767,108 @@ export class PostgresCouncilStore implements CouncilStore {
   }
   async saveMagicLinkToken(r: MagicLinkTokenRecord): Promise<void> {
     await this.pool.query('DELETE FROM magic_link_tokens WHERE expires_at <= NOW()');
-    await this.pool.query('INSERT INTO magic_link_tokens (token_hash, email, purpose, expires_at, created_at) VALUES ($1,$2,$3,$4,$5)', [r.tokenHash, r.email, r.purpose, r.expiresAt, r.createdAt]);
+    await this.pool.query(
+      'INSERT INTO magic_link_tokens (token_hash, email, purpose, invite_code_hash, expires_at, created_at) VALUES ($1,$2,$3,$4,$5,$6)',
+      [r.tokenHash, r.email, r.purpose, r.inviteCodeHash ?? null, r.expiresAt, r.createdAt],
+    );
   }
   async consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null> {
-    const res = await this.pool.query('DELETE FROM magic_link_tokens WHERE token_hash = $1 AND expires_at > NOW() RETURNING token_hash, email, purpose, expires_at, created_at', [tokenHash]);
+    const res = await this.pool.query(
+      'DELETE FROM magic_link_tokens WHERE token_hash = $1 AND expires_at > NOW() RETURNING token_hash, email, purpose, invite_code_hash, expires_at, created_at',
+      [tokenHash],
+    );
     if (!res.rowCount) return null;
     const r = res.rows[0] as Record<string, unknown>, iso = (v: unknown) => (v instanceof Date ? v.toISOString() : String(v));
-    return { tokenHash: String(r.token_hash), email: String(r.email), purpose: 'login', expiresAt: iso(r.expires_at), createdAt: iso(r.created_at) };
+    return {
+      tokenHash: String(r.token_hash), email: String(r.email), purpose: 'login',
+      inviteCodeHash: typeof r.invite_code_hash === 'string' && r.invite_code_hash ? r.invite_code_hash : null,
+      expiresAt: iso(r.expires_at), createdAt: iso(r.created_at),
+    };
+  }
+  private mapBetaInviteRow(r: Record<string, unknown>): BetaInviteRecord {
+    const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
+    return {
+      id: String(r.id), codeHash: String(r.code_hash), label: String(r.label ?? ''),
+      maxUses: Number(r.max_uses ?? 1), usedCount: Number(r.used_count ?? 0),
+      maxCouncils: Number(r.max_councils ?? 20), creditCapUsd: Number(r.credit_cap_usd ?? 20),
+      perCouncilCapUsd: Number(r.per_council_cap_usd ?? 2), createdBy: String(r.created_by ?? ''),
+      expiresAt: iso(r.expires_at), revokedAt: iso(r.revoked_at), createdAt: iso(r.created_at) ?? new Date().toISOString(),
+    };
+  }
+  async createBetaInvite(r: BetaInviteRecord): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO beta_invites (id, code_hash, label, max_uses, used_count, max_councils, credit_cap_usd, per_council_cap_usd, created_by, expires_at, revoked_at, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [r.id, r.codeHash, r.label, r.maxUses, r.usedCount, r.maxCouncils, r.creditCapUsd, r.perCouncilCapUsd, r.createdBy, r.expiresAt, r.revokedAt, r.createdAt],
+    );
+  }
+  async listBetaInvites(): Promise<BetaInviteRecord[]> {
+    const res = await this.pool.query('SELECT * FROM beta_invites ORDER BY created_at DESC');
+    return res.rows.map((r) => this.mapBetaInviteRow(r as Record<string, unknown>));
+  }
+  async revokeBetaInvite(id: string): Promise<boolean> {
+    const res = await this.pool.query('UPDATE beta_invites SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL', [id]);
+    return (res.rowCount ?? 0) > 0;
+  }
+  async findActiveBetaInviteByCodeHash(codeHash: string): Promise<BetaInviteRecord | null> {
+    const res = await this.pool.query(
+      `SELECT * FROM beta_invites WHERE code_hash = $1 AND revoked_at IS NULL AND used_count < max_uses AND (expires_at IS NULL OR expires_at > NOW()) LIMIT 1`,
+      [codeHash],
+    );
+    return res.rowCount ? this.mapBetaInviteRow(res.rows[0] as Record<string, unknown>) : null;
+  }
+  async provisionInvitedOrOpenUser(input: ProvisionUserInput): Promise<UserAccessRecord | null> {
+    const norm = input.email.trim().toLowerCase();
+    if (!norm) return null;
+    return this.runAccessTx(async (c) => {
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [norm]);
+      const cur = await c.query(
+        'SELECT email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at FROM user_workspace_access WHERE email = $1 FOR UPDATE',
+        [norm],
+      );
+      if (cur.rowCount) {
+        const rec = this.mapUserAccessRow(cur.rows[0] as Record<string, unknown>);
+        return rec.allowedWorkspaces.length > 0 ? rec : null;
+      }
+      const prevQuota = await c.query('SELECT 1 FROM user_quotas WHERE email = $1 LIMIT 1', [norm]);
+      if ((prevQuota.rowCount ?? 0) > 0) return null;
+      let inviteId: string | null = null;
+      let quotaCfg = input.defaultQuota;
+      if (input.inviteCodeHash) {
+        const invRes = await c.query(
+          `UPDATE beta_invites SET used_count = used_count + 1
+           WHERE code_hash = $1 AND revoked_at IS NULL AND used_count < max_uses AND (expires_at IS NULL OR expires_at > NOW())
+           RETURNING id, max_councils, credit_cap_usd, per_council_cap_usd`,
+          [input.inviteCodeHash],
+        );
+        if ((invRes.rowCount ?? 0) > 0) {
+          const row = invRes.rows[0] as Record<string, unknown>;
+          inviteId = String(row.id);
+          quotaCfg = { maxCouncils: Number(row.max_councils), creditCapUsd: Number(row.credit_cap_usd), perCouncilCapUsd: Number(row.per_council_cap_usd) };
+        } else if (!input.allowOpenBeta) {
+          return null;
+        }
+      } else if (!input.allowOpenBeta) {
+        return null;
+      }
+      let wsId: WorkspaceId | null = null;
+      for (let i = 0; i < 5; i += 1) {
+        const candidate: WorkspaceId = `u_${randomBytes(6).toString('hex')}`;
+        const insWs = await c.query('INSERT INTO workspaces (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING RETURNING id', [candidate, 'Personal']);
+        if ((insWs.rowCount ?? 0) > 0) { wsId = candidate; break; }
+      }
+      if (!wsId) throw new Error('Failed to allocate unique workspace ID');
+      const now = new Date().toISOString(), displayName = input.displayName.trim().slice(0, 120);
+      await c.query(
+        `INSERT INTO user_workspace_access (email, display_name, allowed_workspaces, finalize_workspaces, is_admin, created_at, updated_at) VALUES ($1,$2,$3,$4,FALSE,$5,$6)`,
+        [norm, displayName, [wsId], [wsId], now, now],
+      );
+      await c.query(
+        `INSERT INTO user_quotas (email, workspace_id, invite_id, max_councils, credit_cap_usd, per_council_cap_usd, councils_used, spend_usd, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,$6,0,0,$7,$8)`,
+        [norm, wsId, inviteId, quotaCfg.maxCouncils, quotaCfg.creditCapUsd, quotaCfg.perCouncilCapUsd, now, now],
+      );
+      return { email: norm, displayName, allowedWorkspaces: [wsId], finalizeWorkspaces: [wsId], isAdmin: false, createdAt: now, updatedAt: now };
+    });
   }
 
   async saveSubscription(sub: Sep3415Subscription): Promise<void> {
