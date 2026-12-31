@@ -23,6 +23,7 @@ import {
   recallDecisionMemory,
   recordBlindVote,
   recordOutcomeRetro,
+  recoverChairAssignment,
   retireExpiredAssignments,
   scanSensitiveData,
   sha256,
@@ -36,6 +37,7 @@ import {
 } from '@councilit/shared';
 import { isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import { HubAuthService, isCookieSessionAuth, type GoogleAuthOptions, type WarRoomUser } from './auth.js';
+import { assessChairReadiness, buildChairSeatForSelector } from './byoo.js';
 import { HostedCloudSeatRunner, type CloudProviderConfig } from './cloud-seats.js';
 import { EmailIntakeService, type EmailIntakeConfig } from './email-intake.js';
 import { getWorkspaceGoogleDocsStatus } from './google-docs.js';
@@ -868,7 +870,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.json({ council: locked.council });
     } catch (err) {
       const status =
-        err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE'
+        err instanceof ProtocolError && (err.code === 'FORBIDDEN_WORKSPACE' || err.code === 'ADMIN_REQUIRED')
           ? 403
           : err instanceof ProtocolError && err.code === 'CONCURRENT_MODIFICATION'
             ? 409
@@ -890,6 +892,93 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       return;
     }
     res.json({ council, runnerOnline: runnerBroker.isOnline(council.workspaceId) });
+  });
+
+  app.post('/api/councils/:id/recover', async (req: Request, res: Response) => {
+    const user = await requireWarRoomUser(req, res, true);
+    if (!user) return;
+    const councilId = String(req.params.id);
+    const action = req.body?.action;
+    if (action !== 'retry_assignment' && action !== 'reassign_chair') {
+      res.status(400).json({ error: 'action must be retry_assignment or reassign_chair' });
+      return;
+    }
+    try {
+      const locked = await mutateAuthorizedCouncilCas(user, councilId, 'council.recovered', (council) => {
+        if (!user.isAdmin) {
+          throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins can recover or reassign the Chair.');
+        }
+        const runtimeCaps = {
+          runner: runnerBroker.getStatus!(council.workspaceId),
+          hostedProviders: cloudSeats.getConfiguredProviders(),
+          hasDevinWebhook: Boolean(wakes.resolveDevinWebhook(council.workspaceId)),
+        };
+        let newChairSeat;
+        if (action === 'reassign_chair') {
+          const chair = typeof req.body?.chair === 'string' ? req.body.chair.trim() : '';
+          if (!chair) throw new ProtocolError('INVALID_INPUT', 'reassign_chair requires chair.');
+          const allowPaid = Boolean(council.allowPaidCloudSeats) || req.body?.allowPaidCloudSeats === true;
+          newChairSeat = buildChairSeatForSelector({ chair, allowPaidCloudSeats: allowPaid, capabilities: runtimeCaps });
+          if (newChairSeat.wakeMode === 'byok_api') {
+            const reqCap = typeof req.body?.budgetCapUsd === 'number' ? req.body.budgetCapUsd : undefined;
+            const effectiveCap = reqCap !== undefined ? reqCap : council.budgetCapUsd;
+            if (!Number.isFinite(effectiveCap) || effectiveCap <= 0 || effectiveCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD) {
+              throw new ProtocolError('BUDGET_CAP_REQUIRED', `Enabling hub-chair on a $0 council requires explicit budgetCapUsd (> 0 and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD}).`);
+            }
+            council.allowPaidCloudSeats = true;
+            council.budgetCapUsd = effectiveCap;
+          }
+        }
+        const rawRev = req.body?.expectedBriefRevision;
+        if (rawRev !== undefined && (!Number.isInteger(rawRev) || Number(rawRev) < 1)) {
+          throw new ProtocolError('INVALID_INPUT', 'expectedBriefRevision must be a positive integer.');
+        }
+        const recovery = recoverChairAssignment(council, {
+          action,
+          newChairSeat,
+          expectedBriefRevision: rawRev as number | undefined,
+        });
+        return { recovery, runtimeCaps };
+      });
+      if (!locked) {
+        res.status(404).json({ error: 'not_found' });
+        return;
+      }
+      for (const revokedId of locked.value.recovery.revokedAssignmentIds) {
+        await store.revokeTokensByAssignment(revokedId);
+      }
+      const chairSeatObj = locked.council.seats.find((s) => s.seatId === locked.council.chairSeatId)!;
+      const chairTokenStatus =
+        chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
+          ? undefined
+          : await store.getChairTokenReadiness(locked.council.workspaceId, locked.council.chairSeatId, {
+              councilId: locked.council.id,
+              requiredVendor: chairSeatObj.vendorVerified && chairSeatObj.vendor !== 'custom' ? chairSeatObj.vendor : null,
+            });
+      const chairReadiness = assessChairReadiness({ chairSeat: chairSeatObj, allowPaidCloudSeats: Boolean(locked.council.allowPaidCloudSeats), capabilities: locked.value.runtimeCaps, tokenStatus: chairTokenStatus });
+      let wakeResults: Awaited<ReturnType<typeof wakes.dispatch>> = [];
+      try {
+        wakeResults = await wakes.dispatch({
+          eventType: 'council.round_opened',
+          council: locked.council,
+          targetSeats: [locked.council.chairSeatId],
+          detail: `Chair recovered (${action}) on ${locked.council.id} (brief_rev=${locked.council.briefRevision}).`,
+          idempotencySalt: `chair:${locked.value.recovery.assignmentId}`,
+        });
+      } catch {
+        wakeResults = [];
+      }
+      void cloudSeats.dispatchForCouncil(locked.council.id).catch(() => {});
+      res.json({ council: locked.council, recovery: locked.value.recovery, chairReadiness, wakes: wakeResults });
+    } catch (err) {
+      const status =
+        err instanceof ProtocolError && (err.code === 'FORBIDDEN_WORKSPACE' || err.code === 'ADMIN_REQUIRED')
+          ? 403
+          : err instanceof ProtocolError && (err.code === 'CONCURRENT_MODIFICATION' || err.code === 'STALE_BRIEF_REVISION')
+            ? 409
+            : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Recovery failed', code: err instanceof ProtocolError ? err.code : undefined });
+    }
   });
 
   mountExportAndAttachmentRoutes(app, {
@@ -1037,7 +1126,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         return;
       }
       const status =
-        err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE'
+        err instanceof ProtocolError && (err.code === 'FORBIDDEN_WORKSPACE' || err.code === 'ADMIN_REQUIRED')
           ? 403
           : err instanceof ProtocolError && err.code === 'CONCURRENT_MODIFICATION'
             ? 409
@@ -1285,7 +1374,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.json({ council: locked.council, evaluation: locked.value });
     } catch (err) {
       const status =
-        err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE'
+        err instanceof ProtocolError && (err.code === 'FORBIDDEN_WORKSPACE' || err.code === 'ADMIN_REQUIRED')
           ? 403
           : err instanceof ProtocolError && err.code === 'CONCURRENT_MODIFICATION'
             ? 409
@@ -1312,7 +1401,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.json({ council: locked.council, outcomeRetro: locked.value });
     } catch (err) {
       const status =
-        err instanceof ProtocolError && err.code === 'FORBIDDEN_WORKSPACE'
+        err instanceof ProtocolError && (err.code === 'FORBIDDEN_WORKSPACE' || err.code === 'ADMIN_REQUIRED')
           ? 403
           : err instanceof ProtocolError && (err.code === 'COUNCIL_NOT_ACCEPTED' || err.code === 'CONCURRENT_MODIFICATION')
             ? 409

@@ -20,6 +20,7 @@ import {
   proposeDraft,
   ProtocolError,
   recallDecisionMemory,
+  recoverChairAssignment,
   retireExpiredAssignments,
   scanSensitiveData,
   sha256,
@@ -39,6 +40,7 @@ import { prepareAttachmentUpload, type StoredAttachmentFile } from './attachment
 import type { AuthContext, HubAuthService } from './auth.js';
 import {
   assessChairReadiness,
+  buildChairSeatForSelector,
   resolveAutonomousPanelAndChair,
   type AutonomousPanelPreset,
   type ResolvedPanelPreset,
@@ -462,12 +464,26 @@ const MCP_TOOLS = [
       required: ['council_id'],
       additionalProperties: false,
     },
-    annotations: {
-      readOnlyHint: false,
-      openWorldHint: false,
-      destructiveHint: false,
-      idempotentHint: true,
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'council_recover',
+    title: 'Recover Stalled Chair Assignment (Owner)',
+    description: 'Owner-only non-destructive Chair recovery: retries or reassigns the Chair without incrementing brief_revision or invalidating Round 1 proposals.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        council_id: { type: 'string' },
+        action: { type: 'string', enum: ['retry_assignment', 'reassign_chair'] },
+        chair: { type: 'string', description: 'Target Chair when action=reassign_chair: hub-chair, runner_cli, ollama, or explicit seat ID.' },
+        expected_brief_revision: { type: 'number' },
+        allow_paid_cloud_seats: { type: 'boolean', description: 'Explicit opt-in when switching a non-paid council to hub-chair.' },
+        budget_cap_usd: { type: 'number', description: 'Explicit positive USD spend cap required when enabling hub-chair on a $0 budget council.' },
+      },
+      required: ['council_id', 'action'],
+      additionalProperties: false,
     },
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: false },
   },
 ];
 
@@ -1933,6 +1949,75 @@ export function mountMcpEndpoint(
           idempotencySalt: `chair:${outcome.value.chairAssignmentId}`,
         });
         toolResult({ unseal: outcome.value, wakes });
+        return;
+      }
+
+      if (toolName === 'council_recover') {
+        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can recover a council Chair.');
+        const councilId = String(args.council_id ?? '');
+        const action = String(args.action ?? '');
+        if (action !== 'retry_assignment' && action !== 'reassign_chair') {
+          throw new ProtocolError('INVALID_INPUT', 'action must be retry_assignment or reassign_chair.');
+        }
+        const outcome = await mutateCouncilCas(councilId, 'council.recovered', authCtx.seatId, (council) => {
+          checkRoomScope(authCtx, council, 'owner_control');
+          const cap = deps.getWorkspaceCapabilities?.(council.workspaceId) ?? {
+            runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+            hostedProviders: { anthropic: false, openai: false, google: false },
+            hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
+          };
+          const runtimeCaps = { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(council.workspaceId)) };
+          let newChairSeat: CreateCouncilInput['seats'][number] | undefined;
+          const allowPaid = Boolean(council.allowPaidCloudSeats) || args.allow_paid_cloud_seats === true;
+          if (action === 'reassign_chair') {
+            if (typeof args.chair !== 'string' || !args.chair.trim()) {
+              throw new ProtocolError('INVALID_INPUT', 'reassign_chair requires a non-empty chair selector.');
+            }
+            newChairSeat = buildChairSeatForSelector({ chair: args.chair, allowPaidCloudSeats: allowPaid, capabilities: runtimeCaps });
+            if (!authCtx.isGlobalAdmin && newChairSeat.wakeMode !== 'byok_api' && newChairSeat.wakeMode !== 'push_runner') {
+              newChairSeat = { ...newChairSeat, vendorVerified: false };
+            }
+            if (newChairSeat.wakeMode === 'byok_api') {
+              const requestedCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : undefined;
+              const effectiveCap = requestedCap !== undefined ? requestedCap : council.budgetCapUsd;
+              if (!Number.isFinite(effectiveCap) || effectiveCap <= 0 || effectiveCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD) {
+                throw new ProtocolError('BUDGET_CAP_REQUIRED', `Enabling hub-chair on a $0 council requires explicit budget_cap_usd (> 0 and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD}).`);
+              }
+              council.allowPaidCloudSeats = true;
+              council.budgetCapUsd = effectiveCap;
+            }
+          }
+          if (args.expected_brief_revision !== undefined && (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1)) {
+            throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
+          }
+          const rec = recoverChairAssignment(council, {
+            action,
+            newChairSeat,
+            expectedBriefRevision: args.expected_brief_revision as number | undefined,
+          });
+          return { rec, runtimeCaps };
+        });
+        for (const revokedId of outcome.value.rec.revokedAssignmentIds) {
+          await deps.store.revokeTokensByAssignment(revokedId);
+        }
+        const chairSeatObj = outcome.council.seats.find((s) => s.seatId === outcome.council.chairSeatId)!;
+        const chairTokenStatus =
+          chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
+            ? undefined
+            : await deps.store.getChairTokenReadiness(outcome.council.workspaceId, outcome.council.chairSeatId, {
+                councilId: outcome.council.id,
+                requiredVendor: chairSeatObj.vendorVerified && chairSeatObj.vendor !== 'custom' ? chairSeatObj.vendor : null,
+              });
+        const chairReadiness = assessChairReadiness({ chairSeat: chairSeatObj, allowPaidCloudSeats: Boolean(outcome.council.allowPaidCloudSeats), capabilities: outcome.value.runtimeCaps, tokenStatus: chairTokenStatus });
+        const wakes = await safeDispatchWake({
+          eventType: 'council.round_opened',
+          council: outcome.council,
+          targetSeats: [outcome.council.chairSeatId],
+          detail: `Chair recovered (${action}) on ${outcome.council.id} (brief_rev=${outcome.council.briefRevision}).`,
+          idempotencySalt: `chair:${outcome.value.rec.assignmentId}`,
+        });
+        deps.onHostedCloudTrigger?.(outcome.council);
+        toolResult({ recovered: true, ...outcome.value.rec, chairReadiness, wakes });
         return;
       }
 

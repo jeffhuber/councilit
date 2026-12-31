@@ -147,7 +147,7 @@ export function getAssuranceSummary(council: Council): AssuranceSummary {
     }
   }
 
-  const chair = council.seats.find((s) => s.seatId === council.chairSeatId);
+  const chair = latestDraft ? council.seats.find((s) => s.seatId === latestDraft.chairSeatId) : undefined;
   const hasCurrentDraft = Boolean(latestDraft && latestDraft.briefRevision === council.briefRevision);
   if (chair && hasCurrentDraft) {
     const chairVerified = latestDraft!.chairVendorVerified ?? isSeatVendorVerified(council, chair);
@@ -1722,6 +1722,172 @@ export function steerCouncil(
   return { briefRevision: council.briefRevision, revokedAssignments };
 }
 
+export interface RecoverChairOptions {
+  action: 'retry_assignment' | 'reassign_chair';
+  newChairSeat?: CreateCouncilInput['seats'][number];
+  expectedBriefRevision?: number;
+}
+
+export function recoverChairAssignment(
+  council: Council,
+  opts: RecoverChairOptions,
+  now?: Date,
+): {
+  councilStatus: Council['status'];
+  briefRevision: number;
+  chairSeatId: string;
+  assignmentId: string;
+  revokedAssignmentIds: string[];
+} {
+  const ts = nowIso(now);
+  if (council.status === 'accepted' || council.status === 'killed') {
+    throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.paused) {
+    throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
+  }
+  if (opts.expectedBriefRevision !== undefined && opts.expectedBriefRevision !== council.briefRevision) {
+    throw new ProtocolError('STALE_BRIEF_REVISION', `Recovery targets brief_revision ${opts.expectedBriefRevision}, current is ${council.briefRevision}.`);
+  }
+  retireExpiredAssignments(council, now);
+  if (council.status === 'round1_blind' || council.contributions.some((c) => c.sealed && !c.stale)) {
+    throw new ProtocolError('ROUND1_STILL_SEALED', 'Cannot recover Chair while Round 1 is still sealed; unseal Round 1 first.');
+  }
+  if (council.status !== 'degraded' && council.status !== 'synthesizing' && council.status !== 'revising') {
+    throw new ProtocolError('INVALID_PHASE', `Cannot recover Chair while council status is '${council.status}'.`);
+  }
+  if (
+    council.status === 'degraded' &&
+    council.drafts.length === 0 &&
+    council.round === 1 &&
+    !council.assignments.some((a) => a.phase === 'synthesizing' && a.briefRevision === council.briefRevision)
+  ) {
+    throw new ProtocolError('ROUND1_STILL_SEALED', 'Round 1 never reached Chair synthesis on this brief revision; unseal or steer instead.');
+  }
+
+  const revokedAssignmentIds: string[] = [];
+  for (const a of council.assignments) {
+    if (a.seatId === council.chairSeatId && a.status === 'active' && (a.phase === 'synthesizing' || a.phase === 'revising')) {
+      a.status = 'revoked';
+      revokedAssignmentIds.push(a.id);
+    }
+  }
+
+  if (opts.action === 'reassign_chair') {
+    if (!opts.newChairSeat) {
+      throw new ProtocolError('INVALID_INPUT', 'reassign_chair requires newChairSeat.');
+    }
+    const targetId = opts.newChairSeat.seatId.trim();
+    if (!targetId || targetId.includes(':')) {
+      throw new ProtocolError('INVALID_SEAT_ID', 'Chair seatId must be non-empty and must not contain ":".');
+    }
+    const oldChairId = council.chairSeatId;
+    if (targetId === oldChairId) {
+      throw new ProtocolError('INVALID_INPUT', `Chair is already '${targetId}'; use action='retry_assignment' to retry the current Chair.`);
+    }
+    const existing = council.seats.find((s) => s.seatId === targetId);
+    if (existing) {
+      throw new ProtocolError(
+        'SEAT_ALREADY_EXISTS',
+        `Cannot reassign Chair to existing non-chair seat '${targetId}'; choose a dedicated Chair seat instead.`,
+      );
+    }
+    const oldHasHistory =
+      council.contributions.some((c) => c.seatId === oldChairId && c.kind !== 'system') ||
+      council.drafts.some((d) => d.chairSeatId === oldChairId);
+    if (!oldHasHistory) {
+      council.seats = council.seats.filter((s) => s.seatId !== oldChairId);
+    } else {
+      const oldSeat = council.seats.find((s) => s.seatId === oldChairId);
+      if (oldSeat) oldSeat.role = 'proposer';
+    }
+    council.seats.unshift({
+      seatId: targetId,
+      displayName: opts.newChairSeat.displayName,
+      vendor: opts.newChairSeat.vendor,
+      vendorVerified: opts.newChairSeat.vendorVerified,
+      modelId: opts.newChairSeat.modelId ?? 'vendor-managed',
+      wakeMode: opts.newChairSeat.wakeMode,
+      role: 'chair',
+      leaseSeconds: opts.newChairSeat.leaseSeconds ?? 900,
+    });
+    if (council.seatCursors[targetId] === undefined) council.seatCursors[targetId] = 0;
+    if (!council.seatMetrics[targetId]) {
+      council.seatMetrics[targetId] = {
+        councilId: council.id, seatId: targetId, vendor: opts.newChairSeat.vendor,
+        modelId: opts.newChairSeat.modelId ?? 'vendor-managed', category: council.category,
+        wakeMode: opts.newChairSeat.wakeMode, latencyMs: null, costUsd: 0, costAcus: 0,
+        timedOut: false, citationsChecked: 0, citationsPassed: 0, p0Raised: 0, p1Raised: 0,
+        p0Accepted: 0, p1Accepted: 0, soloCatches: 0, blindWinner: false,
+      };
+    }
+    council.chairSeatId = targetId;
+  }
+
+  const chairSeat = council.seats.find((s) => s.seatId === council.chairSeatId);
+  if (!chairSeat) {
+    throw new ProtocolError('SEAT_NOT_GRANTED', `Chair seat '${council.chairSeatId}' is not seated on council ${council.id}.`);
+  }
+  const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
+  const phase: 'synthesizing' | 'revising' =
+    latestDraft && latestDraft.briefRevision === council.briefRevision ? 'revising' : 'synthesizing';
+  const newAsgn: Assignment = {
+    id: nextId('asgn'),
+    councilId: council.id,
+    seatId: chairSeat.seatId,
+    round: council.round,
+    phase,
+    briefRevision: council.briefRevision,
+    draftHash: latestDraft?.draftHash ?? null,
+    attemptId: nextId('att'),
+    status: 'active',
+    leaseExpiresAt: new Date((now ?? new Date()).getTime() + chairLeaseMs(council)).toISOString(),
+    cursor: council.nextCursor++,
+    createdAt: ts,
+  };
+  council.assignments.push(newAsgn);
+  council.status = phase;
+  council.contributions.push({
+    id: nextId('ctr'),
+    councilId: council.id,
+    assignmentId: newAsgn.id,
+    seatId: chairSeat.seatId,
+    vendor: chairSeat.vendor,
+    vendorVerified: false,
+    provenance: 'unverified_direct',
+    modelId: chairSeat.modelId,
+    round: council.round,
+    briefRevision: council.briefRevision,
+    draftHash: latestDraft?.draftHash ?? null,
+    kind: 'system',
+    summary: `Chair recovered (${opts.action})`,
+    body: `Chair '${chairSeat.seatId}' recovered via ${opts.action} on brief_rev=${council.briefRevision} (asgn=${newAsgn.id}).`,
+    contentHash: shortHash(`recover:${council.id}:${newAsgn.id}`),
+    sealed: false,
+    stale: false,
+    findings: [],
+    createdAt: ts,
+    cursor: council.nextCursor++,
+  });
+  council.handoffTrace.push({
+    id: nextId('tr'),
+    councilId: council.id,
+    seatId: chairSeat.seatId,
+    round: council.round,
+    stage: 'posted',
+    detail: `Chair recovered (${opts.action}) on brief_rev=${council.briefRevision} without restarting Round 1 (asgn=${newAsgn.id}).`,
+    createdAt: ts,
+  });
+  council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
+  return {
+    councilStatus: council.status,
+    briefRevision: council.briefRevision,
+    chairSeatId: chairSeat.seatId,
+    assignmentId: newAsgn.id,
+    revokedAssignmentIds,
+  };
+}
+
 export function evaluateGate(council: Council): {
   outcome: 'ready_to_accept' | 'needs_evidence' | 'needs_preference' | 'degraded' | 'revising';
   openP0: number;
@@ -1746,7 +1912,7 @@ export function evaluateGate(council: Council): {
       verifiedParticipants.push({ vendor: v, modelId: c.modelId });
     }
   }
-  const chair = council.seats.find((s) => s.seatId === council.chairSeatId);
+  const chair = latestDraft ? council.seats.find((s) => s.seatId === latestDraft.chairSeatId) : undefined;
   if (chair && latestDraft && latestDraft.briefRevision === council.briefRevision) {
     const chairVerified = latestDraft.chairVendorVerified ?? isSeatVendorVerified(council, chair);
     const v = normalizeVendor(chair.vendor);
