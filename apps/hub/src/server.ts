@@ -415,6 +415,11 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     wakes,
     publicBaseUrl,
     warRoomBaseUrl,
+    getWorkspaceCapabilities: (ws) => ({
+      runner: runnerBroker.getStatus!(ws),
+      hostedProviders: cloudSeats.getConfiguredProviders(),
+      hostedProviderSources: cloudSeats.getProviderSources(),
+    }),
     onCouncilMutated: emitCouncilUpdate,
     onHostedCloudTrigger: triggerHostedCloudAsync,
     onAcceptedRubricTrigger: triggerRubricJudgeAsync,

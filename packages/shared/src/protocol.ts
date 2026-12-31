@@ -77,7 +77,7 @@ export function getOllamaModelFamily(modelId: string): string {
   return modelId.trim().toLowerCase().split(':')[0] ?? '';
 }
 
-function isConcreteOllamaFamily(family: string): boolean {
+export function isConcreteOllamaFamily(family: string): boolean {
   return family.length > 0 && family !== 'vendor-managed' && family !== 'default';
 }
 
