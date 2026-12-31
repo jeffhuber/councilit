@@ -553,7 +553,16 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     isMagicLinkEnabled: magicAuth.isEnabled,
     getHostedProviders: () => cloudSeats.getConfiguredProviders(),
   });
-  mountAdminRoutes(app, { auth, store, requireWarRoomUser, isRunnerOnline: (ws) => runnerBroker.isOnline(ws) });
+  const slackConfiguredWorkspaces = new Set<string>();
+  if (options.slack?.defaultWorkspace) slackConfiguredWorkspaces.add(String(options.slack.defaultWorkspace).trim().toLowerCase());
+  for (const w of options.slack?.allowedWorkspaces ?? []) slackConfiguredWorkspaces.add(String(w).trim().toLowerCase());
+  mountAdminRoutes(app, {
+    auth,
+    store,
+    requireWarRoomUser,
+    isRunnerOnline: (ws) => runnerBroker.isOnline(ws),
+    isWorkspaceConfiguredByIntegration: (ws) => slackConfiguredWorkspaces.has(ws) || Boolean(devinWebhooksByWorkspace[ws]),
+  });
   mountGoogleDocsRoutes(app, {
     auth, store, sessionSecret: secrets.sessionSecret, sessionVerifySecrets: [...secrets.sessionVerifySecrets, ...(options.googleAuth?.sessionVerifySecrets ?? [])],
     ...gdocsOpts, fetchImpl: options.googleDocsFetchImpl ?? options.googleAuth?.fetchImpl, requireWarRoomUser, resolveAllowedWorkspace, mutateAuthorizedCouncilCas,

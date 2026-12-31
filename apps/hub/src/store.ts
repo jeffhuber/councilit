@@ -1861,11 +1861,15 @@ export class PostgresCouncilStore implements CouncilStore {
   async deleteEmptyWorkspace(id: WorkspaceId): Promise<'deleted' | 'not_found' | 'not_empty'> {
     if (id === 'personal') return 'not_empty';
     return this.runAccessTx(async (c) => {
-      await c.query('LOCK TABLE user_workspace_access IN SHARE ROW EXCLUSIVE MODE');
-      const exists = await c.query('SELECT drive_folder_id, google_account FROM workspaces WHERE id = $1 FOR UPDATE', [id]);
+      await c.query('LOCK TABLE user_workspace_access, user_sessions, oauth_codes, seat_tokens IN SHARE ROW EXCLUSIVE MODE');
+      const exists = await c.query('SELECT drive_folder_id, google_account, standing_context FROM workspaces WHERE id = $1 FOR UPDATE', [id]);
       if ((exists.rowCount ?? 0) === 0) return 'not_found';
-      const wsRow = exists.rows[0] as { drive_folder_id?: unknown; google_account?: unknown };
-      if ((typeof wsRow.drive_folder_id === 'string' && wsRow.drive_folder_id.trim()) || (typeof wsRow.google_account === 'string' && wsRow.google_account.trim())) {
+      const wsRow = exists.rows[0] as { drive_folder_id?: unknown; google_account?: unknown; standing_context?: unknown };
+      if (
+        (typeof wsRow.drive_folder_id === 'string' && wsRow.drive_folder_id.trim()) ||
+        (typeof wsRow.google_account === 'string' && wsRow.google_account.trim()) ||
+        (typeof wsRow.standing_context === 'string' && wsRow.standing_context.trim())
+      ) {
         return 'not_empty';
       }
       const checks = [

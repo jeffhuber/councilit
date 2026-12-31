@@ -24,6 +24,7 @@ describe('M11.1 — Safe Empty Workspace Cleanup', () => {
           'seeded@example.com': ['seeded_ws'],
         },
       },
+      slack: { allowedWorkspaces: ['slack_ws'] },
     });
     const server = hub.server;
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -56,13 +57,13 @@ describe('M11.1 — Safe Empty Workspace Cleanup', () => {
     await hub.store.createCouncilIfAbsent(c);
 
     // Workspace with active OAuth code or webhook subscription fails closed with 409
-    await hub.store.ensureWorkspaces(['legacy_oauth', 'legacy_sub']);
+    await hub.store.ensureWorkspaces(['legacy_oauth', 'legacy_sub', 'slack_ws']);
     await hub.store.saveOAuthCode({
       code: 'code_1',
       clientId: 'cli_1',
       redirectUri: 'https://claude.ai/api/mcp/auth_callback',
       codeChallenge: 'a'.repeat(43),
-      subjectSeatId: 'claude',
+      seatId: 'claude',
       vendor: 'anthropic',
       workspaceId: 'legacy_oauth',
       scopes: ['council:read'],
@@ -83,6 +84,7 @@ describe('M11.1 — Safe Empty Workspace Cleanup', () => {
     });
     expect((await fetch(`${base}/api/admin/workspaces/legacy_oauth`, { method: 'DELETE', headers: ownerHeaders })).status).toBe(409);
     expect((await fetch(`${base}/api/admin/workspaces/legacy_sub`, { method: 'DELETE', headers: ownerHeaders })).status).toBe(409);
+    expect((await fetch(`${base}/api/admin/workspaces/slack_ws`, { method: 'DELETE', headers: ownerHeaders })).status).toBe(409);
 
     // Cookie-session admin without access to 'legacy_empty' gets 403 forbidden_workspace
     await hub.store.saveUserSession({

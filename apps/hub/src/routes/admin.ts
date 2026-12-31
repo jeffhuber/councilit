@@ -8,6 +8,7 @@ export interface AdminRouteDeps {
   store: CouncilStore;
   requireWarRoomUser: (req: Request, res: Response, isMutation?: boolean) => Promise<WarRoomUser | null>;
   isRunnerOnline?: (workspaceId: WorkspaceId) => boolean;
+  isWorkspaceConfiguredByIntegration?: (workspaceId: WorkspaceId) => boolean;
 }
 
 function hasWorkspaceEnvIntegration(id: WorkspaceId): boolean {
@@ -25,7 +26,17 @@ function hasWorkspaceEnvIntegration(id: WorkspaceId): boolean {
   ].some((k) => Boolean(process.env[k]?.trim()));
 }
 
-export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser, isRunnerOnline }: AdminRouteDeps): void {
+function isWorkspaceReferencedByGlobalEnv(id: WorkspaceId): boolean {
+  const csvMatches = (raw?: string) =>
+    (raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean).includes(id);
+  return (
+    process.env.SLACK_DEFAULT_WORKSPACE?.trim().toLowerCase() === id ||
+    csvMatches(process.env.SLACK_ALLOWED_WORKSPACES) ||
+    csvMatches(process.env.COUNCIL_DEFAULT_WORKSPACES)
+  );
+}
+
+export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser, isRunnerOnline, isWorkspaceConfiguredByIntegration }: AdminRouteDeps): void {
   // Hub-owner-only user workspace access management (fail-closed: never allow workspace-scoped users to read or mutate the global directory)
   const requireAdminUser = async (req: Request, res: Response, isMutation = false): Promise<WarRoomUser | null> => {
     const user = await requireWarRoomUser(req, res, isMutation);
@@ -112,7 +123,13 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
       return;
     }
     const envUsesWorkspace = Object.values(auth.getEnvUserWorkspaces()).some((wsList) => wsList.includes(id));
-    if (envUsesWorkspace || hasWorkspaceEnvIntegration(id) || isRunnerOnline?.(id)) {
+    if (
+      envUsesWorkspace ||
+      hasWorkspaceEnvIntegration(id) ||
+      isWorkspaceReferencedByGlobalEnv(id) ||
+      isWorkspaceConfiguredByIntegration?.(id) ||
+      isRunnerOnline?.(id)
+    ) {
       res.status(409).json({ error: 'workspace_not_empty' });
       return;
     }
