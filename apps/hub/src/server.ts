@@ -398,13 +398,14 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     await wakes.dispatch({ eventType: 'council.round_opened', council, targetSeats: targets, detail: `Round 1 blind brief locked: ${council.title}` }).catch(() => undefined);
     triggerHostedCloudAsync(council);
   };
+  const warRoomBaseUrl = auth.getWarRoomBaseUrl();
   emailIntake = new EmailIntakeService(
     { store, auth, cloudSeats, publicBaseUrl, scanFields: scanFieldsForSensitiveData, onCouncilCreated: onExternalCouncilCreated },
-    { pdfExtractImpl: options.pdfExtractImpl, pdfRenderPagesImpl: options.pdfRenderPagesImpl, ...options.emailIntake },
+    { pdfExtractImpl: options.pdfExtractImpl, pdfRenderPagesImpl: options.pdfRenderPagesImpl, warRoomBaseUrl, ...options.emailIntake },
   );
   mountEmailIntakeRoutes(app, emailIntake);
   slackBridge = mountSlackRoutes(app, {
-    store, cloudSeats, publicBaseUrl, scanFields: scanFieldsForSensitiveData,
+    store, cloudSeats, publicBaseUrl: warRoomBaseUrl, scanFields: scanFieldsForSensitiveData,
     onCouncilCreated: onExternalCouncilCreated, mutateCouncilCas, onAcceptedRubricTrigger: triggerRubricJudgeAsync, config: options.slack,
   });
 
@@ -413,6 +414,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     auth,
     wakes,
     publicBaseUrl,
+    warRoomBaseUrl,
     onCouncilMutated: emitCouncilUpdate,
     onHostedCloudTrigger: triggerHostedCloudAsync,
     onAcceptedRubricTrigger: triggerRubricJudgeAsync,
@@ -1390,6 +1392,25 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
 
   mountLegalRoutes(app);
   mountDemoRoutes(app);
+
+  // Redirect browser visits on mcp.<root>/ (e.g. legacy mcp.councilit.ai/?council=...) to canonical War Room origin
+  app.get('/', async (req: Request, res: Response, next) => {
+    const canonicalOrigin = auth.getCanonicalWarRoomRedirectOrigin(req);
+    if (!canonicalOrigin) {
+      next();
+      return;
+    }
+    if (!auth.canShareSessionAcrossOrigins(canonicalOrigin, auth.getRequestOrigin(req))) {
+      // Preserve an active host-only session on mcp.<root> (e.g. magic-link sign-in without COUNCIL_SESSION_COOKIE_DOMAIN)
+      if (await auth.authenticateSession(req)) {
+        next();
+        return;
+      }
+    }
+    const qIdx = req.originalUrl.indexOf('?');
+    const qs = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+    res.redirect(302, new URL(`/${qs}`, canonicalOrigin).toString());
+  });
 
   // Serve built War Room PWA in production
   if (existsSync(webDist)) {
