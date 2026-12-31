@@ -29,7 +29,7 @@ describe('Google Sign-In & Multi-User Workspace Isolation', () => {
       googleAuth: {
         clientId: 'cid',
         clientSecret: 'csec',
-        angelEmail: 'angel@example.com',
+        userWorkspaces: { 'angel@example.com': { workspaces: ['angel', 'family'], finalizeWorkspaces: ['angel'] } },
         fetchImpl: mockFetch,
       },
     });

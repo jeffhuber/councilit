@@ -42,7 +42,7 @@ describe('Milestone 8A Decision Memory API & Council Recall Attachment', () => {
     const store = new MemoryCouncilStore();
     hub = createHubApp({
       store, publicBaseUrl: 'http://127.0.0.1:0', ownerAdminKey: 'owner-secret',
-      googleAuth: { sessionSecret: 'test-session-secret', angelEmail: 'angel@example.com' },
+      googleAuth: { sessionSecret: 'test-session-secret', userWorkspaces: { 'angel@example.com': { workspaces: ['angel', 'family'], finalizeWorkspaces: ['angel'] } } },
     });
     await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
     return { baseUrl: `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`, store };
