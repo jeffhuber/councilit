@@ -62,7 +62,9 @@ councilit/
 │   └── workflows/ci.yml             # Node 22 build, typecheck & unit test CI
 ├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
 ├── docs/
-│   ├── architecture.md              # Locked-in Council It specification & Milestone 0-9+ roadmap
+│   ├── SECURITY.md                  # Concise multi-workspace & runner security threat model
+│   ├── architecture.md              # Locked-in Council It specification & Milestone 0-10 roadmap
+│   ├── byoo-architecture.md         # Bring Your Own Orchestrator (BYOO) design, compatibility matrix & M10 roadmap
 │   ├── cli-and-ci.md                # CLI front-door (`councilit`) & GitHub PR Review Action guide
 │   ├── connect-seats.md             # Live seat connection, runner & offline Ollama runbook
 │   ├── operating_prompt.md          # Historical pre-Hub agent rules reference
