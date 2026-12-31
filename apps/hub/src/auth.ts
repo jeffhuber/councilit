@@ -45,7 +45,6 @@ export interface GoogleAuthOptions {
   ownerAdminKeys?: string[];
   sessionCookieDomain?: string;
   userWorkspaces?: Record<string, UserWorkspaceGrantInput>;
-  angelEmail?: string;
   allowedPublicHosts?: string[];
   fetchImpl?: typeof fetch;
   onSessionRevoked?: (sessionId: string) => void;
@@ -149,7 +148,7 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, EnvU
     return map;
   }
 
-  // Fail closed when unconfigured: require explicit COUNCIL_OWNER_EMAILS, COUNCIL_USER_WORKSPACES, or legacy ANGEL_EMAIL.
+  // Fail closed when unconfigured: require explicit COUNCIL_OWNER_EMAILS or COUNCIL_USER_WORKSPACES.
   const defaultOwnerWs = normalizeWorkspaces((process.env.COUNCIL_DEFAULT_WORKSPACES ?? 'personal').split(','));
   const ownerWs: WorkspaceId[] = defaultOwnerWs.includes('personal') ? defaultOwnerWs : ['personal', ...defaultOwnerWs];
   const ownerEmails = (process.env.COUNCIL_OWNER_EMAILS ?? '')
@@ -158,12 +157,6 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, EnvU
     .filter(Boolean);
   for (const email of ownerEmails) {
     map[email] = { workspaces: [...ownerWs], finalizeWorkspaces: [] };
-  }
-
-  // Deprecated shortcut kept only for existing deployments migrating to People & Workspace Access / COUNCIL_USER_WORKSPACES.
-  const angelEmail = (options?.angelEmail ?? process.env.ANGEL_EMAIL ?? '').trim().toLowerCase();
-  if (angelEmail && !map[angelEmail]) {
-    map[angelEmail] = { workspaces: ['angel', 'family'], finalizeWorkspaces: ['angel'] };
   }
   return map;
 }
@@ -287,7 +280,7 @@ export class HubAuthService {
     this.hasEnvSeededUsersConfigured =
       googleOptions?.userWorkspaces !== undefined
         ? Object.keys(this.userWorkspaces).length > 0
-        : Object.keys(this.userWorkspaces).length > 0 || Boolean((process.env.COUNCIL_OWNER_EMAILS ?? '').trim() || (process.env.COUNCIL_USER_WORKSPACES ?? '').trim() || (googleOptions?.angelEmail ?? process.env.ANGEL_EMAIL ?? '').trim());
+        : Object.keys(this.userWorkspaces).length > 0 || Boolean((process.env.COUNCIL_OWNER_EMAILS ?? '').trim() || (process.env.COUNCIL_USER_WORKSPACES ?? '').trim());
     this.allowedPublicHosts = buildAllowedPublicHosts(publicBaseUrl, googleOptions?.allowedPublicHosts);
     this.fetchImpl = googleOptions?.fetchImpl ?? fetch;
     this.trustedOAuthCallbackHosts = new Set([

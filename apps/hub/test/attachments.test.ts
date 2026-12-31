@@ -104,7 +104,7 @@ describe('Multimodal Attachments Storage, Metadata Stripping & REST API', () => 
     hub = createHubApp({
       publicBaseUrl: 'http://127.0.0.1:0',
       ownerAdminKey: 'owner-secret',
-      googleAuth: { sessionSecret: 'test-session-secret', angelEmail: 'angel@example.com' },
+      googleAuth: { sessionSecret: 'test-session-secret', userWorkspaces: { 'angel@example.com': { workspaces: ['angel', 'family'], finalizeWorkspaces: ['angel'] } } },
     });
     await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`;
