@@ -42,6 +42,8 @@ import type { AuthContext, HubAuthService } from './auth.js';
 import {
   assessChairReadiness,
   buildChairSeatForSelector,
+  buildCouncilCompletionContract,
+  buildDecisionRef,
   resolveAutonomousPanelAndChair,
   type AutonomousPanelPreset,
   type ResolvedPanelPreset,
@@ -98,9 +100,16 @@ const MCP_TOOLS = [
   },
   {
     name: 'council_inbox',
-    title: 'List Active Councils & Assignments',
-    description: 'List active councils and pending assignments for your authenticated seat.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    title: 'List Active Councils & Portable Human Inbox',
+    description: 'List active councils, pending assignments, open owner questions, blockers, and canonical War Room URLs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_archived: { type: 'boolean', description: 'Include archived councils (default false).' },
+        needs_attention_only: { type: 'boolean', description: 'Return only councils needing owner action or blocked on Chair auth/leases.' },
+      },
+      additionalProperties: false,
+    },
     annotations: {
       readOnlyHint: true,
       openWorldHint: false,
@@ -370,6 +379,8 @@ const MCP_TOOLS = [
           description: 'Optional Chair selector: auto, hub-chair, runner_cli, ollama, or an explicit seat ID (e.g. devin-council-bot).',
         },
         chairSeatId: { type: 'string', description: 'Chair seat ID (used when providing explicit seats[] or overriding Chair).' },
+        idempotency_key: { type: 'string', description: 'Optional idempotency key (<= 120 chars) so retries return the existing council without duplicate dispatch.' },
+        orchestrator: { type: 'string', description: 'Optional advisory label of the initiating orchestrator (e.g. t3-code, claude-duet, grok-bot).' },
         seats: {
           type: 'array',
           description: 'Optional custom seat configurations.',
@@ -420,6 +431,7 @@ const MCP_TOOLS = [
       properties: {
         council_id: { type: 'string', description: 'Unique council ID.' },
         message: { type: 'string', description: 'Authoritative constraint update or steering directive.' },
+        expected_brief_revision: { type: 'number', description: 'Optional CAS guard: rejects stale steers with STALE_BRIEF_REVISION if brief_revision changed.' },
         target_seat_id: { type: 'string', description: 'Optional specific seat to direct the steer to.' },
         acknowledge_sensitive_data: { type: 'boolean', description: 'Set true only after explicitly acknowledging sensitive credentials/PII.' },
       },
@@ -1138,36 +1150,92 @@ export function mountMcpEndpoint(
       }
 
       if (toolName === 'council_inbox') {
+        const includeArchived = args.include_archived === true;
+        const needsAttentionOnly = args.needs_attention_only === true;
+        const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
         const all = await deps.store.listCouncils(authCtx.workspaceId);
-        const visible = all
-          .filter((c) => {
-            try {
-              checkRoomScope(authCtx, c, 'read');
-              return true;
-            } catch {
-              return false;
-            }
-          })
-          .map((c) => {
-            const readSeat = resolveReadSeat(c, authCtx);
-            return {
-              councilId: c.id,
-              title: c.title,
-              status: c.status,
-              round: c.round,
-              briefRevision: c.briefRevision,
-              yourActiveAssignment: readSeat.allowUnseatedObserver
-                ? null
-                : c.assignments.find((a) => a.seatId === readSeat.seatId && isAssignmentCurrentlyActive(c, a)) ?? null,
+        const capCache = new Map<string, ReturnType<NonNullable<typeof deps.getWorkspaceCapabilities>>>();
+        const getRuntimeCaps = (wsId: Council['workspaceId']) => {
+          let cap = capCache.get(wsId);
+          if (!cap) {
+            cap = deps.getWorkspaceCapabilities?.(wsId) ?? {
+              runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+              hostedProviders: { anthropic: false, openai: false, google: false },
+              hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
             };
+            capCache.set(wsId, cap);
+          }
+          return { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(wsId)) };
+        };
+        const accessible = all.filter((c) => {
+          if (!includeArchived && c.archived) return false;
+          try {
+            checkRoomScope(authCtx, c, 'read');
+            return true;
+          } catch {
+            return false;
+          }
+        });
+        const visible = [];
+        for (const c of accessible) {
+          const readSeat = resolveReadSeat(c, authCtx);
+          const chairSeat = c.seats.find((s) => s.seatId === c.chairSeatId);
+          const chairTokenStatus =
+            authCtx.isOwner && chairSeat && chairSeat.wakeMode !== 'byok_api' && chairSeat.wakeMode !== 'push_runner'
+              ? await deps.store.getChairTokenReadiness(c.workspaceId, c.chairSeatId, {
+                  councilId: c.id,
+                  requiredVendor: chairSeat.vendorVerified && chairSeat.vendor !== 'custom' ? chairSeat.vendor : null,
+                })
+              : undefined;
+          const completion = buildCouncilCompletionContract({
+            council: c,
+            warRoomBaseUrl: warRoomOrigin,
+            capabilities: getRuntimeCaps(c.workspaceId),
+            chairTokenStatus,
+            includeChairDiagnostics: authCtx.isOwner,
           });
+          const openOwnerQuestions = authCtx.isOwner
+            ? c.ownerQueue
+                .filter((q) => q.status === 'open')
+                .map((q) => ({ id: q.id, seatId: q.seatId, question: q.question, actionType: q.actionType, trustLevel: 'untrusted_peer_data' as const, createdAt: q.createdAt }))
+            : [];
+          const needsOwnerAction =
+            openOwnerQuestions.length > 0 ||
+            c.status === 'ready_to_accept' ||
+            c.status === 'needs_evidence' ||
+            c.status === 'needs_preference' ||
+            c.status === 'degraded' ||
+            completion.blockerCode !== 'NONE';
+          if (needsAttentionOnly && !needsOwnerAction) continue;
+          visible.push({
+            councilId: c.id,
+            title: c.title,
+            status: c.status,
+            archived: Boolean(c.archived),
+            round: c.round,
+            briefRevision: c.briefRevision,
+            warRoomUrl: completion.warRoomUrl,
+            needsOwnerAction,
+            ...(authCtx.isOwner ? { openOwnerQuestions } : {}),
+            latestDraftHash: completion.latestDraftHash,
+            assuranceLevel: completion.assuranceLevel,
+            blockerCode: completion.blockerCode,
+            blockerDetail: completion.blockerDetail,
+            recommendedNextAction: completion.recommendedNextAction,
+            decisionRef: completion.decisionRef,
+            yourActiveAssignment: readSeat.allowUnseatedObserver
+              ? null
+              : c.assignments.find((a) => a.seatId === readSeat.seatId && isAssignmentCurrentlyActive(c, a)) ?? null,
+          });
+        }
         toolResult({ authenticatedAs: authCtx.seatId, councils: visible });
         return;
       }
 
       if (toolName === 'council_read') {
         const councilId = String(args.council_id ?? '');
-        const view = await runLocked(councilId, async () => {
+        const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
+        const { view, councilSnap } = await runLocked(councilId, async () => {
           for (let attempt = 0; attempt < 3; attempt += 1) {
             const council = await deps.store.getCouncil(councilId);
             if (!council) throw new ProtocolError('NOT_FOUND', 'Council not found.');
@@ -1188,7 +1256,7 @@ export function mountMcpEndpoint(
             );
             if (allowUnseatedObserver) {
               if (v.newCursor > prevCursor) setObserverCursor(obsKey, v.newCursor);
-              return v;
+              return { view: v, councilSnap: council };
             }
             const prevMs = Date.parse(council.updatedAt);
             const readTs = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
@@ -1207,15 +1275,36 @@ export function mountMcpEndpoint(
                 );
               }
             }
-            if (v.newCursor === prevCursor && !markedHandoffRead) return v;
+            if (v.newCursor === prevCursor && !markedHandoffRead) return { view: v, councilSnap: council };
             if (council.paused && !council.pausedAt) council.pausedAt = prevUpdatedAt;
             council.updatedAt = readTs;
             const saved = await deps.store.saveCouncilIfUnchanged(council, prevUpdatedAt, prevNextCursor, 'council.read', effectiveSeat);
-            if (saved) return v;
+            if (saved) return { view: v, councilSnap: council };
           }
           throw new ProtocolError('CONCURRENT_MODIFICATION', 'Council was modified concurrently; please retry.');
         });
-        toolResult(view);
+        const cap = deps.getWorkspaceCapabilities?.(councilSnap.workspaceId) ?? {
+          runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+          hostedProviders: { anthropic: false, openai: false, google: false },
+          hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
+        };
+        const chairSeat = councilSnap.seats.find((s) => s.seatId === councilSnap.chairSeatId);
+        const chairTokenStatus =
+          authCtx.isOwner && chairSeat && chairSeat.wakeMode !== 'byok_api' && chairSeat.wakeMode !== 'push_runner'
+            ? await deps.store.getChairTokenReadiness(councilSnap.workspaceId, councilSnap.chairSeatId, {
+                councilId: councilSnap.id,
+                requiredVendor: chairSeat.vendorVerified && chairSeat.vendor !== 'custom' ? chairSeat.vendor : null,
+              })
+            : undefined;
+        const completion = buildCouncilCompletionContract({
+          council: councilSnap,
+          warRoomBaseUrl: warRoomOrigin,
+          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(councilSnap.workspaceId)) },
+          chairTokenStatus,
+          includeChairDiagnostics: authCtx.isOwner,
+        });
+        const continuitySummary = `${councilSnap.id} (${councilSnap.status}, rev ${councilSnap.briefRevision}, chair=${councilSnap.chairSeatId}, assurance=${completion.assuranceLevel}, blocker=${completion.blockerCode}): ${completion.recommendedNextAction}`;
+        toolResult({ ...view, completion, continuitySummary });
         return;
       }
 
@@ -1771,6 +1860,66 @@ export function mountMcpEndpoint(
           throw new ProtocolError('FORBIDDEN_WORKSPACE', 'Token cannot start councils in another workspace.');
         }
         const targetWorkspace = (authCtx.isGlobalAdmin ? (requestedWs ?? authCtx.workspaceId) : authCtx.workspaceId) as Council['workspaceId'];
+        if (raw.idempotency_key !== undefined && (typeof raw.idempotency_key !== 'string' || !raw.idempotency_key.trim() || raw.idempotency_key.trim().length > 120)) {
+          throw new ProtocolError('INVALID_INPUT', 'idempotency_key must be a non-empty string (<= 120 chars).');
+        }
+        if (raw.orchestrator !== undefined && (typeof raw.orchestrator !== 'string' || !raw.orchestrator.trim() || raw.orchestrator.trim().length > 120)) {
+          throw new ProtocolError('INVALID_INPUT', 'orchestrator must be a non-empty string (<= 120 chars).');
+        }
+        const startIdempKey = typeof raw.idempotency_key === 'string' ? raw.idempotency_key.trim() : undefined;
+        const initiatingOrchestrator = typeof raw.orchestrator === 'string' ? raw.orchestrator.trim() : undefined;
+        const startPayloadHash = startIdempKey
+          ? sha256(
+              JSON.stringify(
+                Object.fromEntries(
+                  Object.entries(raw)
+                    .filter(([k]) => k !== 'acknowledgment_hash' && k !== 'acknowledge_sensitive_data' && k !== 'orchestrator')
+                    .sort(([a], [b]) => a.localeCompare(b)),
+                ),
+              ),
+            )
+          : undefined;
+        const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
+        const executeStart = async () => {
+        const cap = deps.getWorkspaceCapabilities?.(targetWorkspace) ?? {
+          runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+          hostedProviders: { anthropic: false, openai: false, google: false },
+          hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
+        };
+        const runtimeCaps = {
+          runner: cap.runner,
+          hostedProviders: cap.hostedProviders,
+          hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(targetWorkspace)),
+        };
+        if (startIdempKey) {
+          const wsExisting = (await deps.store.listCouncils(targetWorkspace)).find((c) => c.startIdempotencyKey === startIdempKey);
+          if (wsExisting) {
+            if (wsExisting.startPayloadHash && wsExisting.startPayloadHash !== startPayloadHash) {
+              throw new ProtocolError('IDEMPOTENCY_CONFLICT', `idempotency_key '${startIdempKey}' was already used for a different council request.`);
+            }
+            const exChairSeat = wsExisting.seats.find((s) => s.seatId === wsExisting.chairSeatId)!;
+            const exTokenStatus =
+              exChairSeat.wakeMode === 'byok_api' || exChairSeat.wakeMode === 'push_runner'
+                ? undefined
+                : await deps.store.getChairTokenReadiness(wsExisting.workspaceId, wsExisting.chairSeatId, {
+                    councilId: wsExisting.id,
+                    requiredVendor: exChairSeat.vendorVerified && exChairSeat.vendor !== 'custom' ? exChairSeat.vendor : null,
+                  });
+            return {
+              kind: 'ok' as const,
+              payload: {
+                councilId: wsExisting.id,
+                warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(wsExisting.id)}`,
+                deduplicated: true,
+                chairSeatId: wsExisting.chairSeatId,
+                chairReadiness: assessChairReadiness({ chairSeat: exChairSeat, allowPaidCloudSeats: Boolean(wsExisting.allowPaidCloudSeats), capabilities: runtimeCaps, tokenStatus: exTokenStatus }),
+                enableWebGrounding: Boolean(wsExisting.enableWebGrounding),
+                decisionMemoryAttached: Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
+                wakes: [],
+              },
+            };
+          }
+        }
         const hasCustomSeats = raw.seats !== undefined;
         if (hasCustomSeats && (!Array.isArray(raw.seats) || !raw.seats.every((s) => s && typeof s === 'object' && !Array.isArray(s)))) {
           throw new ProtocolError('INVALID_SEATS', 'seats must be an array of seat objects.');
@@ -1782,16 +1931,6 @@ export function mountMcpEndpoint(
         if (raw.chair !== undefined && (typeof raw.chair !== 'string' || !raw.chair.trim())) {
           throw new ProtocolError('INVALID_INPUT', 'chair must be a non-empty string.');
         }
-        const cap = deps.getWorkspaceCapabilities?.(targetWorkspace) ?? {
-          runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
-          hostedProviders: { anthropic: false, openai: false, google: false },
-          hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
-        };
-        const runtimeCaps = {
-          runner: cap.runner,
-          hostedProviders: cap.hostedProviders,
-          hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(targetWorkspace)),
-        };
         let panelResolved: ResolvedPanelPreset | 'custom' = 'custom';
         let rawSeats: CreateCouncilInput['seats'];
         let resolvedChairSeatId: string;
@@ -1875,6 +2014,8 @@ export function mountMcpEndpoint(
           { field: 'Constraints', text: council.constraints.join('\n') },
           { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
           ...(memoryContextText ? [{ field: 'Decision Memory', text: memoryContextText }] : []),
+          ...(startIdempKey ? [{ field: 'Idempotency Key', text: startIdempKey }] : []),
+          ...(initiatingOrchestrator ? [{ field: 'Orchestrator', text: initiatingOrchestrator }] : []),
         ];
         const matches = scanTargets.flatMap((t) =>
           scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
@@ -1894,13 +2035,18 @@ export function mountMcpEndpoint(
               council.projectId || attachmentFiles.length > 0
                 ? `Redact or resend with acknowledgment_hash="${expectedAckHash}".`
                 : `Redact or pass acknowledge_sensitive_data=true (or acknowledgment_hash="${expectedAckHash}").`;
-            fail(-32000, `Sensitive credentials or PII detected (${matches.join(', ')}). ${hint}`, {
-              code: 'SENSITIVE_DATA_DETECTED',
+            return {
+              kind: 'pii' as const,
+              message: `Sensitive credentials or PII detected (${matches.join(', ')}). ${hint}`,
               acknowledgmentHash: expectedAckHash,
-            });
-            return;
+            };
           }
         }
+        if (startIdempKey) {
+          council.startIdempotencyKey = startIdempKey;
+          council.startPayloadHash = startPayloadHash;
+        }
+        if (initiatingOrchestrator) council.initiatingOrchestrator = initiatingOrchestrator;
         const chairSeatObj = council.seats.find((s) => s.seatId === council.chairSeatId)!;
         const chairTokenStatus =
           chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
@@ -1919,6 +2065,26 @@ export function mountMcpEndpoint(
         if (!created) {
           throw new ProtocolError('COUNCIL_EXISTS', `Council '${council.id}' already exists.`);
         }
+        return {
+          kind: 'created' as const,
+          council,
+          panelResolved,
+          chairReadiness,
+          decisionMemoryAttached: attachmentFiles.length > 0,
+        };
+        };
+        const startOutcome = startIdempKey
+          ? await runLocked(`idemp:${targetWorkspace}:${startIdempKey}`, executeStart)
+          : await executeStart();
+        if (startOutcome.kind === 'pii') {
+          fail(-32000, startOutcome.message, { code: 'SENSITIVE_DATA_DETECTED', acknowledgmentHash: startOutcome.acknowledgmentHash });
+          return;
+        }
+        if (startOutcome.kind === 'ok') {
+          toolResult(startOutcome.payload);
+          return;
+        }
+        const { council, panelResolved, chairReadiness, decisionMemoryAttached } = startOutcome;
         deps.onCouncilMutated(council);
         const initialTargets = [
           ...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId)),
@@ -1930,15 +2096,15 @@ export function mountMcpEndpoint(
           detail: `Round 1 blind brief locked: ${council.title}`,
         });
         deps.onHostedCloudTrigger?.(council);
-        const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
         toolResult({
           councilId: council.id,
           warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(council.id)}`,
+          deduplicated: false,
           panelResolved,
           chairSeatId: council.chairSeatId,
           chairReadiness,
           enableWebGrounding: Boolean(council.enableWebGrounding),
-          decisionMemoryAttached: attachmentFiles.length > 0,
+          decisionMemoryAttached,
           wakes,
         });
         return;
@@ -1949,6 +2115,17 @@ export function mountMcpEndpoint(
         const councilId = String(args.council_id ?? '');
         const outcome = await mutateCouncilCas(councilId, 'council.steered', authCtx.seatId, (council) => {
           checkRoomScope(authCtx, council, 'owner_control');
+          if (args.expected_brief_revision !== undefined) {
+            if (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1) {
+              throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
+            }
+            if (args.expected_brief_revision !== council.briefRevision) {
+              throw new ProtocolError(
+                'STALE_BRIEF_REVISION',
+                `Steer targeted brief_revision ${args.expected_brief_revision}, but current is ${council.briefRevision}.`,
+              );
+            }
+          }
           const msg = String(args.message ?? '');
           if (args.acknowledge_sensitive_data !== true) {
             const matches = scanSensitiveData(msg).map((m) => `${m.label} (${m.preview})`);
@@ -1987,7 +2164,12 @@ export function mountMcpEndpoint(
           return acceptDraft(council, authCtx.seatId, String(args.draft_hash ?? ''));
         });
         deps.onAcceptedRubricTrigger?.(outcome.council);
-        toolResult({ accepted: outcome.value });
+        const warRoomOrigin = (deps.warRoomBaseUrl ?? deps.publicBaseUrl).replace(/\/+$/, '');
+        toolResult({
+          accepted: outcome.value,
+          warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(outcome.council.id)}`,
+          decisionRef: buildDecisionRef(outcome.council),
+        });
         return;
       }
 

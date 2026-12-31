@@ -37,7 +37,7 @@ import {
 } from '@councilit/shared';
 import { isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import { HubAuthService, isCookieSessionAuth, type GoogleAuthOptions, type WarRoomUser } from './auth.js';
-import { assessChairReadiness, buildChairSeatForSelector } from './byoo.js';
+import { assessChairReadiness, buildChairSeatForSelector, buildCouncilCompletionContract } from './byoo.js';
 import { HostedCloudSeatRunner, type CloudProviderConfig } from './cloud-seats.js';
 import { EmailIntakeService, type EmailIntakeConfig } from './email-intake.js';
 import { getWorkspaceGoogleDocsStatus } from './google-docs.js';
@@ -891,7 +891,26 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.status(403).json({ error: 'forbidden_workspace' });
       return;
     }
-    res.json({ council, runnerOnline: runnerBroker.isOnline(council.workspaceId) });
+    const chairSeat = council.seats.find((s) => s.seatId === council.chairSeatId);
+    const chairTokenStatus =
+      user.isAdmin && chairSeat && chairSeat.wakeMode !== 'byok_api' && chairSeat.wakeMode !== 'push_runner'
+        ? await store.getChairTokenReadiness(council.workspaceId, council.chairSeatId, {
+            councilId: council.id,
+            requiredVendor: chairSeat.vendorVerified && chairSeat.vendor !== 'custom' ? chairSeat.vendor : null,
+          })
+        : undefined;
+    const diagnostics = buildCouncilCompletionContract({
+      council,
+      warRoomBaseUrl: auth.getWarRoomBaseUrl(),
+      capabilities: {
+        runner: runnerBroker.getStatus!(council.workspaceId),
+        hostedProviders: cloudSeats.getConfiguredProviders(),
+        hasDevinWebhook: Boolean(wakes.resolveDevinWebhook(council.workspaceId)),
+      },
+      chairTokenStatus,
+      includeChairDiagnostics: user.isAdmin,
+    });
+    res.json({ council, runnerOnline: runnerBroker.isOnline(council.workspaceId), diagnostics });
   });
 
   app.post('/api/councils/:id/recover', async (req: Request, res: Response) => {
