@@ -1,133 +1,113 @@
-# Bring Your Own Orchestrator (BYOO): Architecture, Compatibility & Roadmap
+# Bring Your Own Orchestrator (BYOO): Architecture, Incident Analysis & Roadmap
 
-* **Status:** Proposed Design & Roadmap (Milestone 10), reconciled against `main` (`e22ed5e`), [docs/architecture.md](architecture.md), and [docs/SECURITY.md](SECURITY.md)
-* **Origin:** Live 4-vendor council (`CI-308110`: Claude, Codex, Gemini, Grok) + owner vendor-independence clarification
-* **Guiding Principle:** The user owns the work. Orchestrators, Chairs, participants, and execution environments are interchangeable. Decisions, provenance, dissent, and history survive changes in agents, models, and hosts.
+* **Status:** Active Design & Roadmap (Milestone 10 — M10.1 shipped in PRs #26 & #28; reconciled against `main` @ `a9c9660`, [docs/architecture.md](architecture.md), and [docs/SECURITY.md](SECURITY.md))
+* **Origin:** Live 4-vendor dogfooding incident (`CI-308110`: T3 Code orchestrator + Claude/Codex/Gemini/Grok + Devin Chair) and owner vendor-independence direction
+* **Guiding Principle:** The council belongs to the user, not the agent or conversation that started it. Orchestrators, Chairs, participants, and execution environments are interchangeable; protocol enforcement, provenance, and decision history persist in the Hub.
 
 ---
 
-## 1. Current Implementation Assessment (`main` @ `e22ed5e`)
+## 1. Forensic Root Cause of Incident `CI-308110` (Read-Only Investigation)
 
-Council It already implements the hard core required for BYOO. Most gaps are MCP ergonomics, vendor-neutral defaults, and provenance clarity—not missing infrastructure.
+Live council `CI-308110` is preserved untouched as a regression reference. Investigation used strictly read-only Hub state inspection, Devin session events (`7ad862b636434ba881fa3d395f403437`), and read-only `council_inbox` verification (zero mutations, zero credentials exposed).
+
+### Verified Facts
+1. **Hardcoded `manual` + Devin defaults on `council_start`:** Created `2026-12-31T10:00:58Z` (`workspaceId: personal`, `chairSeatId: devin-council-bot`, `quorumCount: 2`, `allowPaidCloudSeats: false`) with three `manual` proposer seats (`claude`, `chatgpt`, `antigravity`).
+2. **External relay isolated cleanly (zero quorum spoofing):** At `10:03:46Z`, T3 submitted `ctr_984760dd` (`proposal`). Because its OAuth token (`tok_3dd8e24d`) lacked `council:vendor_verified` and collided with seated `chatgpt`, `apps/hub/src/mcp.ts` isolated it as `oauth_alias:tok_3dd8e24d` (`vendor: custom`, `vendorVerified: false`, `0` verified vendors) and rightly rejected `council_propose_draft` with `VENDOR_MISMATCH`.
+3. **Webhook delivery succeeded (`HTTP 200`), but Chair token was locked to an older pilot room:** At `10:04:14Z`, Blind Round 1 unsealed, Chair assignment `asgn_3fdf28a8` (`synthesizing`, lease `10:19:14Z`) was created, and `devin_webhook: HTTP 200` delivered (`tr_227bfb59`). Six seconds later (`10:04:20Z`), Devin called `council_read` on `CI-308110` and was refused by `checkRoomScope` (`FORBIDDEN_ROOM`). Read-only `council_inbox` with `SEAT_TOKEN_DEVIN_COUNCIL_BOT` returned **only 1 council: `CI-PILOT-SUV`**, proving the live Devin token is a legacy Milestone 0 room-scoped token (`councilId = "CI-PILOT-SUV"`) issued before `POST /api/councils/:id/tokens` began issuing workspace-scoped Chair tokens (`councilId = null` when `council:chair` is granted).
+4. **Lease expiry degraded the council with no non-destructive recovery path:** At `10:19:24Z`, `asgn_3fdf28a8` expired (`tr_beb392aa`), transitioning `CI-308110` to `status: degraded` with `draftsCount: 0`. T3 posted a final external summary (`ctr_cccb6c9f`, `kind: answer`, `10:49:08Z`), which the Hub stored under `oauth_alias:tok_3dd8e24d` without triggering synthesis. Today, only `council_steer` can re-wake a degraded Chair—which increments `briefRevision` and stales valid Round 1 work.
+
+### Hypotheses / Unverified Items
+* Exact executed model behind Grok Build during T3's external delegation was not independently attested to the Hub.
+* Whether Devin's MCP connector secret ref (`council-it-aa75`) points to the exact same value as `MCP_COUNCIL_IT_KEY` was inferred by Devin in session logs and not verified directly (secrets were not inspected).
+
+---
+
+## 2. Implementation Assessment vs. BYOO & Four Incident Requirements
 
 ### Already Implemented (Reuse Directly)
 * **Deterministic Protocol Keeper (`packages/shared/src/protocol.ts`):** Blind Round 1 sealing, distinct-vendor quorum, anonymized P0/P1/P2 critique, `Quorate` anti-whitewashing merge rules, CAS `briefRevision`, `draftHash`-bound `Accept` (`text_only_no_external_action`), and hard spend caps.
-* **Disconnect-Resilient Hub Execution (`apps/hub/src/cloud-seats.ts`, `runner-ws.ts`, `wakes.ts`):** Once a council is created with autonomous seats (`byok_api` + built-in `hub-chair`, paired outbound `push_runner` CLIs, or loopback Ollama including local Chair synthesis), the Hub runs Blind R1 -> Synthesis -> Critique -> Revision and reaps expired leases even if the initiating client disconnects.
-* **Auth, Canonical URLs & Security Boundaries (`apps/hub/src/auth.ts`, `docs/SECURITY.md`):** OAuth 2.1 DCR with PKCE `S256`, explicit opt-in `council:owner` and `council:vendor_verified` scopes, server-enforced identity, `untrusted_peer_data` framing, per-workspace `finalizeWorkspaces`, SSRF-hardened `SEP-3415` webhooks (`webhook-safety.ts`), and canonical War Room URL resolution + `mcp.<root>` browser/`/auth/google/start` bounce (`HubAuthService.getWarRoomBaseUrl()` / `getCanonicalWarRoomRedirectOrigin()`, shipped in PR #26).
-* **Durable Continuity & Inbox Primitives:** Postgres state + `ownerQueue` ("Needs You"), Decision Memory recall, `archived` flag, and Cross-Vendor Rubric Judge.
+* **Disconnect-Resilient Execution (`apps/hub/src/cloud-seats.ts`, `runner-ws.ts`, `wakes.ts`):** Hub executes `byok_api` + `hub-chair`, paired outbound `push_runner` CLIs, and loopback Ollama (including local Chair) asynchronously after client disconnect.
+* **Workspace-Scoped Chair Auth (`apps/hub/src/server.ts`, `mcp.ts` `checkRoomScope`):** `POST /api/councils/:id/tokens` with `council:chair` already mints `councilId: null` tokens restricted by `checkRoomScope` strictly to councils in that workspace where `council.chairSeatId === auth.seatId` (zero owner privileges, zero unrelated council access).
+* **M10.1 Discovery & Canonical Links (PRs #26 & #28):** Canonical `https://<root>/?council=...` URLs, `mcp.<root>` browser/`/auth/google/start` bounce, read-only `council_capabilities`, and MCP `council_start` `enableWebGrounding` / `includeDecisionMemory` / `acknowledgment_hash`.
 
-### Concrete Gaps (Evidenced by Live Experiment `CI-308110` + Code Audit)
-1. **Non-BYOO `council_start` MCP defaults (`apps/hub/src/mcp.ts` `council_start` / `defaultSeats`):** Default `seats` hardcodes `chairSeatId: 'devin-council-bot'` and three `manual` seats instead of auto-selecting live autonomous Hub backends (paired runner CLIs, opted-in hosted cloud + `hub-chair`, or local Ollama). MCP `council_start` also omits `enableWebGrounding`, `includeDecisionMemory`, and idempotency keys.
-2. **No MCP capability discovery:** War Room has `GET /api/capabilities`, but MCP has no `council_capabilities` tool for an orchestrator to discover online runners, local models, or configured cloud providers before convening.
-3. **Unattested vs. relayed provenance (`CI-308110` finding):** `apps/hub/src/mcp.ts` rightly preserved fail-closed attestation—stripping `vendorVerified: false` on unattested seats and rejecting unattested Chair publication with `VENDOR_MISMATCH`—but `Contribution` lacks a distinct `relayed_by_orchestrator` classification and `VENDOR_MISMATCH` lacks structured remediation guidance.
-4. **Incomplete portable human inbox & continuity summary (`apps/hub/src/mcp.ts` `council_inbox` / `council_read`):** `council_inbox` omits `warRoomUrl`, `archived`, `openOwnerQuestions` (`ownerQueue`), `needsOwnerAction`, `latestDraftHash`, and `accepted` (`decisionRef`); `council_read` lacks a single compact continuity/handoff block for an incoming orchestrator.
-5. **No CAS guard on `council_steer`:** `council_steer` lacks optional `expected_brief_revision`, allowing two orchestrators to blindly stack conflicting steers without detecting stale context.
-
-### Complexity & Redundancy to Avoid
-* **Retire Devin-privileged defaults:** Treat Devin as one optional orchestrator/Chair/seat alongside all others—never the hardcoded MCP default.
-* **No new lock server, project tracker, or shared inbox DB:** Monotonic `briefRevision` CAS + `draftHash` binding + read-only `council_inbox` aggregation are sufficient and keep Council It independent of Code Mower.
-* **Never weaken `council:vendor_verified` or `VENDOR_MISMATCH`:** Fix orchestrator ergonomics via Hub-managed autonomous execution and explicit relayed provenance, not weaker attestation.
+### Gaps Mapped to the Four Requirements
+1. **Req 1 — Orchestrator-to-Chair Handoff (Missing):** No structured handoff tool or durable `HandoffRecord` (`received -> assigned -> read -> acted_on`) lets an orchestrator pass external proposals, critiques, and a preliminary synthesis to an authenticated Chair without impersonating the Chair or bumping `briefRevision`.
+2. **Req 2 — Auth Preflight & Non-Destructive Recovery (Partial):** `handoffTrace` records `wake_sent` (`HTTP 200`) but does not verify whether a valid Chair credential exists before dispatch, does not distinguish delivery from authenticated read/start, lacks structured `blockerCode` diagnostics, and lacks `council_recover` / `POST /api/councils/:id/recover` to refresh expired Chair leases or swap Chairs without mutating `briefRevision`.
+3. **Req 3 — External Deliberation Import & Provenance (Partial):** `council_post` only tracks `vendorVerified?: boolean`; it lacks structured external provenance (`sourceOrchestrator`, `sourceHarness`, `claimedParticipant`, `claimedModel`, `observedModel`, `sourceRef`), multi-item deliberation import, non-state `assuranceLevel` metadata, and actionable `VENDOR_MISMATCH` remediation.
+4. **Req 4 — Completion Contract, Portable Inbox & Stall UX (Partial):** `council_start` still defaults to `devin-council-bot` + `manual`; `council_inbox` and `council_read` omit structured completion/blocker/assurance/inbox fields; `council_steer` lacks `expected_brief_revision` CAS; War Room shows a bare `"Degraded"` pill instead of an actionable recovery banner.
 
 ---
 
-## 2. Simplest Viable BYOO Architecture
+## 3. Simplest Viable Architecture & Minimal MCP Surface
 
-### Five Explicit Roles (Strictly Separated)
-| Role | Responsibility | Boundary |
+### Five Separated Roles
+| Role | Responsibility | Security Boundary |
 | :--- | :--- | :--- |
-| **Owner** | Objectives, workspace ACLs, paid-cloud opt-in, final `Accept` | Only actor who can approve text (`draftHash`-bound, zero external actions). |
-| **Orchestrator** | Initiates, monitors, steers, summarizes, hands off | Interchangeable; advisory label only; never required to be Chair. |
-| **Chair** | Synthesizes proposals and adjudicates P0/P1 findings | Single-writer per draft; independently authenticated (`hub-chair`, runner ephemeral `council:chair`, or attested seat token). |
-| **Participant** | Blind Round 1 proposal + anonymized P0/P1/P2 critique | Server-attributed identity; independently verified seats count toward quorum. |
-| **Executor** | Performs separately authorized downstream work (e.g., Code Mower) | Strictly outside Council It; consumes read-only `decisionRef` only. |
+| **Owner** | Objectives, workspace ACLs, paid-cloud opt-in, final `Accept` | Only actor who approves text (`draftHash`-bound, zero external actions). |
+| **Orchestrator** | Starts, monitors, imports external context, hands off, steers | Interchangeable; advisory label only; never required to be Chair. |
+| **Chair** | Canonical synthesis, P0/P1 dispositions, anti-whitewashing | Single-writer per draft; independently authenticated (`hub-chair`, runner `council:chair`, or workspace Chair token). |
+| **Participant** | Independent Blind R1 proposals & anonymized critiques | Server-attributed identity; only verified seats satisfy verified quorum. |
+| **Executor** | Separately authorized downstream work (e.g., Code Mower) | External; consumes read-only `decisionRef` only. Never required. |
 
-### Hub-Owned Autonomous Execution
-An initiating agent makes two minimal tool calls and can immediately disconnect:
-1. `council_capabilities(workspaceId?)` -> returns available panels (`runner_cli`, `hosted_cloud`, `offline_ollama`, `manual`), online runner CLIs/Ollama models, configured cloud vendors, and valid Chair options.
-2. `council_start({ title, problem, panel: 'auto', chair: 'auto', deliberationDepth, allowPaidCloudSeats, enableWebGrounding, includeDecisionMemory, idempotencyKey })` -> Hub resolves a vendor-neutral panel (`runner_cli` if runner online -> `offline_ollama` if runner online with >= 2 local families -> `hosted_cloud` + `hub-chair` **only** if `allowPaidCloudSeats: true` -> `manual` fail-closed; zero silent paid spillover), returns `{ councilId, warRoomUrl, panelResolved, chairSeatId, wakes }`, and executes all rounds asynchronously via Hub + Runner.
+### Minimal MCP Tool Surface (+2 New Tools Beyond M10.1; Extend Existing Tools Elsewhere)
+Avoid tool proliferation (`council_import`, `council_status`, `council_result`, `council_preflight` are cleanly subsumed by existing tools):
+* **Extend `council_capabilities`:** Add workspace Chair credential readiness (`chairTokenHealth: { [seatId]: 'workspace_chair_active' | 'room_scoped_only' | 'missing' }`) without exposing token secrets.
+* **Extend `council_start`:** Replace Devin+`manual` defaults with `panel: 'auto' | 'runner_cli' | 'hosted_cloud' | 'offline_ollama' | 'manual'`, `chair: 'auto' | 'hub-chair' | 'runner_cli' | 'ollama' | '<seatId>'`, optional `idempotencyKey`, and advisory `orchestrator` metadata. `panel: 'auto'` resolves `runner_cli` -> `offline_ollama` (runner online & >= 2 distinct local families) -> `hosted_cloud` **only** if `allowPaidCloudSeats: true` -> `manual` fail-closed. Returns initial `chairReadiness` warnings before dispatch.
+* **Extend `council_post` (External Deliberation Import):** Accept optional `provenance: 'relayed_by_orchestrator'` and `externalEntries[]` (`claimedParticipant`, `claimedModel`, `observedModel?`, `sourceOrchestrator`, `sourceHarness`, `originalTimestamp?`, `sourceRef?`, `kind`, `summary`, `body`, `findings?`). Enforces four provenance tiers (`verified_vendor`, future `execution_receipt`, `relayed_by_orchestrator`, `unverified_direct`): only `verified_vendor` counts toward verified quorum or verified Chair; imported critiques remain visible and subject to `Quorate` dispositions.
+* **Add `council_handoff` (New):** Owner/orchestrator-to-Chair transfer (`council_id`, `expected_brief_revision`, `idempotency_key`, `preliminary_synthesis`, `disagreements[]`, `external_critiques[]`, `recommended_next_action`). Persists a `HandoffRecord` (`received -> assigned -> read -> acted_on`), wakes the authenticated Chair, and returns `{ handoffId, status, chairSeatId, assignmentId, chairReadiness }` without impersonating the Chair or bumping `briefRevision`.
+* **Add `council_recover` (New + `POST /api/councils/:id/recover`):** Owner-only recovery (`council_id`, `action: 'retry_assignment' | 'reassign_chair'`, `new_chair_seat_id?`, `expected_brief_revision`, `idempotency_key`). Refreshes expired/stalled Chair leases or swaps to another authorized Chair (`hub-chair`, runner CLI, etc.) while preserving `briefRevision`, prior contributions, and duplicate-execution fencing.
+* **Extend `council_read` & `council_inbox` (Completion, Diagnostics & Portable Inbox):** Return deterministic `completion` + `diagnostics` (`phase`, `chairSeatId`, `blockerCode`, `assuranceLevel`, `verifiedVendorCount`, `unverifiedContributionCount`, `quorumMet`, `latestDraftHash`, `openBlockingFindings`, `terminal`, `recommendedNextAction`, `warRoomUrl`, `decisionRef`) plus `council_inbox(include_archived?, needs_attention_only?)` with `openOwnerQuestions`.
+  * **Blocker codes:** `NONE`, `AUTH_REQUIRED`, `TOKEN_ROOM_MISMATCH`, `SEAT_NOT_GRANTED`, `CHAIR_SCOPE_MISSING`, `VENDOR_ATTESTATION_REQUIRED`, `ASSIGNMENT_EXPIRED`, `WAKE_UNACKNOWLEDGED`, `RUNNER_OFFLINE`, `PROVIDER_UNAVAILABLE`.
+  * **Assurance level (metadata only—zero extra state-machine states):** `verified_council` | `hybrid_council` | `externally_deliberated_chair_reviewed` | `advisory_insufficient_quorum`.
+* **Extend `council_steer`:** Optional `expected_brief_revision` CAS guard returning `STALE_BRIEF_REVISION` + current revision on concurrent orchestrator edits.
 
-### Three-Tier Provenance Model (Fail-Closed Attestation Preserved)
-| Provenance | How Established | Counts Toward Verified Quorum / Chair? |
-| :--- | :--- | :--- |
-| `verified_vendor` | Hub-invoked `byok_api` / `hub-chair`, paired runner ephemeral turn token, direct per-seat/Chair Bearer token for a verified vendor, or OAuth/owner token carrying `council:vendor_verified` matching seat vendor | **Yes** |
-| `unverified_direct` | Direct seat/OAuth post without `council:vendor_verified` or custom vendor | **No** (visible, clearly badged) |
-| `relayed_by_orchestrator` | Explicitly relayed contribution posted via an orchestrator token (`relayed: true` / `relayedFrom`) | **No** (visible with relay attribution; never satisfies verified quorum or verified Chair) |
+### Persistent Authenticated Chair Configuration & Immediate Devin Fix
+* **Recommended Model (Already Supported in Hub):** One revocable workspace-scoped Chair token per workspace (`councilId: null`, `scopes: ['council:read', 'council:post', 'council:chair', 'council:vendor_verified']`), which `checkRoomScope` confines strictly to councils in that workspace where `council.chairSeatId === auth.seatId` (no owner privileges, no non-chaired room access, no cross-workspace access). Compare with ephemeral per-turn tokens (used by paired runners over WSS): persistent workspace Chair tokens fit outbound-webhook external bots like Devin where the Hub cannot push secrets over a local WSS tunnel; long-term, `/settings` should expose 1-click list/rotate/revoke for workspace Chair tokens (never pasting secrets in ordinary agent chat).
+* **Smallest Immediate Fix for Devin on `councilit.ai` (Owner-Authorized Only — Not Executed Yet):**
+  1. Rotate Devin's `MCP_COUNCIL_IT_KEY` from the legacy `CI-PILOT-SUV` room-scoped token to a workspace-scoped `council:chair` token (`councilId: null`, `workspaceId: personal`, `seatId: devin-council-bot`, `vendor: cognition`) via `POST /api/councils/:id/tokens` with `scopes: ['council:read', 'council:post', 'council:chair', 'council:vendor_verified']` (and revoke the old SUV-locked token).
+  2. Do **not** weaken `checkRoomScope` or grant `council:owner`. Keep `CI-308110` untouched until the owner explicitly asks to recover it.
 
-When `VENDOR_MISMATCH` occurs, the Hub returns structured remediation (e.g., rerun with `panel: 'hosted_cloud'` / `panel: 'runner_cli'` + `chair: 'auto'`, or authenticate the Chair with its own `council:chair` token).
-
-### Minimal Portable MCP Floor & Continuity Contract
-* **Tools-first floor (JSON + concise text + canonical `warRoomUrl`):** `council_capabilities` (new), `council_start`, `council_inbox`, `council_read`, `council_open`, `council_wait`, `council_steer`, `council_accept`, plus existing participant/Chair tools (`council_post`, `council_propose_draft`, `council_ask_owner`, `council_unseal`). `SEP-3415`, Resources, and Prompts remain optional enhancements.
-* **Safe orchestrator handoff (no lock server):**
-  * Optional `expected_brief_revision` on `council_steer` rejects stale steers with `STALE_BRIEF_REVISION` + current revision.
-  * Optional `idempotencyKey` on `council_start` prevents duplicate council creation on retries/reconnects.
-  * Optional advisory `orchestrator` metadata (`{ clientName, updatedAt }`) recorded on start/steer for human visibility only (never authoritative for permissions).
-  * `council_read` includes a compact `continuitySummary` (`status`, `briefRevision`, `openOwnerQuestions`, `pendingSeats`, `latestDraftHash`, `openBlockingFindings`, `nextOwnerAction`, `warRoomUrl`, `decisionRef`).
-* **Portable Human Inbox & Optional Downstream Handoff:**
-  * `council_inbox(include_archived?, needs_attention_only?)` returns per-council `warRoomUrl`, `archived`, `openOwnerQuestions` (from `ownerQueue`), `needsOwnerAction`, `latestDraftHash`, and `decisionRef` (`{ councilId, workspaceId, title, briefRevision, draftVersion, draftHash, acceptedAt, warRoomUrl, scopeNote: 'text_only_no_external_action' }`).
-  * External aggregators (such as Code Mower's *Needs You* view) poll or subscribe read-only; authoritative answers and `Accept` remain in Council It. Council It never requires Code Mower or any engineering tool.
+### Actionable War Room Stall UX
+Replace the bare `"Degraded"` pill with a contextual banner driven by `diagnostics.blockerCode` (e.g., *"Chair synthesis blocked (`WAKE_UNACKNOWLEDGED` / `ASSIGNMENT_EXPIRED`): `devin-council-bot` received the wake (`HTTP 200`) but did not read or draft before lease expiry. 2 external contributions received."*), offering 1-click **Retry Chair Assignment**, **Switch Chair (e.g., Built-in Hub Chair)**, and **Inspect Seat Auth**.
 
 ---
 
-## 3. Agent Compatibility Matrix
+## 4. Agent Compatibility Matrix
 
-Status legend: **Verified** (tested live on `councilit.ai` / CI), **Documented** (vendor-documented or wired in code, pending end-to-end live BYOO run), **Planned** (not yet implemented or blocked on harness capability).
+Legend: **Verified** (tested live / CI), **Documented** (wired or vendor-documented, pending live BYOO run), **Planned**.
 
-| Harness | MCP Auth | Initiate (`council_start`) | Verified Participation | Chair Capability | Event Wake (`SEP-3415`/Webhook) | Poll / Schedule Fallback | Background Autonomy | Artifact Retrieval & Handoff |
+| Harness | MCP Auth | Initiate (`council_start`) | Verified Participation | Chair Capability | Event Wake | Poll Fallback | Background Autonomy | Handoff & Artifacts |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Grok Bot** | Documented (Custom MCP / Bearer) | Documented | Documented (via seat token) | Documented | Documented (`GROK_WEBHOOK_URL`) | Documented (Routines) | Documented | Documented |
-| **Claude Duet** | Verified (OAuth 2.1 DCR) | Verified | Verified (`council:vendor_verified`) | Documented | Planned (no inbound webhook) | Documented (Heartbeat/Manual) | Planned | Verified |
-| **ChatGPT Dot** | Verified (OAuth 2.1 DCR) | Verified | Verified (`council:vendor_verified`) | Documented | Documented (`SEP-3415` HMAC) | Verified (`council_wait` <= 50s) | Documented | Verified |
-| **Meta Muse** | Planned / Documented | Planned | Documented (Email/MCP) | Planned | Planned (Email bridge) | Documented (Scheduled check) | Planned | Planned |
-| **Gemini Agent / Tasks in Gemini** | Documented (OAuth 2.1 DCR) | Documented | Documented | Documented | Documented (Email trigger) | Documented (Saved Skill) | Documented | Documented |
-| **Antigravity** | Verified (OAuth / Bearer / CLI) | Verified | Verified (Runner `agy -p` / MCP) | Verified (Runner `council:chair`) | Verified (Runner WSS) | Verified (`council_wait`) | Verified (via Runner) | Verified |
-| **Devin** | Verified (Bearer `MCP_COUNCIL_IT_KEY`) | Verified | Verified (Seat token) | Verified (`council:chair` + Webhook) | Verified (`DEVIN_WEBHOOK_URL`) | Verified (`council_wait`) | Verified | Verified |
-| **Codex** | Verified (Runner `codex exec` / MCP) | Verified | Verified (Runner ephemeral token) | Verified (Runner `council:chair`) | Verified (Runner WSS) | Verified (`council_wait`) | Verified (via Runner) | Verified |
-| **Claude Code** | Verified (Runner `claude -p` / MCP) | Verified | Verified (Runner ephemeral token) | Verified (Runner `council:chair`) | Verified (Runner WSS) | Verified (`council_wait`) | Verified (via Runner) | Verified |
-| **T3 Code** | Verified (`CI-308110`, MCP) | Verified (`CI-308110`) | Relayed only unless per-vendor attested | Requires Hub/Runner Chair (`VENDOR_MISMATCH` verified) | Planned | Verified (`council_wait` / poll) | Via Hub Autonomous Mode | Verified (`CI-308110`) |
-
-Clients without inbound webhooks (e.g., Claude Duet, T3 Code, interactive IDE sessions) remain first-class interactive orchestrators because the **Hub owns council execution** after `council_start`.
+| **Grok Bot** | Documented (Bearer) | Documented | Documented (seat token) | Documented | Documented (`GROK_WEBHOOK_URL`) | Documented (Routines) | Documented | Documented |
+| **Claude Duet** | Verified (OAuth DCR) | Verified | Verified (`council:vendor_verified`) | Documented | Planned | Documented | Planned | Verified |
+| **ChatGPT Dot** | Verified (OAuth DCR) | Verified | Verified (`council:vendor_verified`) | Documented | Documented (`SEP-3415`) | Verified (`council_wait`) | Documented | Verified |
+| **Meta Muse** | Planned | Planned | Documented (Email) | Planned | Planned | Documented | Planned | Planned |
+| **Gemini / Tasks** | Documented (OAuth DCR) | Documented | Documented | Documented | Documented (Email) | Documented (Skill) | Documented | Documented |
+| **Antigravity** | Verified (OAuth/Bearer/CLI) | Verified | Verified (Runner `agy -p`) | Verified (Runner Chair) | Verified (Runner WSS) | Verified (`council_wait`) | Verified (Runner) | Verified |
+| **Devin** | Verified (Bearer; rotate to workspace Chair) | Verified | Verified (Seat token) | Verified (with workspace `council:chair`) | Verified (`DEVIN_WEBHOOK_URL`) | Verified (`council_wait`) | Verified | Verified |
+| **Codex** | Verified (Runner/MCP) | Verified | Verified (Runner token) | Verified (Runner Chair) | Verified (Runner WSS) | Verified (`council_wait`) | Verified (Runner) | Verified |
+| **Claude Code** | Verified (Runner/MCP) | Verified | Verified (Runner token) | Verified (Runner Chair) | Verified (Runner WSS) | Verified (`council_wait`) | Verified (Runner) | Verified |
+| **T3 Code** | Verified (`CI-308110`) | Verified (`CI-308110`) | Relayed unless per-vendor attested | Via `council_handoff` / Hub Chair | Planned | Verified (`council_wait`) | Via Hub Auto Panel | Verified (`CI-308110`) |
 
 ---
 
-## 4. Prioritized Roadmap (Milestone 10: BYOO)
+## 5. Prioritized Implementation Plan (Independently Reviewable `<= 350` LOC PRs)
 
-All slices target `<= 350` LOC per PR, reuse existing Hub/Runner/Protocol primitives, and require zero new infrastructure services.
+* **M10.1 (Completed — PRs #26 & #28):** Canonical War Room URLs, `mcp.<root>` browser & Google Sign-In bounce, `council_capabilities`, and MCP `council_start` `enableWebGrounding`/`includeDecisionMemory`/`acknowledgment_hash`.
+* **M10.2a (~260 LOC) — Autonomous `council_start` & Chair Auth Preflight:** Vendor-neutral `panel: 'auto'` / `chair: 'auto'` defaults (strict zero-silent-paid-spillover), `store.hasActiveChairToken(workspaceId, seatId)` preflight exposed in `council_capabilities` and `council_start` (`chairReadiness`), and structured `blockerCode` derivation.
+* **M10.2b (~260 LOC) — External Deliberation Import, Provenance & `VENDOR_MISMATCH` Remediation:** `council_post` `provenance` + `externalEntries[]` (strictly non-quorum, anti-whitewashing critiques preserved), `assuranceLevel` metadata, actionable `VENDOR_MISMATCH` remediation payload, and War Room/readout provenance badges.
+* **M10.3a (~280 LOC) — Non-Destructive Recovery & Explicit Orchestrator-to-Chair Handoff:** `council_recover` + `POST /api/councils/:id/recover` (`retry_assignment` / `reassign_chair` without bumping `briefRevision`) and `council_handoff` (durable `HandoffRecord` with `expected_brief_revision` + `idempotency_key` + Chair wake).
+* **M10.3b (~260 LOC) — Portable Human Inbox, Completion Contract & Actionable Stall UX:** Enriched `council_inbox` / `council_read` (`completion`, `diagnostics`, `openOwnerQuestions`, `continuitySummary`, `decisionRef`), `council_steer` `expected_brief_revision` CAS guard, `council_start` `idempotencyKey`, and War Room actionable Degraded/Blocked banner + 1-click Retry/Switch Chair actions.
+* **M10.4 (~220 LOC) — 15-Scenario `CI-308110` Regression Suite & Two-Week Pilot:** Automated Vitest fixture suite covering all 15 acceptance scenarios (T3+Devin handoff, HTTP 200 wake + denied room access, room-locked Chair token detection, non-destructive recovery, 4-proposal external import & non-quorum counts, Chair impersonation rejection, Chair synthesis adoption, duplicate handoff/webhook idempotency, steer during recovery, disconnect/reconnect, cross-orchestrator handoff, completion contract, cross-workspace rejection, standalone operation without T3/Code Mower), followed by a 2-week live pilot across `>= 2` interchangeable orchestrators.
 
-1. **M10.1 — MCP `council_capabilities` & `council_start` Grounding/Memory Parity (~140 LOC; canonical War Room URLs & `mcp.<root>` bounce already shipped in PR #26)**
-   * *(Completed in PR #26)* `HubAuthService.getWarRoomBaseUrl()` wired into MCP `council_start`, Slack, and Email Intake, plus browser `GET /` (preserving `?council=...` and host-only sessions) and `/auth/google/start` (preserving validated shared-cookie `return_to` within 2048 chars) bounces on `mcp.<root>`.
-   * *(Remaining)* Add read-only `council_capabilities` MCP tool and expose `enableWebGrounding` + `includeDecisionMemory` on MCP `council_start`.
-   * **Acceptance Criteria:** `council_capabilities` accurately reports workspace runner/Ollama/cloud availability without leaking cross-workspace data; MCP `council_start` supports `enableWebGrounding` (strictly disabled on `confidential`) and `includeDecisionMemory` matching REST parity.
-2. **M10.2 — Hub-Owned Autonomous `council_start` & 3-Tier Provenance (~300 LOC)**
-   * Replace hardcoded `devin-council-bot` + `manual` default in `mcp.ts` with `panel: 'auto' | 'runner_cli' | 'hosted_cloud' | 'offline_ollama' | 'manual'` and `chair: 'auto' | 'hub_chair' | 'runner_cli' | 'ollama' | '<seatId>'` (never triggering paid cloud without explicit `allowPaidCloudSeats: true`).
-   * Add explicit `provenance: 'verified_vendor' | 'unverified_direct' | 'relayed_by_orchestrator'` on contributions (fail-closed quorum excluding relayed/unverified posts) and actionable remediation hints on `VENDOR_MISMATCH`.
-   * **Acceptance Criteria:** Calling `council_start({ title, problem, panel: 'auto', deliberationDepth: 'thorough', allowPaidCloudSeats: true })` completes Blind R1 -> Synthesis -> Critique -> Revision unattended after the caller disconnects; relayed posts never count toward verified quorum; `VENDOR_MISMATCH` remains fail-closed with actionable remediation.
-3. **M10.3 — Portable Human Inbox, Continuity Handoff & `decisionRef` (~240 LOC)**
-   * Enrich `council_inbox` with `warRoomUrl`, `archived`, `openOwnerQuestions`, `needsOwnerAction`, `latestDraftHash`, `decisionRef`, and optional `include_archived` / `needs_attention_only` filters.
-   * Add optional `expected_brief_revision` CAS guard to `council_steer`, optional `idempotencyKey` to `council_start`, advisory `orchestrator` metadata, and compact `continuitySummary` + `decisionRef` in `council_read` / `council_accept`.
-   * **Acceptance Criteria:** A second orchestrator with zero prior chat history recovers full status, open questions, draft, and dissent in one `council_read`; stale concurrent steers fail with `STALE_BRIEF_REVISION`; duplicate `idempotencyKey` returns the original council without spawning a second run.
-4. **M10.4 — Cross-Harness Matrix Verification & Two-Week Dogfooding Pilot (Docs/Tests)**
-   * Exercise live MCP flows across accessible harnesses and promote verified cells from `Documented` to `Verified` in Section 3.
-   * **Acceptance Criteria:** Compatibility matrix backed by dated test council IDs; zero regressions in `npm run build && npm run typecheck && npm test`.
-
----
-
-## 5. Two-Week BYOO Dogfooding Pilot
-
-Run 6–8 real decisions (mix of non-engineering strategy/research/personal decisions + 1–2 optional architecture decisions) over two weeks once M10.1–M10.3 ship:
-* **Week 1 — Disconnect-Resilient Hub Execution & Orchestrator Handoff:**
-  1. Initiate a `thorough` council from **Orchestrator A** (e.g., T3 Code or ChatGPT Dot) using `council_capabilities` + `council_start(panel: 'auto')` and immediately close Orchestrator A's session.
-  2. Verify the Hub + Runner / Hosted Cloud completes Blind R1 -> Synthesis -> Round 2 Critique -> Revision unattended and surfaces `ready_to_accept` (or `needs_preference`).
-  3. Open **Orchestrator B** (e.g., Claude Duet, Antigravity, or Grok Bot), call `council_inbox(needs_attention_only: true)` and `council_read`, steer once with `expected_brief_revision`, and verify stale-revision rejection on a deliberate stale steer.
-* **Week 2 — Portable Inbox, Non-Engineering Independence & Optional Handoff:**
-  4. Run a pure non-engineering council (investment/strategy/personal) from start to `Accept` with zero Code Mower involvement; verify `decisionRef` and War Room export.
-  5. Test a relayed-contribution drill on a disposable test council to verify `relayed_by_orchestrator` is visibly badged, excluded from verified quorum, and `VENDOR_MISMATCH` returns actionable remediation.
-  6. Optionally pass one accepted engineering `decisionRef` (`councilId` + `draftHash` + `warRoomUrl`) into a separate engineering session to confirm clean read-only handoff without coupling.
-* **Exit Criteria:** `>= 2` interchangeable orchestrators complete real cross-session handoffs; `100%` of initiated autonomous councils survive client disconnect; `0` OAuth/deep-link failures; `0` attestation regressions.
+### Security Invariants & Measurable Success Criteria
+* **Invariants ([docs/SECURITY.md](SECURITY.md)):** Never weaken `checkRoomScope`, `council:vendor_verified`, or `VENDOR_MISMATCH`; never count relayed/unverified posts toward verified quorum; never auto-spill to paid cloud without `allowPaidCloudSeats: true`; never expose raw tokens or cross-workspace existence in diagnostics.
+* **Success Criteria:** `15/15` `CI-308110` regression scenarios pass in CI; `100%` of autonomous councils survive client disconnect; Chair recovery resumes synthesis with `0` `briefRevision` increments and `0` duplicate charges; `>= 2` interchangeable orchestrators complete live handoffs in the 2-week pilot.
 
 ---
 
 ## 6. Decisions Requiring Owner Input
 
-1. **`panel: 'auto'` fallback order when local runner CLIs & local Ollama are unavailable (Recommended: `runner_cli` -> `offline_ollama` -> `hosted_cloud` only when `allowPaidCloudSeats: true` -> `manual` fail-closed):** Preserves the non-negotiable zero-silent-paid-spillover invariant—an orchestrator must explicitly opt into `allowPaidCloudSeats: true` (bounded by default `$10` / max `$20` cap) for `auto` to choose `hosted_cloud`.
-2. **Allowing explicit `relayed_by_orchestrator` posts on `council_post` (Recommended: Yes, strictly non-quorum and visibly badged):** Gives orchestrators like T3 a transparent, honest way to record externally gathered drafts when desired without ever forging vendor attestation or inflating verified quorum—while steering default usage toward Hub-managed verified panels.
-3. **Implementation sequencing (Recommended: Ship remaining M10.1 `council_capabilities` + grounding/memory parity next, then M10.2 -> M10.3):** Canonical War Room URLs and the `mcp.<root>` OAuth bounce already shipped in PR #26; landing `council_capabilities` next gives orchestrators live discovery before changing `council_start` defaults and provenance.
+1. **Rotate Devin's `MCP_COUNCIL_IT_KEY` to a workspace-scoped `council:chair` token (Recommended: Yes, once you're ready to update Devin Brain):** Fixes Devin Chair access across all `personal` councils while keeping strict `chairSeatId` scoping and zero owner privileges. *(Alternative: rely on `hub-chair` / paired Mac Studio Runner Chair by default and reserve Devin for explicit engineering councils.)*
+2. **Preserve `CI-308110` untouched vs. recover it after M10.3a ships (Recommended: Keep `CI-308110` untouched as a historical artifact and run a fresh pilot council):** Preserves clean incident history while verifying recovery on automated fixtures and a new test council.
+3. **Proceed with M10.2a -> M10.2b -> M10.3a -> M10.3b -> M10.4 sequentially (Recommended: Yes):** Keeps every PR `<= 350` LOC, independently reviewable, and immediately testable against `CI-308110` failure modes.
