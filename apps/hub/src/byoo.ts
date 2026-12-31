@@ -165,34 +165,58 @@ export function resolveAutonomousPanelAndChair(params: {
   }
 
   if (requestedChair !== 'auto' && requestedChair !== chairSeatId) {
-    if (requestedChair === 'hub-chair') {
-      if (!params.allowPaidCloudSeats) throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'chair="hub-chair" requires explicit allowPaidCloudSeats=true.');
-      const chairVendor = firstHostedVendor(hostedProviders);
-      if (!chairVendor) throw new ProtocolError('PROVIDER_UNAVAILABLE', 'No hosted cloud provider configured for hub-chair.');
-      seats = replaceChairSeat(seats, { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 300 });
-      chairSeatId = 'hub-chair';
-    } else if (requestedChair === 'runner_cli') {
-      if (!runner.online || cliSeats.length === 0) throw new ProtocolError('RUNNER_OFFLINE', 'chair="runner_cli" requires an online runner with a subscription CLI.');
-      const pick = cliSeats[0];
-      seats = replaceChairSeat(seats, { seatId: pick.chairId, displayName: `${pick.displayName} (Chair)`, vendor: pick.vendor, vendorVerified: true, modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 900 });
-      chairSeatId = pick.chairId;
-    } else if (requestedChair === 'ollama') {
-      if (!runner.online || !rc?.ollama || ollamaFamilies.length === 0) throw new ProtocolError('PROVIDER_UNAVAILABLE', 'chair="ollama" requires an online runner with at least one local Ollama model.');
-      const pick = ollamaFamilies[0];
-      seats = replaceChairSeat(seats, { seatId: 'ollama-chair', displayName: `Ollama Chair (${pick.modelId})`, vendor: 'ollama', vendorVerified: true, modelId: pick.modelId, wakeMode: 'push_runner', role: 'chair', leaseSeconds: 900 });
-      chairSeatId = 'ollama-chair';
-    } else {
-      const isDevin = requestedChair === 'devin-council-bot';
-      seats = replaceChairSeat(seats, {
-        seatId: requestedChair, displayName: isDevin ? 'Devin Orchestrator' : requestedChair,
-        vendor: isDevin ? 'cognition' : 'custom', vendorVerified: isDevin, modelId: isDevin ? 'devin-bot' : 'vendor-managed',
-        wakeMode: isDevin && hasDevinWebhook ? 'push_devin_api' : 'manual', role: 'chair', leaseSeconds: 900,
-      });
-      chairSeatId = requestedChair;
-    }
+    const built = buildChairSeatForSelector({
+      chair: requestedChair,
+      allowPaidCloudSeats: params.allowPaidCloudSeats,
+      capabilities: params.capabilities,
+    });
+    seats = replaceChairSeat(seats, built);
+    chairSeatId = built.seatId;
   }
 
   return { panelResolved, chairSeatId, seats };
+}
+
+export function buildChairSeatForSelector(params: {
+  chair: string;
+  allowPaidCloudSeats: boolean;
+  capabilities: WorkspaceRuntimeCapabilities;
+}): CreateCouncilInput['seats'][number] {
+  const requestedChair = params.chair.trim();
+  if (!requestedChair || requestedChair === 'auto') {
+    throw new ProtocolError('INVALID_INPUT', 'chair selector must be hub-chair, runner_cli, ollama, or an explicit seat ID.');
+  }
+  const { runner, hostedProviders, hasDevinWebhook } = params.capabilities;
+  const rc = runner.online ? runner.capabilities : null;
+  const cliSeats: Array<{ seatId: string; chairId: string; displayName: string; vendor: ModelVendor }> = [
+    ...(rc?.claude ? [{ seatId: 'claude-code', chairId: 'claude-chair', displayName: 'Claude Code', vendor: 'anthropic' as const }] : []),
+    ...(rc?.codex ? [{ seatId: 'codex', chairId: 'codex-chair', displayName: 'Codex CLI', vendor: 'openai' as const }] : []),
+    ...(rc?.agy ? [{ seatId: 'antigravity', chairId: 'antigravity-chair', displayName: 'Antigravity CLI', vendor: 'google' as const }] : []),
+  ];
+  const ollamaFamilies = rc?.ollama ? getDistinctOllamaModels(rc.ollamaModels) : [];
+
+  if (requestedChair === 'hub-chair') {
+    if (!params.allowPaidCloudSeats) throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'chair="hub-chair" requires explicit allowPaidCloudSeats=true.');
+    const chairVendor = firstHostedVendor(hostedProviders);
+    if (!chairVendor) throw new ProtocolError('PROVIDER_UNAVAILABLE', 'No hosted cloud provider configured for hub-chair.');
+    return { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 300 };
+  }
+  if (requestedChair === 'runner_cli') {
+    if (!runner.online || cliSeats.length === 0) throw new ProtocolError('RUNNER_OFFLINE', 'chair="runner_cli" requires an online runner with a subscription CLI.');
+    const pick = cliSeats[0];
+    return { seatId: pick.chairId, displayName: `${pick.displayName} (Chair)`, vendor: pick.vendor, vendorVerified: true, modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 900 };
+  }
+  if (requestedChair === 'ollama') {
+    if (!runner.online || !rc?.ollama || ollamaFamilies.length === 0) throw new ProtocolError('PROVIDER_UNAVAILABLE', 'chair="ollama" requires an online runner with at least one local Ollama model.');
+    const pick = ollamaFamilies[0];
+    return { seatId: 'ollama-chair', displayName: `Ollama Chair (${pick.modelId})`, vendor: 'ollama', vendorVerified: true, modelId: pick.modelId, wakeMode: 'push_runner', role: 'chair', leaseSeconds: 900 };
+  }
+  const isDevin = requestedChair === 'devin-council-bot';
+  return {
+    seatId: requestedChair, displayName: isDevin ? 'Devin Orchestrator' : requestedChair,
+    vendor: isDevin ? 'cognition' : 'custom', vendorVerified: isDevin, modelId: isDevin ? 'devin-bot' : 'vendor-managed',
+    wakeMode: isDevin && hasDevinWebhook ? 'push_devin_api' : 'manual', role: 'chair', leaseSeconds: 900,
+  };
 }
 
 function hasRunnerCapabilityForSeat(seat: SeatConfig, rc: NonNullable<RunnerStatus['capabilities']>): boolean {
