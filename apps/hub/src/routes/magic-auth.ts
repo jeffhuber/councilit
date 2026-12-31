@@ -3,6 +3,7 @@ import express, { type Express, type Request, type Response } from 'express';
 import { escapeHtml, hashToken, type HubAuthService } from '../auth.js';
 import { resolveMailFromAddress } from '../mail.js';
 import type { CouncilStore } from '../store.js';
+import { isValidInviteCodeFormat } from './invites.js';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/, TOKEN_RE = /^[A-Za-z0-9_-]{16,256}$/;
 const DEFAULT_TTL_MS = 15 * 60 * 1000, MAX_TRACKED_KEYS = 2000;
@@ -50,6 +51,15 @@ export function mountMagicAuthRoutes(app: Express, deps: MagicAuthRouteDeps): { 
     if (!resp.ok) throw new Error(`Resend API error (${resp.status})`);
   };
 
+  const wantsHtml = (req: Request) => String(req.headers.accept ?? '').includes('text/html') && !String(req.headers.accept ?? '').includes('application/json');
+  const sendMagicSent = (req: Request, res: Response) => {
+    if (wantsHtml(req)) {
+      res.status(200).type('html').send(htmlPage('Check Your Email', `<h2 style="margin:0 0 10px;">Check your email</h2><p style="color:#475569;font-size:14px;line-height:1.5;">${escapeHtml(GENERIC_SENT_MSG)}</p><p><a href="/">Back to Council It</a></p>`));
+      return;
+    }
+    res.status(200).json({ ok: true, message: GENERIC_SENT_MSG });
+  };
+
   app.post('/auth/magic/request', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!auth.isAllowedCsrfOrigin(req)) { res.status(403).json({ error: 'csrf_origin_mismatch' }); return; }
@@ -61,16 +71,29 @@ export function mountMagicAuthRoutes(app: Express, deps: MagicAuthRouteDeps): { 
     if (!recentIp || !recentEmail) { res.status(429).json({ error: 'rate_limited' }); return; }
     recentIp.push(now); ipHits.set(ip, recentIp); recentEmail.push(now); emailHits.set(email, recentEmail);
     const access = await auth.resolveUserAccess(email);
-    if (!access || access.allowedWorkspaces.length === 0) { res.status(200).json({ ok: true, message: GENERIC_SENT_MSG }); return; }
+    const rawInvite = typeof req.body?.inviteCode === 'string' ? req.body.inviteCode.trim() : '';
+    const inviteCodeHash = isValidInviteCodeFormat(rawInvite) ? hashToken(rawInvite) : null;
+    if (!access || access.allowedWorkspaces.length === 0) {
+      const [existingDb, existingQuota] = await Promise.all([store.getUserAccess(email), store.getUserQuota(email)]);
+      const isRevoked = Boolean((existingDb && existingDb.allowedWorkspaces.length === 0) || existingQuota);
+      if (isRevoked || !(await auth.canProvisionNewUser(inviteCodeHash))) {
+        sendMagicSent(req, res);
+        return;
+      }
+    }
     const rawToken = randomBytes(32).toString('base64url');
-    await store.saveMagicLinkToken({ tokenHash: hashToken(rawToken), email, purpose: 'login', expiresAt: new Date(now + tokenTtlMs).toISOString(), createdAt: new Date(now).toISOString() });
+    await store.saveMagicLinkToken({
+      tokenHash: hashToken(rawToken), email, purpose: 'login',
+      inviteCodeHash: !access || access.allowedWorkspaces.length === 0 ? inviteCodeHash : null,
+      expiresAt: new Date(now + tokenTtlMs).toISOString(), createdAt: new Date(now).toISOString(),
+    });
     const from = resolveMailFromAddress(options?.fromAddress, process.env.MAGIC_LINK_FROM_ADDRESS, process.env.MAIL_FROM_ADDRESS);
     const verifyUrl = `${cleanBaseUrl}/auth/magic/verify?token=${encodeURIComponent(rawToken)}`;
     const html = `<p>Click below to sign in to <strong>Council It</strong>. This single-use link expires in 15 minutes.</p><p><a href="${escapeHtml(verifyUrl)}" style="display:inline-block;padding:10px 18px;background:#0f172a;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Sign in to Council It</a></p><p style="color:#64748b;font-size:12px;">Or copy this URL: ${escapeHtml(verifyUrl)}</p>`;
     const text = `Sign in to Council It (expires in 15 minutes, single-use):\n\n${verifyUrl}\n`;
     try { await sendMagicEmail({ to: email, from, subject: 'Sign in to Council It', html, text, verifyUrl, token: rawToken }); }
     catch (err) { console.error('[councilit-hub] magic link delivery failed:', err instanceof Error ? err.message : err); }
-    res.status(200).json({ ok: true, message: GENERIC_SENT_MSG });
+    sendMagicSent(req, res);
   });
 
   const magicVerifyCookie = (val: string, maxAge: number, secure: boolean) =>
@@ -112,8 +135,11 @@ export function mountMagicAuthRoutes(app: Express, deps: MagicAuthRouteDeps): { 
     if (!originOk) { sendErr(403, 'csrf_origin_mismatch', 'Sign-In Blocked', 'Cross-origin sign-in request rejected.'); return; }
     const record = tokenHash ? await store.consumeMagicLinkToken(tokenHash) : null;
     if (!record) { sendErr(400, 'invalid_or_expired_token', 'Invalid or Expired Link', 'This sign-in link is invalid, expired, or already used.'); return; }
-    const access = await auth.resolveUserAccess(record.email);
-    if (!access || access.allowedWorkspaces.length === 0) { sendErr(403, 'access_revoked', 'Access Disabled', 'Your workspace access has been revoked.'); return; }
+    let access = await auth.resolveUserAccess(record.email);
+    if (!access || access.allowedWorkspaces.length === 0) {
+      access = await auth.provisionNewUserIfAllowed(record.email, '', record.inviteCodeHash);
+    }
+    if (!access || access.allowedWorkspaces.length === 0) { sendErr(403, 'access_revoked', 'Access Disabled', 'Your invite is no longer valid or your workspace access has been revoked.'); return; }
     const dbUser = await store.getUserAccess(record.email);
     const clearVerify = magicVerifyCookie('', 0, auth.getRequestOrigin(req).startsWith('https://'));
     const user = await auth.createSessionForUser(req, res, { email: record.email, name: dbUser?.displayName || record.email, allowedWorkspaces: access.allowedWorkspaces, finalizeWorkspaces: access.finalizeWorkspaces, isAdmin: access.isAdmin, authMethod: 'magic_link', extraCookies: [clearVerify] });

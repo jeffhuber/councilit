@@ -203,17 +203,24 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     const envFallbackFinalizeWorkspaces = auth.getEnvUserFinalizeWorkspaces()[email];
     try {
       let revokedSessions: string[] = [];
+      const existing = await store.getUserAccess(email);
       if (auth.isEnvSeededUser(email)) {
-        const existing = await store.getUserAccess(email);
         const now = new Date().toISOString();
         revokedSessions = await store.upsertUserAccess(
           { email, displayName: existing?.displayName ?? '', allowedWorkspaces: [], finalizeWorkspaces: [], isAdmin: false, createdAt: existing?.createdAt ?? now, updatedAt: now },
           { revokeSessions: true, actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces },
         );
       } else {
-        const del = await store.deleteUserAccess(email, { revokeSessions: true, actorAllowedWorkspaces });
-        if (!del.deleted) { res.status(404).json({ error: 'not_found' }); return; }
-        revokedSessions = del.revokedSessionIds;
+        if (!existing || existing.allowedWorkspaces.length === 0) { res.status(404).json({ error: 'not_found' }); return; }
+        const targetQuota = await store.getUserQuota(email);
+        const effectiveActorAllowed = actorAllowedWorkspaces && targetQuota?.workspaceId
+          ? [...actorAllowedWorkspaces, targetQuota.workspaceId]
+          : actorAllowedWorkspaces;
+        const now = new Date().toISOString();
+        revokedSessions = await store.upsertUserAccess(
+          { email, displayName: existing.displayName, allowedWorkspaces: [], finalizeWorkspaces: [], isAdmin: false, createdAt: existing.createdAt, updatedAt: now },
+          { revokeSessions: true, actorAllowedWorkspaces: effectiveActorAllowed },
+        );
       }
       auth.notifySessionsRevoked(revokedSessions);
       res.json({ ok: true, email, revokedSessions: revokedSessions.length });

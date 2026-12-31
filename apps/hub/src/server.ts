@@ -50,6 +50,7 @@ import { mountDemoRoutes } from './routes/demo.js';
 import { mountEmailIntakeRoutes } from './routes/email-intake.js';
 import { mountExportAndAttachmentRoutes } from './routes/exports.js';
 import { mountGoogleDocsRoutes } from './routes/google-docs.js';
+import { mountInviteRoutes } from './routes/invites.js';
 import { mountMagicAuthRoutes, type MagicAuthOptions } from './routes/magic-auth.js';
 import { mountMemoryRoutes } from './routes/memory.js';
 import { mountProjectRoutes } from './routes/projects.js';
@@ -566,6 +567,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     isRunnerOnline: (ws) => runnerBroker.isOnline(ws),
     isWorkspaceConfiguredByIntegration: (ws) => slackConfiguredWorkspaces.has(ws) || Boolean(devinWebhooksByWorkspace[ws]),
   });
+  mountInviteRoutes(app, { auth, store, requireWarRoomUser, isMagicLinkEnabled: magicAuth.isEnabled });
   mountGoogleDocsRoutes(app, {
     auth, store, sessionSecret: secrets.sessionSecret, sessionVerifySecrets: [...secrets.sessionVerifySecrets, ...(options.googleAuth?.sessionVerifySecrets ?? [])],
     ...gdocsOpts, fetchImpl: options.googleDocsFetchImpl ?? options.googleAuth?.fetchImpl, requireWarRoomUser, resolveAllowedWorkspace, mutateAuthorizedCouncilCas,

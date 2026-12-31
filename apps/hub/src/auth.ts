@@ -3,6 +3,10 @@ import type { Express, Request, Response } from 'express';
 import { type WorkspaceId, WorkspaceIdSchema } from '@councilit/shared';
 import type { CookieSessionAuthMethod, CouncilStore, OAuthClientRecord, SeatTokenRecord, UserSessionRecord } from './store.js';
 
+import { DEFAULT_INVITE_CREDIT_CAP_USD, DEFAULT_INVITE_MAX_COUNCILS, DEFAULT_INVITE_PER_COUNCIL_CAP_USD, isValidInviteCodeFormat } from './routes/invites.js';
+
+export type SignupMode = 'invite_only' | 'open_beta' | 'allowlist';
+
 export interface AuthContext {
   tokenId?: string | null;
   assignmentId?: string | null;
@@ -46,6 +50,7 @@ export interface GoogleAuthOptions {
   sessionCookieDomain?: string;
   userWorkspaces?: Record<string, UserWorkspaceGrantInput>;
   allowedPublicHosts?: string[];
+  signupMode?: SignupMode;
   fetchImpl?: typeof fetch;
   onSessionRevoked?: (sessionId: string) => void;
 }
@@ -248,6 +253,7 @@ export class HubAuthService {
   private readonly hasEnvSeededUsersConfigured: boolean;
   private readonly allowedPublicHosts: Set<string>;
   private readonly isLocalDevHub: boolean;
+  private readonly signupMode: SignupMode;
   private readonly fetchImpl: typeof fetch;
   private readonly trustedOAuthCallbackHosts: Set<string>;
   private readonly oauthRegisterAttempts = new Map<string, number[]>();
@@ -282,6 +288,11 @@ export class HubAuthService {
         ? Object.keys(this.userWorkspaces).length > 0
         : Object.keys(this.userWorkspaces).length > 0 || Boolean((process.env.COUNCIL_OWNER_EMAILS ?? '').trim() || (process.env.COUNCIL_USER_WORKSPACES ?? '').trim());
     this.allowedPublicHosts = buildAllowedPublicHosts(publicBaseUrl, googleOptions?.allowedPublicHosts);
+    const rawSignupMode = (googleOptions?.signupMode ?? process.env.COUNCIL_SIGNUP_MODE ?? 'invite_only').trim().toLowerCase();
+    this.signupMode =
+      rawSignupMode === 'open_beta' || rawSignupMode === 'allowlist' || rawSignupMode === 'invite_only'
+        ? rawSignupMode
+        : 'invite_only';
     this.fetchImpl = googleOptions?.fetchImpl ?? fetch;
     this.trustedOAuthCallbackHosts = new Set([
       ...KNOWN_OAUTH_CALLBACK_HOSTS,
@@ -292,6 +303,44 @@ export class HubAuthService {
 
   isGoogleSignInEnabled(): boolean {
     return Boolean(this.googleClientId && this.googleClientSecret);
+  }
+
+  getSignupMode(): SignupMode {
+    return this.signupMode;
+  }
+
+  async canProvisionNewUser(inviteCodeHash?: string | null): Promise<boolean> {
+    if (this.signupMode === 'allowlist' || (await this.needsBootstrap())) return false;
+    if (this.signupMode === 'open_beta') return true;
+    if (!inviteCodeHash) return false;
+    return Boolean(await this.store.findActiveBetaInviteByCodeHash(inviteCodeHash));
+  }
+
+  async provisionNewUserIfAllowed(
+    email: string,
+    displayName: string,
+    inviteCodeHash?: string | null,
+  ): Promise<{ allowedWorkspaces: WorkspaceId[]; finalizeWorkspaces: WorkspaceId[]; isAdmin: boolean } | null> {
+    if (this.signupMode === 'allowlist' || (await this.needsBootstrap())) return null;
+    const allowOpenBeta = this.signupMode === 'open_beta';
+    if (!allowOpenBeta && !inviteCodeHash) return null;
+    const provisioned = await this.store.provisionInvitedOrOpenUser({
+      email,
+      displayName,
+      inviteCodeHash: inviteCodeHash ?? null,
+      allowOpenBeta,
+      defaultQuota: {
+        maxCouncils: DEFAULT_INVITE_MAX_COUNCILS,
+        creditCapUsd: DEFAULT_INVITE_CREDIT_CAP_USD,
+        perCouncilCapUsd: DEFAULT_INVITE_PER_COUNCIL_CAP_USD,
+      },
+    });
+    if (!provisioned || provisioned.allowedWorkspaces.length === 0) return null;
+    return {
+      allowedWorkspaces: [...provisioned.allowedWorkspaces],
+      finalizeWorkspaces: [...(provisioned.finalizeWorkspaces ?? [])],
+      isAdmin: false,
+    };
   }
 
   getEnvUserWorkspaces(): Record<string, WorkspaceId[]> {
@@ -388,13 +437,16 @@ export class HubAuthService {
     return null;
   }
 
-  private signOAuthStateCookie(state: string, returnTo?: string): string {
-    const payload = Buffer.from(JSON.stringify({ s: state, ...(returnTo ? { r: returnTo } : {}) }), 'utf8').toString('base64url');
+  private signOAuthStateCookie(state: string, returnTo?: string, inviteCodeHash?: string): string {
+    const payload = Buffer.from(
+      JSON.stringify({ s: state, ...(returnTo ? { r: returnTo } : {}), ...(inviteCodeHash ? { i: inviteCodeHash } : {}) }),
+      'utf8',
+    ).toString('base64url');
     const sig = createHmac('sha256', this.sessionSecret).update(`oauth-state:${payload}`).digest('base64url');
     return `${payload}.${sig}`;
   }
 
-  private verifyOAuthStateCookie(rawCookie: string | undefined): { state: string; returnTo?: string } | null {
+  private verifyOAuthStateCookie(rawCookie: string | undefined): { state: string; returnTo?: string; inviteCodeHash?: string } | null {
     if (!rawCookie) return null;
     const dot = rawCookie.lastIndexOf('.');
     if (dot <= 0) return null;
@@ -403,9 +455,13 @@ export class HubAuthService {
     const matched = this.sessionVerifySecrets.some((s) => safeEqual(sig, createHmac('sha256', s).update(`oauth-state:${payload}`).digest('base64url')));
     if (!matched) return null;
     try {
-      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { s?: unknown; r?: unknown };
+      const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { s?: unknown; r?: unknown; i?: unknown };
       if (typeof parsed.s !== 'string' || !parsed.s) return null;
-      return { state: parsed.s, ...(typeof parsed.r === 'string' && parsed.r ? { returnTo: parsed.r } : {}) };
+      return {
+        state: parsed.s,
+        ...(typeof parsed.r === 'string' && parsed.r ? { returnTo: parsed.r } : {}),
+        ...(typeof parsed.i === 'string' && /^[a-f0-9]{64}$/.test(parsed.i) ? { inviteCodeHash: parsed.i } : {}),
+      };
     } catch { return null; }
   }
 
@@ -774,6 +830,7 @@ export class HubAuthService {
         googleSignInEnabled: this.isGoogleSignInEnabled(),
         magicLinkEnabled: Boolean(opts?.isMagicLinkEnabled?.()),
         needsBootstrap: await this.needsBootstrap(),
+        signupMode: this.getSignupMode(),
         user,
         ...(quota ? { quota } : {}),
       });
@@ -806,16 +863,20 @@ export class HubAuthService {
       }
       const state = randomBytes(20).toString('base64url');
       const returnTo = this.sanitizeOAuthReturnTo(typeof req.query.return_to === 'string' ? req.query.return_to : undefined, req);
+      const rawInvite = typeof req.query.invite === 'string' ? req.query.invite.trim() : '';
+      const validInvite = isValidInviteCodeFormat(rawInvite) ? rawInvite : '';
+      const inviteCodeHash = validInvite ? hashToken(validInvite) : undefined;
       const origin = this.getRequestOrigin(req);
       const canonicalOrigin = this.getCanonicalWarRoomRedirectOrigin(req);
       if (canonicalOrigin) {
+        const inviteQs = validInvite ? `invite=${encodeURIComponent(validInvite)}` : '';
         if (!returnTo) {
-          res.redirect(302, `${canonicalOrigin}/auth/google/start`);
+          res.redirect(302, `${canonicalOrigin}/auth/google/start${inviteQs ? `?${inviteQs}` : ''}`);
           return;
         }
         const absReturnTo = returnTo.startsWith('/') ? `${origin}${returnTo}` : returnTo;
         if (this.canShareSessionAcrossOrigins(canonicalOrigin, origin) && absReturnTo.length <= 2048) {
-          res.redirect(302, `${canonicalOrigin}/auth/google/start?return_to=${encodeURIComponent(absReturnTo)}`);
+          res.redirect(302, `${canonicalOrigin}/auth/google/start?return_to=${encodeURIComponent(absReturnTo)}${inviteQs ? `&${inviteQs}` : ''}`);
           return;
         }
       }
@@ -830,7 +891,7 @@ export class HubAuthService {
       url.searchParams.set('prompt', 'select_account');
       res.setHeader(
         'Set-Cookie',
-        this.formatCookie(OAUTH_STATE_COOKIE, this.signOAuthStateCookie(state, returnTo ?? undefined), 600, isHttps),
+        this.formatCookie(OAUTH_STATE_COOKIE, this.signOAuthStateCookie(state, returnTo ?? undefined, inviteCodeHash), 600, isHttps),
       );
       res.redirect(302, url.toString());
     });
@@ -887,14 +948,17 @@ export class HubAuthService {
           res.status(403).send('A verified Google email address is required.');
           return;
         }
-        const access = await this.resolveUserAccess(email);
+        let access = await this.resolveUserAccess(email);
+        if (!access || access.allowedWorkspaces.length === 0) {
+          access = await this.provisionNewUserIfAllowed(email, profile.name?.trim() || '', stateRecord.inviteCodeHash);
+        }
         if (!access || access.allowedWorkspaces.length === 0) {
           res.setHeader('Set-Cookie', clearStateCookie);
           res
             .status(403)
             .type('html')
             .send(
-              `<!doctype html><html><body style="font-family:system-ui;max-width:460px;margin:48px auto;padding:20px;"><h2>Access Not Enabled</h2><p><strong>${escapeHtml(email)}</strong> is not on the Council It allowlist yet.</p><p><a href="/">Back</a></p></body></html>`,
+              `<!doctype html><html><body style="font-family:system-ui;max-width:460px;margin:48px auto;padding:20px;"><h2>Invitation Required</h2><p><strong>${escapeHtml(email)}</strong> needs an active Council It invite link to get started.</p><p><a href="/">Back to Council It</a></p></body></html>`,
             );
           return;
         }
