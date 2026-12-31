@@ -126,8 +126,22 @@ export function BlindProposalsView({ council, imageUris, ownerKey, currentUserId
                 <div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 15 }}>
-                      {reveal && !c.sealed ? `${c.seatId} · ${c.vendor} (${c.modelId})` : council.anonMap[c.seatId] ?? 'Anonymous Proposal'}
+                      {reveal && !c.sealed
+                        ? `${c.seatId} · ${c.vendor} (${c.modelId})`
+                        : c.provenance === 'relayed_by_orchestrator'
+                          ? 'External Proposal (Relayed)'
+                          : council.anonMap[c.seatId] ?? 'Anonymous Proposal'}
                     </strong>
+                    {!c.sealed && c.provenance === 'relayed_by_orchestrator' && (
+                      <span className="pill" style={{ fontSize: 11, background: 'var(--warn-soft)', color: 'var(--warn)' }}>
+                        Relayed · Non-Quorum{reveal && c.externalMetadata?.claimedParticipant ? ` (${c.externalMetadata.claimedParticipant})` : ''}
+                      </span>
+                    )}
+                    {!c.sealed && c.provenance !== 'relayed_by_orchestrator' && c.vendorVerified === false && (
+                      <span className="pill" style={{ fontSize: 11, background: 'var(--warn-soft)', color: 'var(--warn)' }}>
+                        Unverified · Non-Quorum
+                      </span>
+                    )}
                     {voters.length > 0 && (
                       <span className="pill pill-accent" style={{ fontSize: 11 }}>
                         Voted by {voters.map((v) => v.evaluatorName || v.evaluatorId || 'Owner').join(', ')}
@@ -136,15 +150,17 @@ export function BlindProposalsView({ council, imageUris, ownerKey, currentUserId
                   </div>
                   {!c.sealed && <div style={{ fontSize: 13, color: 'var(--ink-secondary)', marginTop: 2 }}>{c.summary}</div>}
                 </div>
-                <button
-                  type="button"
-                  disabled={c.sealed}
-                  className={`btn btn-sm ${isWinner ? 'btn-primary' : ''}`}
-                  onClick={() => void onBlindVote(c.seatId)}
-                >
-                  <Star size={13} />
-                  {c.sealed ? 'Sealed' : isWinner ? 'Starred Best' : 'Star Best Proposal'}
-                </button>
+                {c.provenance !== 'relayed_by_orchestrator' && (
+                  <button
+                    type="button"
+                    disabled={c.sealed}
+                    className={`btn btn-sm ${isWinner ? 'btn-primary' : ''}`}
+                    onClick={() => void onBlindVote(c.seatId)}
+                  >
+                    <Star size={13} />
+                    {c.sealed ? 'Sealed' : isWinner ? 'Starred Best' : 'Star Best Proposal'}
+                  </button>
+                )}
               </div>
               {c.sealed ? (
                 <div className="card-subtle" style={{ fontSize: 13, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 8 }}>

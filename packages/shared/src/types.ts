@@ -176,6 +176,33 @@ export interface Assignment {
   cursor?: number;
 }
 
+export const ContributionProvenanceSchema = z.enum([
+  'verified_vendor',
+  'execution_receipt',
+  'relayed_by_orchestrator',
+  'unverified_direct',
+]);
+export type ContributionProvenance = z.infer<typeof ContributionProvenanceSchema>;
+
+export const ExternalContributionMetadataSchema = z
+  .object({
+    sourceOrchestrator: z.string().trim().min(1).max(120).optional(),
+    sourceHarness: z.string().trim().min(1).max(120).optional(),
+    claimedParticipant: z.string().trim().min(1).max(120).optional(),
+    claimedModel: z.string().trim().min(1).max(120).optional(),
+    observedModel: z.string().trim().min(1).max(120).optional(),
+    originalTimestamp: z.string().trim().min(1).max(64).optional(),
+    sourceRef: z.string().trim().min(1).max(300).optional(),
+  })
+  .strict();
+export type ExternalContributionMetadata = z.infer<typeof ExternalContributionMetadataSchema>;
+
+export type AssuranceLevel =
+  | 'verified_council'
+  | 'hybrid_council'
+  | 'externally_deliberated_chair_reviewed'
+  | 'advisory_insufficient_quorum';
+
 export interface Contribution {
   id: string;
   councilId: string;
@@ -184,6 +211,8 @@ export interface Contribution {
   actorName?: string;
   vendor: string;
   vendorVerified?: boolean;
+  provenance?: ContributionProvenance;
+  externalMetadata?: ExternalContributionMetadata;
   modelId: string;
   round: number;
   briefRevision: number;
