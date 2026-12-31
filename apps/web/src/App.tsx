@@ -9,7 +9,7 @@ import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSub
 import { DemoShowcaseView } from './components/DemoShowcaseView';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { INVITE_CODE_FORMAT_RE, LandingView, PENDING_DRAFT_STORAGE_KEY, PENDING_INVITE_STORAGE_KEY, type InvitePreview } from './components/LandingView';
-import { NewCouncilComposer, type CapabilitiesInfo } from './components/NewCouncilComposer';
+import { NewCouncilComposer, type CapabilitiesInfo, type UserQuotaSummary } from './components/NewCouncilComposer';
 import { SettingsView } from './components/SettingsView';
 import { ShareExportModal, safeHttpsUrl, type GoogleDocConflict } from './components/ShareExportModal';
 import { SharedBriefView } from './components/SharedBriefView';
@@ -89,6 +89,16 @@ function StudioApp() {
   });
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [user, setUser] = useState<SessionUser | null>(null);
+  const [userQuota, setUserQuota] = useState<UserQuotaSummary | null>(null);
+  const [powerUserPref] = useState<boolean | null>(() => {
+    try {
+      const saved = localStorage.getItem('councilit_power_user');
+      return saved === 'true' ? true : saved === 'false' ? false : null;
+    } catch { return null; }
+  });
+  const [pendingDraft, setPendingDraft] = useState<string>(() => {
+    try { return sessionStorage.getItem(PENDING_DRAFT_STORAGE_KEY) ?? ''; } catch { return ''; }
+  });
   const [authLoaded, setAuthLoaded] = useState(false);
   const [capabilities, setCapabilities] = useState<StudioCapabilities | null>(null);
   const [workspace, setWorkspace] = useState<WorkspaceId>('personal');
@@ -199,10 +209,16 @@ function StudioApp() {
         const me = (await meRes.json()) as {
           authenticated: boolean;
           user: SessionUser | null;
+          quota?: UserQuotaSummary | null;
         };
         setUser(me.user);
+        setUserQuota(me.quota ?? null);
         if (me.user) {
-          try { sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY); } catch { /* ignore */ }
+          try {
+            sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+            const savedDraft = sessionStorage.getItem(PENDING_DRAFT_STORAGE_KEY) ?? '';
+            if (savedDraft) setPendingDraft(savedDraft);
+          } catch { /* ignore */ }
           setInviteCode('');
         }
         if (me.user && !me.user.allowedWorkspaces.includes(workspace)) {
@@ -211,11 +227,22 @@ function StudioApp() {
         return;
       }
       setUser(null);
+      setUserQuota(null);
     } catch {
       setUser(null);
+      setUserQuota(null);
     } finally {
       setAuthLoaded(true);
     }
+  };
+
+  const refreshQuota = async () => {
+    try {
+      const res = await fetch('/auth/me', { headers: authHeadersRef.current, credentials: 'include' });
+      if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return;
+      const me = (await res.json()) as { authenticated?: boolean; quota?: UserQuotaSummary | null };
+      if (me.authenticated) setUserQuota(me.quota ?? null);
+    } catch { /* keep existing session on transient failure */ }
   };
 
   const loadSeqRef = useRef(0);
@@ -797,6 +824,8 @@ function StudioApp() {
     } catch { /* ignore */ }
     setOwnerKey('');
     setUser(null);
+    setUserQuota(null);
+    setPendingDraft('');
     setCouncils([]);
     setProjects([]);
     setMagicNotice(null);
@@ -1141,7 +1170,17 @@ function StudioApp() {
                   projects={projects}
                   defaultProjectId={activeProjectId === 'unassigned' ? null : activeProjectId}
                   capabilities={capabilities}
-                  onCreate={handleCreateCouncil}
+                  powerUserMode={powerUserPref ?? (Boolean(user.isAdmin) || !userQuota)}
+                  initialDraft={pendingDraft}
+                  onConsumeInitialDraft={() => {
+                    setPendingDraft('');
+                    try { sessionStorage.removeItem(PENDING_DRAFT_STORAGE_KEY); } catch { /* ignore */ }
+                  }}
+                  quota={userQuota}
+                  onCreate={async (payload) => {
+                    await handleCreateCouncil(payload);
+                    void refreshQuota();
+                  }}
                 />
               )}
 

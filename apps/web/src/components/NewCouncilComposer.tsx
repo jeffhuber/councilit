@@ -116,16 +116,47 @@ async function prepareBrowserFile(file: File): Promise<PendingAttachment> {
   return { filename: finalName, mimeType: finalMime, contentBase64, sizeBytes: blob.size, previewUrl };
 }
 
+export function deriveDecisionTitle(problem: string): string {
+  const firstLine = problem.trim().split(/\r?\n/)[0]?.trim() ?? '';
+  const firstSentence = firstLine.split(/(?<=[.!?])\s+/)[0]?.trim() ?? firstLine;
+  const candidate = (firstSentence || firstLine).trim();
+  if (candidate.length < 3) return 'New Decision';
+  return candidate.length <= 72 ? candidate : `${candidate.slice(0, 69).trimEnd()}...`;
+}
+
+export interface UserQuotaSummary {
+  maxCouncils: number;
+  councilsUsed: number;
+  creditCapUsd: number;
+  spendUsd: number;
+  perCouncilCapUsd: number;
+}
+
 interface Props {
   workspace: WorkspaceId;
   ownerKey: string;
   projects: Project[];
   defaultProjectId: string | null;
   capabilities: CapabilitiesInfo | null;
+  powerUserMode?: boolean;
+  initialDraft?: string;
+  onConsumeInitialDraft?: () => void;
+  quota?: UserQuotaSummary | null;
   onCreate: (payload: Record<string, unknown>) => Promise<void>;
 }
 
-export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProjectId, capabilities, onCreate }: Props) {
+export function NewCouncilComposer({
+  workspace,
+  ownerKey,
+  projects,
+  defaultProjectId,
+  capabilities,
+  powerUserMode = true,
+  initialDraft,
+  onConsumeInitialDraft,
+  quota,
+  onCreate,
+}: Props) {
   const hostedCount = capabilities
     ? Number(capabilities.hostedProviders.anthropic) + Number(capabilities.hostedProviders.openai) + Number(capabilities.hostedProviders.google)
     : 0;
@@ -138,22 +169,43 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   );
   const discoveredOllamaKey = discoveredOllamaModels.join('\n');
   const defaultPreset: SeatPreset =
-    workspace === 'personal'
-      ? isRunnerOnline
-        ? 'local_runner'
+    !powerUserMode
+      ? hostedAvailable
+        ? 'hosted_cloud'
+        : 'mcp_connected'
+      : workspace === 'personal'
+        ? isRunnerOnline
+          ? 'local_runner'
+          : hostedAvailable
+            ? 'hosted_cloud'
+            : 'local_runner'
         : hostedAvailable
           ? 'hosted_cloud'
-          : 'local_runner'
-      : hostedAvailable
-        ? 'hosted_cloud'
-        : 'mcp_connected';
+          : 'mcp_connected';
 
   const [title, setTitle] = useState('');
-  const [problem, setProblem] = useState('');
+  const [problem, setProblem] = useState(() => initialDraft?.trim() ?? '');
   const [category, setCategory] = useState<ProblemCategory>('general');
   const [projectId, setProjectId] = useState<string>(defaultProjectId ?? '');
   const [depth, setDepth] = useState<DeliberationDepth>('thorough');
   const [preset, setPreset] = useState<SeatPreset>(defaultPreset);
+  const effectivePreset: SeatPreset = powerUserMode
+    ? preset
+    : isRunnerOnline && !quota
+      ? 'local_runner'
+      : 'hosted_cloud';
+  const remainingCouncils = quota ? Math.max(0, quota.maxCouncils - quota.councilsUsed) : null;
+  const remainingCreditUsd = quota ? Math.max(0, quota.creditCapUsd - quota.spendUsd) : null;
+  const quotaExhausted = Boolean(
+    quota &&
+      (remainingCouncils === 0 || (effectivePreset === 'hosted_cloud' && remainingCreditUsd !== null && remainingCreditUsd <= 0)),
+  );
+  useEffect(() => {
+    if (initialDraft?.trim()) {
+      setProblem((prev) => (prev.trim() ? prev : initialDraft.trim()));
+      onConsumeInitialDraft?.();
+    }
+  }, [initialDraft, onConsumeInitialDraft]);
   const [dataClass, setDataClass] = useState<DataClass>('personal_nonsensitive');
   const [enableWebGrounding, setEnableWebGrounding] = useState<boolean>(false);
   const [constraintsText, setConstraintsText] = useState('');
@@ -226,11 +278,11 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [voiceState, setVoiceState] = useState<'idle' | 'listening' | 'transcribing'>('idle');
-  const voiceStopRef = useRef<(() => void) | null>(null), voiceStartingRef = useRef(false), unmountedRef = useRef(false), dataClassRef = useRef<DataClass>(dataClass), presetRef = useRef<SeatPreset>(preset);
-  dataClassRef.current = dataClass; presetRef.current = preset;
+  const voiceStopRef = useRef<(() => void) | null>(null), voiceStartingRef = useRef(false), unmountedRef = useRef(false), dataClassRef = useRef<DataClass>(dataClass), presetRef = useRef<SeatPreset>(effectivePreset);
+  dataClassRef.current = dataClass; presetRef.current = effectivePreset;
   const voiceBlocked = () => dataClassRef.current === 'confidential' || presetRef.current === 'offline_ollama';
   useEffect(() => { unmountedRef.current = false; return () => { unmountedRef.current = true; voiceStopRef.current?.(); }; }, []);
-  useEffect(() => { if (voiceBlocked() && voiceState === 'listening') voiceStopRef.current?.(); }, [dataClass, preset, voiceState]);
+  useEffect(() => { if (voiceBlocked() && voiceState === 'listening') voiceStopRef.current?.(); }, [dataClass, effectivePreset, voiceState]);
   const appendVoiceText = (text: string) => { const clean = text.trim(); if (!clean) return; setProblem((prev) => (prev.trim() ? `${prev.trimEnd()} ${clean}` : clean)); invalidateScan(); };
   const handleVoiceToggle = async () => {
     if (voiceState === 'transcribing') return;
@@ -436,19 +488,24 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     options: { skipClientScan?: boolean; acknowledgmentHash?: string | null; overrideProjectId?: string | null } = {},
   ) => {
     if (submitting || fetchingUrlRef.current || fetchingUrl || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle' || voiceStartingRef.current) return;
-    if (!t.trim() || p.trim().length < 5) {
-      setErrorMsg('Add a short title and at least a sentence describing the decision.');
+    if (p.trim().length < 5) {
+      setErrorMsg('Describe your decision in at least a short sentence.');
       return;
     }
-    if (preset === 'hosted_cloud' && !hostedAvailable) {
-      setErrorMsg('Hosted Cloud providers are not configured on this Hub yet.');
+    const resolvedTitle = t.trim() || deriveDecisionTitle(p);
+    if (quotaExhausted) {
+      setErrorMsg('You have used your introductory beta credits. Contact the Hub owner for more beta access.');
       return;
     }
-    if (preset === 'local_runner' && runnerChairUnavailableReason) {
+    if (effectivePreset === 'hosted_cloud' && !hostedAvailable) {
+      setErrorMsg('Hosted AI models are currently unavailable on this Hub. Ask the Hub owner to configure provider keys or enable Power User Mode in Settings.');
+      return;
+    }
+    if (effectivePreset === 'local_runner' && runnerChairUnavailableReason) {
       setErrorMsg(runnerChairUnavailableReason);
       return;
     }
-    if (preset === 'offline_ollama') {
+    if (effectivePreset === 'offline_ollama') {
       if (effectiveOllamaModels.length === 0) { setErrorMsg('Select or enter at least one local Ollama model (e.g. qwen2.5:14b, llama3.3:70b).'); return; }
       const badErr = effectiveOllamaModels.map(validateLocalOllamaSlug).find((e): e is string => Boolean(e)) ?? validateLocalOllamaSlug(effectiveOfflineChairModel);
       if (badErr) { setErrorMsg(badErr); return; }
@@ -457,7 +514,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     const activeProject = effectiveProjectId ? (projects.find((pr) => pr.id === effectiveProjectId) ?? null) : null;
     if (!options.skipClientScan) {
       const found = [
-        ...scanSensitiveData(t).map((m) => ({ kind: m.kind, label: m.label, preview: m.preview, field: 'Title' })),
+        ...scanSensitiveData(resolvedTitle).map((m) => ({ kind: m.kind, label: m.label, preview: m.preview, field: 'Title' })),
         ...scanSensitiveData(p).map((m) => ({ kind: m.kind, label: m.label, preview: m.preview, field: 'Problem' })),
         ...scanSensitiveData(cText).map((m) => ({ kind: m.kind, label: m.label, preview: m.preview, field: 'Constraints' })),
         ...(activeProject ? scanSensitiveData(activeProject.defaultContext).map((m) => ({ kind: m.kind, label: m.label, preview: m.preview, field: 'Project Context' })) : []),
@@ -476,23 +533,27 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const cfg = buildSeats(preset, {
+      const cfg = buildSeats(effectivePreset, {
         hostedProviders: capabilities?.hostedProviders,
         effectiveHostedModels: capabilities?.effectiveHostedModels,
         runnerChairChoice,
         ollamaModels: effectiveOllamaModels,
-        ollamaChairModel: preset === 'offline_ollama' ? effectiveOfflineChairModel : effectiveRunnerOllamaChairModel,
+        ollamaChairModel: effectivePreset === 'offline_ollama' ? effectiveOfflineChairModel : effectiveRunnerOllamaChairModel,
       });
       const constraints = cText.split('\n').map((l) => l.trim()).filter(Boolean);
+      const effectiveCap =
+        quota && cfg.allowPaidCloudSeats
+          ? Math.min(cfg.budgetCapUsd, quota.perCouncilCapUsd, Math.max(0, quota.creditCapUsd - quota.spendUsd))
+          : cfg.budgetCapUsd;
       await onCreate({
         workspaceId: workspace,
         projectId: effectiveProjectId,
-        title: t.trim(),
+        title: resolvedTitle,
         problem: p.trim(),
         category,
         dataClass,
         deliberationDepth: depth,
-        enableWebGrounding: preset === 'hosted_cloud' && dataClass !== 'confidential' && enableWebGrounding,
+        enableWebGrounding: effectivePreset === 'hosted_cloud' && dataClass !== 'confidential' && enableWebGrounding,
         ...(includeDecisionMemory ? { includeDecisionMemory: true } : {}),
         constraints,
         ...(options.acknowledgmentHash ? { acknowledgmentHash: options.acknowledgmentHash } : {}),
@@ -500,6 +561,7 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
           ? { attachments: attachments.map(({ filename, mimeType, contentBase64 }) => ({ filename, mimeType, contentBase64 })) }
           : {}),
         ...cfg,
+        budgetCapUsd: effectiveCap,
       });
     } catch (err) {
       const piiErr = err as Error & {
@@ -544,19 +606,34 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
   return (
     <div className="composer-wrap">
       <div className="composer-hero">
-        <h1>What decision should the council weigh?</h1>
-        <p>Three independent models think blind first, then critique each other before recommending a single path.</p>
+        <h1>What decision are you weighing?</h1>
+        <p>
+          {powerUserMode
+            ? 'Independent models think blind first, then critique each other before recommending a single path.'
+            : `${hostedCount >= 2 ? `${hostedCount} independent AI models` : 'Independent AI models'} weigh your question separately, challenge each other’s blind spots, and recommend one clear path.`}
+        </p>
+        {quota && (
+          <div style={{ marginTop: 8 }}>
+            <span className={`pill ${quotaExhausted ? 'pill-warn' : 'pill-ok'}`} style={{ fontSize: 11.5 }}>
+              {quotaExhausted
+                ? 'Introductory beta credits used'
+                : `${remainingCouncils} of ${quota.maxCouncils} free beta councils remaining`}
+            </span>
+          </div>
+        )}
       </div>
 
       <form className="composer-box" onSubmit={handleSubmit}>
-        <input
-          className="composer-title-input"
-          placeholder="Decision title (e.g. Should we buy or lease our next car?)"
-          value={title}
-          onChange={(e) => { setTitle(e.target.value); invalidateScan(); }}
-        />
+        {(powerUserMode || title.trim().length > 0 || showAdvanced) && (
+          <input
+            className="composer-title-input"
+            placeholder="Optional short title (auto-generated from your question if blank)"
+            value={title}
+            onChange={(e) => { setTitle(e.target.value); invalidateScan(); }}
+          />
+        )}
         <div style={{ position: 'relative' }}>
-          <textarea className="composer-problem-input" placeholder="Share the context, options on the table, and what a great outcome looks like..." value={problem} onChange={(e) => { setProblem(e.target.value); invalidateScan(); }} style={{ width: '100%', paddingRight: 96 }} />
+          <textarea className="composer-problem-input" placeholder="Describe the decision, the options on the table, and what matters most to you..." value={problem} onChange={(e) => { setProblem(e.target.value); invalidateScan(); }} style={{ width: '100%', paddingRight: 96 }} />
           <button type="button" className={`btn btn-sm ${voiceState === 'listening' ? 'btn-primary' : 'btn-ghost'}`} disabled={voiceState === 'transcribing'} aria-label={voiceState === 'listening' ? 'Stop voice input' : 'Start voice input'} title={voiceState === 'listening' ? 'Stop voice input' : '1-tap voice dictation'} onClick={() => void handleVoiceToggle()} style={{ position: 'absolute', top: 6, right: 6 }}>
             {voiceState === 'listening' ? <Square size={12} /> : <Mic size={13} />} {voiceState === 'listening' ? 'Stop' : voiceState === 'transcribing' ? 'Transcribing...' : 'Voice'}
           </button>
@@ -644,10 +721,12 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
               <Zap size={14} style={{ color: 'var(--accent)' }} />
-              Quick Synthesis
+              {powerUserMode ? 'Quick Synthesis' : 'Quick (~30s)'}
             </div>
             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
-              ~30s · {preset === 'hosted_cloud' ? '~$0.03' : preset === 'offline_ollama' ? '$0 local' : '$0'} · Blind Round 1 → Draft v1
+              {powerUserMode
+                ? `~30s · ${effectivePreset === 'hosted_cloud' ? '~$0.04' : effectivePreset === 'offline_ollama' ? '$0 local' : '$0'} · Blind Round 1 → Draft v1`
+                : '3 independent perspectives combined into one clear recommendation'}
             </div>
           </button>
 
@@ -658,39 +737,43 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13 }}>
               <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-              Thorough Critique
+              {powerUserMode ? 'Thorough Critique' : 'Thorough (~60s · Recommended)'}
             </div>
             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
-              ~60s · {preset === 'hosted_cloud' ? '~$0.12' : preset === 'offline_ollama' ? '$0 local' : '$0'} · Adds R2 peer critique → Draft v2
+              {powerUserMode
+                ? `~60s · ${effectivePreset === 'hosted_cloud' ? '~$0.12' : effectivePreset === 'offline_ollama' ? '$0 local' : '$0'} · Adds R2 peer critique → Draft v2`
+                : 'Adds a second round where models challenge each other’s blind spots'}
             </div>
           </button>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <select
-              className="select"
-              aria-label="Panel Fleet"
-              style={{ width: 'auto', padding: '6px 10px', fontSize: 12.5 }}
-              value={preset}
-              onChange={(e) => {
-                const next = e.target.value as SeatPreset;
-                setPreset(next);
-                invalidateScan();
-                if (next !== 'hosted_cloud') setEnableWebGrounding(false);
-              }}
-            >
-              <option value="hosted_cloud" disabled={!hostedAvailable}>
-                {hostedAvailable ? `Fast Cloud API (${hostedCount} Vendors · $10 cap)` : 'Fast Cloud API (unconfigured)'}
-              </option>
-              <option value="local_runner">Local Runner CLIs (Subscriptions · $0)</option>
-              <option value="offline_ollama">
-                {discoveredOllamaModels.length > 0
-                  ? `Local Ollama ($0 · zero cloud LLM APIs · ${discoveredOllamaModels.length} models)`
-                  : 'Local Ollama ($0 · zero cloud LLM APIs)'}
-              </option>
-              <option value="mcp_connected">Connected MCP Seats ($0)</option>
-            </select>
+            {powerUserMode && (
+              <select
+                className="select"
+                aria-label="Panel Fleet"
+                style={{ width: 'auto', padding: '6px 10px', fontSize: 12.5 }}
+                value={preset}
+                onChange={(e) => {
+                  const next = e.target.value as SeatPreset;
+                  setPreset(next);
+                  invalidateScan();
+                  if (next !== 'hosted_cloud') setEnableWebGrounding(false);
+                }}
+              >
+                <option value="hosted_cloud" disabled={!hostedAvailable}>
+                  {hostedAvailable ? `Fast Cloud API (${hostedCount} Vendors · $10 cap)` : 'Fast Cloud API (unconfigured)'}
+                </option>
+                <option value="local_runner">Local Runner CLIs (Subscriptions · $0)</option>
+                <option value="offline_ollama">
+                  {discoveredOllamaModels.length > 0
+                    ? `Local Ollama ($0 · zero cloud LLM APIs · ${discoveredOllamaModels.length} models)`
+                    : 'Local Ollama ($0 · zero cloud LLM APIs)'}
+                </option>
+                <option value="mcp_connected">Connected MCP Seats ($0)</option>
+              </select>
+            )}
             {projects.length > 0 && (
               <select
                 className="select"
@@ -705,16 +788,16 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
                 ))}
               </select>
             )}
-            {(preset === 'hosted_cloud' || preset === 'offline_ollama') && (
+            {powerUserMode && (effectivePreset === 'hosted_cloud' || effectivePreset === 'offline_ollama') && (
               <label
                 className="btn btn-ghost btn-sm"
                 style={{
                   gap: 6,
-                  cursor: preset === 'offline_ollama' || dataClass === 'confidential' ? 'not-allowed' : 'pointer',
-                  opacity: preset === 'offline_ollama' || dataClass === 'confidential' ? 0.55 : 1,
+                  cursor: effectivePreset === 'offline_ollama' || dataClass === 'confidential' ? 'not-allowed' : 'pointer',
+                  opacity: effectivePreset === 'offline_ollama' || dataClass === 'confidential' ? 0.55 : 1,
                 }}
                 title={
-                  preset === 'offline_ollama'
+                  effectivePreset === 'offline_ollama'
                     ? 'Disabled in 100% offline local mode'
                     : dataClass === 'confidential'
                       ? 'Disabled for confidential councils'
@@ -723,47 +806,49 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
               >
                 <input
                   type="checkbox"
-                  checked={preset === 'hosted_cloud' && dataClass !== 'confidential' && enableWebGrounding}
-                  disabled={preset === 'offline_ollama' || dataClass === 'confidential'}
+                  checked={effectivePreset === 'hosted_cloud' && dataClass !== 'confidential' && enableWebGrounding}
+                  disabled={effectivePreset === 'offline_ollama' || dataClass === 'confidential'}
                   onChange={(e) => setEnableWebGrounding(e.target.checked)}
                 />
                 <Globe size={13} />
                 Live Web Grounding
               </label>
             )}
-            <label
-              className="btn btn-ghost btn-sm"
-              style={{ gap: 6, cursor: 'pointer' }}
-              title="Attach up to 3 relevant prior accepted decisions from this workspace as read-only memory context"
-            >
-              <input
-                type="checkbox"
-                checked={includeDecisionMemory}
-                onChange={(e) => { setIncludeDecisionMemory(e.target.checked); invalidateScan(); }}
-              />
-              Decision Memory{includeDecisionMemory && memoryMatches.length > 0 ? ` (${memoryMatches.length})` : ''}
-            </label>
+            {powerUserMode && (
+              <label
+                className="btn btn-ghost btn-sm"
+                style={{ gap: 6, cursor: 'pointer' }}
+                title="Attach up to 3 relevant prior accepted decisions from this workspace as read-only memory context"
+              >
+                <input
+                  type="checkbox"
+                  checked={includeDecisionMemory}
+                  onChange={(e) => { setIncludeDecisionMemory(e.target.checked); invalidateScan(); }}
+                />
+                Decision Memory{includeDecisionMemory && memoryMatches.length > 0 ? ` (${memoryMatches.length})` : ''}
+              </label>
+            )}
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowAdvanced((v) => !v)}>
-              Chair &amp; Options
+              {powerUserMode ? 'Chair & Options' : 'Constraints & Options'}
               {showAdvanced ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
             </button>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            {preset === 'hosted_cloud' && (
+            {effectivePreset === 'hosted_cloud' && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--muted)' }}>
                 <ShieldCheck size={13} style={{ color: 'var(--ok)' }} />
-                Private API · Zero training retention{gatewayNote ? ` · ${gatewayNote}` : ''}
+                {powerUserMode ? `Private API · Zero training retention${gatewayNote ? ` · ${gatewayNote}` : ''}` : `Private · ${hostedCount} independent models`}
               </span>
             )}
-            {preset === 'offline_ollama' && (
+            {powerUserMode && effectivePreset === 'offline_ollama' && (
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--muted)' }}>
                 <ShieldCheck size={13} style={{ color: 'var(--ok)' }} />
                 $0 local inference · Zero cloud LLM APIs
               </span>
             )}
-            <button type="submit" className="btn btn-primary" disabled={submitting || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle'}>
-              {voiceState !== 'idle' ? (voiceState === 'listening' ? 'Stop voice to convene' : 'Transcribing voice...') : extractingVideo > 0 ? 'Extracting video frames...' : preparingFiles > 0 ? 'Preparing files...' : submitting ? 'Convening Council...' : 'Convene Council'}
+            <button type="submit" className="btn btn-primary" disabled={quotaExhausted || submitting || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle'}>
+              {voiceState !== 'idle' ? (voiceState === 'listening' ? 'Stop voice to convene' : 'Transcribing voice...') : extractingVideo > 0 ? 'Extracting video frames...' : preparingFiles > 0 ? 'Preparing files...' : submitting ? 'Starting Council...' : powerUserMode ? 'Convene Council' : 'Ask the Council'}
               <ArrowRight size={14} />
             </button>
           </div>
@@ -979,8 +1064,10 @@ export function NewCouncilComposer({ workspace, ownerKey, projects, defaultProje
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--muted)' }}>
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
             <ShieldCheck size={13} style={{ color: 'var(--ok)' }} />
-            {preset === 'hosted_cloud'
-              ? `Private API · Not used for training · Hard $10.00 cap (max $20)${gatewayNote ? ` · ${gatewayNote}` : ''}`
+            {!powerUserMode
+              ? 'Private workspace · Your questions are never used to train AI models'
+              : effectivePreset === 'hosted_cloud'
+                ? `Private API · Not used for training · Hard $${(quota?.perCouncilCapUsd ?? 10).toFixed(2)} cap${gatewayNote ? ` · ${gatewayNote}` : ''}`
               : preset === 'offline_ollama'
                 ? 'Local Ollama inference only · $0 · Zero cloud LLM APIs · Web search disabled (brief stored on your Hub)'
                 : dataClass === 'confidential'

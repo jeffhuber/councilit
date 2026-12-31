@@ -33,14 +33,18 @@ export function BlindChoreography({ council, onUnseal }: ChoreographyProps) {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
         <div>
           <div style={{ fontFamily: 'var(--font-serif)', fontSize: 18, fontWeight: 600 }}>
-            {isBlind ? 'Blind Round 1 in Progress' : council.status === 'synthesizing' ? 'Unsealed in Unison — Chair Synthesizing' : 'Round 2 Peer Critique Running'}
+            {isBlind
+              ? 'Models Thinking Independently'
+              : council.status === 'synthesizing'
+                ? 'Combining Independent Perspectives'
+                : 'Cross-Checking for Blind Spots'}
           </div>
           <div style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 2 }}>
             {isBlind
-              ? 'Each model deliberates independently behind cryptographic sealing so no seat anchors the others.'
+              ? 'Each AI model answers privately first so none of them anchor or bias the others.'
               : council.status === 'synthesizing'
-                ? 'All independent proposals unsealed together. The Chair is now merging them into Draft v1.'
-                : 'Independent vendors are stress-testing Draft v1 with falsifiable P0–P2 critiques.'}
+                ? 'Independent answers are in. Synthesizing them into a single recommendation.'
+                : 'Independent models are stress-testing the first draft to catch risks and disagreements.'}
           </div>
         </div>
         {isBlind && (
