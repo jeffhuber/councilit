@@ -7,9 +7,36 @@ export interface AdminRouteDeps {
   auth: HubAuthService;
   store: CouncilStore;
   requireWarRoomUser: (req: Request, res: Response, isMutation?: boolean) => Promise<WarRoomUser | null>;
+  isRunnerOnline?: (workspaceId: WorkspaceId) => boolean;
+  isWorkspaceConfiguredByIntegration?: (workspaceId: WorkspaceId) => boolean;
 }
 
-export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser }: AdminRouteDeps): void {
+function hasWorkspaceEnvIntegration(id: WorkspaceId): boolean {
+  const upper = id.toUpperCase();
+  return [
+    `DEVIN_WEBHOOK_URL_${upper}`,
+    `DEVIN_WEBHOOK_SECRET_${upper}`,
+    `GOOGLE_DOCS_REFRESH_TOKEN_${upper}`,
+    `GOOGLE_DOCS_FOLDER_ID_${upper}`,
+    `GOOGLE_DOCS_ACCOUNT_EMAIL_${upper}`,
+    `COUNCIL_RUNNER_SECRET_${upper}`,
+    `CLAUDE_CODE_OAUTH_TOKEN_${upper}`,
+    `CODEX_HOME_${upper}`,
+    `COUNCIL_CLI_HOME_${upper}`,
+  ].some((k) => Boolean(process.env[k]?.trim()));
+}
+
+function isWorkspaceReferencedByGlobalEnv(id: WorkspaceId): boolean {
+  const csvMatches = (raw?: string) =>
+    (raw ?? '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean).includes(id);
+  return (
+    process.env.SLACK_DEFAULT_WORKSPACE?.trim().toLowerCase() === id ||
+    csvMatches(process.env.SLACK_ALLOWED_WORKSPACES) ||
+    csvMatches(process.env.COUNCIL_DEFAULT_WORKSPACES)
+  );
+}
+
+export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser, isRunnerOnline, isWorkspaceConfiguredByIntegration }: AdminRouteDeps): void {
   // Hub-owner-only user workspace access management (fail-closed: never allow workspace-scoped users to read or mutate the global directory)
   const requireAdminUser = async (req: Request, res: Response, isMutation = false): Promise<WarRoomUser | null> => {
     const user = await requireWarRoomUser(req, res, isMutation);
@@ -58,18 +85,7 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     const parsed = WorkspaceIdSchema.safeParse(body.id);
     if (!parsed.success) { res.status(400).json({ error: 'invalid_workspace_id' }); return; }
     const id = parsed.data;
-    const upper = id.toUpperCase();
-    const hasEnvScopedIntegration = [
-      `DEVIN_WEBHOOK_URL_${upper}`,
-      `DEVIN_WEBHOOK_SECRET_${upper}`,
-      `GOOGLE_DOCS_REFRESH_TOKEN_${upper}`,
-      `GOOGLE_DOCS_FOLDER_ID_${upper}`,
-      `GOOGLE_DOCS_ACCOUNT_EMAIL_${upper}`,
-      `COUNCIL_RUNNER_SECRET_${upper}`,
-      `CLAUDE_CODE_OAUTH_TOKEN_${upper}`,
-      `CODEX_HOME_${upper}`,
-      `COUNCIL_CLI_HOME_${upper}`,
-    ].some((k) => Boolean(process.env[k]?.trim()));
+    const hasEnvScopedIntegration = hasWorkspaceEnvIntegration(id);
     const existingWs = await auth.listKnownWorkspaces();
     if (existingWs.includes(id) || (hasEnvScopedIntegration && !admin.allowedWorkspaces.includes(id))) {
       res.status(409).json({ error: 'workspace_already_exists' });
@@ -93,6 +109,34 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
       await auth.grantSessionWorkspace(admin.sessionId, id);
     }
     res.status(201).json({ workspace: { id, displayName } });
+  });
+
+  app.delete('/api/admin/workspaces/:id', async (req: Request, res: Response) => {
+    const admin = await requireAdminUser(req, res, true);
+    if (!admin) return;
+    const parsed = WorkspaceIdSchema.safeParse(String(req.params.id ?? '').trim().toLowerCase());
+    if (!parsed.success) { res.status(400).json({ error: 'invalid_workspace_id' }); return; }
+    const id = parsed.data;
+    if (id === 'personal') { res.status(400).json({ error: 'cannot_delete_default_workspace' }); return; }
+    if (isCookieSessionAuth(admin.authMethod) && !admin.allowedWorkspaces.includes(id)) {
+      res.status(403).json({ error: 'forbidden_workspace' });
+      return;
+    }
+    const envUsesWorkspace = Object.values(auth.getEnvUserWorkspaces()).some((wsList) => wsList.includes(id));
+    if (
+      envUsesWorkspace ||
+      hasWorkspaceEnvIntegration(id) ||
+      isWorkspaceReferencedByGlobalEnv(id) ||
+      isWorkspaceConfiguredByIntegration?.(id) ||
+      isRunnerOnline?.(id)
+    ) {
+      res.status(409).json({ error: 'workspace_not_empty' });
+      return;
+    }
+    const outcome = await store.deleteEmptyWorkspace(id);
+    if (outcome === 'not_found') { res.status(404).json({ error: 'not_found' }); return; }
+    if (outcome === 'not_empty') { res.status(409).json({ error: 'workspace_not_empty' }); return; }
+    res.json({ ok: true, id });
   });
 
   app.post('/api/admin/users', async (req: Request, res: Response) => {
