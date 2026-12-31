@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
-import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
+import { formatWorkspaceLabel, normalizeVendor, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
 export const CURRENT_SCHEMA_VERSION = '015_m10_member_capabilities';
@@ -62,6 +62,45 @@ export interface SeatTokenRecord {
   expiresAt?: string | null;
   revokedAt: string | null;
   createdAt: string;
+}
+
+export type ChairTokenReadiness =
+  | 'workspace_chair_active'
+  | 'room_scoped_chair_active'
+  | 'room_scoped_other_only'
+  | 'vendor_unverified_only'
+  | 'missing';
+
+export interface ChairTokenProbeOptions {
+  councilId?: string | null;
+  requiredVendor?: string | null;
+}
+
+function classifyChairTokens(
+  tokens: Array<{ councilId: string | null; scopes: string[]; vendor: string }>,
+  opts?: ChairTokenProbeOptions,
+): ChairTokenReadiness {
+  const reqVendor = opts?.requiredVendor ? normalizeVendor(opts.requiredVendor) : null;
+  const councilId = opts?.councilId ?? null;
+  let hasRoomMatch = false;
+  let hasRoomOther = false;
+  let hasVendorMismatch = false;
+  for (const t of tokens) {
+    if (!t.scopes.includes('council:chair')) continue;
+    const vendorOk = !reqVendor || (t.scopes.includes('council:vendor_verified') && normalizeVendor(t.vendor) === reqVendor);
+    if (t.councilId === null) {
+      if (vendorOk) return 'workspace_chair_active';
+      hasVendorMismatch = true;
+    } else if (councilId && t.councilId === councilId) {
+      if (vendorOk) hasRoomMatch = true;
+      else hasVendorMismatch = true;
+    } else {
+      hasRoomOther = true;
+    }
+  }
+  if (hasRoomMatch) return 'room_scoped_chair_active';
+  if (hasVendorMismatch) return 'vendor_unverified_only';
+  return hasRoomOther ? 'room_scoped_other_only' : 'missing';
 }
 
 function isTokenExpired(t: SeatTokenRecord): boolean {
@@ -203,6 +242,7 @@ export interface CouncilStore {
   saveToken(record: SeatTokenRecord): Promise<void>;
   findTokenByHash(tokenHash: string): Promise<SeatTokenRecord | null>;
   findTokenById(id: string): Promise<SeatTokenRecord | null>;
+  getChairTokenReadiness(workspaceId: WorkspaceId, seatId: string, opts?: ChairTokenProbeOptions): Promise<ChairTokenReadiness>;
   revokeToken(id: string): Promise<void>;
   revokeTokensByAssignment(assignmentId: string): Promise<void>;
   saveOAuthClient(client: OAuthClientRecord): Promise<void>;
@@ -501,6 +541,13 @@ export class MemoryCouncilStore implements CouncilStore {
       if (t.id === id && !t.revokedAt && !isTokenExpired(t)) return { ...t };
     }
     return null;
+  }
+
+  async getChairTokenReadiness(workspaceId: WorkspaceId, seatId: string, opts?: ChairTokenProbeOptions): Promise<ChairTokenReadiness> {
+    const active = [...this.tokens.values()].filter(
+      (t) => !t.revokedAt && !isTokenExpired(t) && t.workspaceId === workspaceId && t.seatId === seatId,
+    );
+    return classifyChairTokens(active, opts);
   }
 
   async revokeToken(id: string): Promise<void> {
@@ -1257,6 +1304,22 @@ export class PostgresCouncilStore implements CouncilStore {
       revokedAt: r.revoked_at,
       createdAt: r.created_at,
     };
+  }
+
+  async getChairTokenReadiness(workspaceId: WorkspaceId, seatId: string, opts?: ChairTokenProbeOptions): Promise<ChairTokenReadiness> {
+    const res = await this.pool.query(
+      `SELECT council_id, scopes, vendor FROM seat_tokens
+       WHERE workspace_id = $1 AND seat_id = $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW())`,
+      [workspaceId, seatId],
+    );
+    return classifyChairTokens(
+      res.rows.map((r) => ({
+        councilId: (r.council_id as string | null) ?? null,
+        scopes: Array.isArray(r.scopes) ? (r.scopes as string[]) : [],
+        vendor: String(r.vendor ?? 'custom'),
+      })),
+      opts,
+    );
   }
 
   async revokeToken(id: string): Promise<void> {

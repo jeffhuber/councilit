@@ -417,7 +417,7 @@ describe('Council It Hub — OAuth 2.1 DCR, Room-Scoped MCP, SEP-3415 Events & A
     const famStart = await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${ownerKey}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'council_start', arguments: { id: 'CI-FAM-START', workspaceId: 'family', title: 'Fam', problem: 'Test family default chair' } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'council_start', arguments: { id: 'CI-FAM-START', workspaceId: 'family', title: 'Fam', problem: 'Test family default chair', chair: 'devin-council-bot' } } }),
     });
     expect(famStart.status).toBe(200);
     const famDetail = (await (await fetch(`${baseUrl}/api/councils/CI-FAM-START`, { headers: { Authorization: `Bearer ${ownerKey}` } })).json()) as { council: { seats: Array<{ seatId: string; wakeMode: string }> } };
