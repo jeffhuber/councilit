@@ -660,12 +660,12 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         res.status(400).json({ error: 'invalid_budget_cap_usd' });
         return;
       }
+      const isPaidRequest = rawBody.allowPaidCloudSeats === true;
       const userQuota = !user.isAdmin ? ((await store.getUserQuota(user.email)) ?? (await store.getUserQuotaByWorkspace(resolvedWs))) : null;
       if (userQuota && isPaidRequest && userQuota.workspaceId && userQuota.workspaceId !== resolvedWs) {
         res.status(403).json({ error: 'quota_workspace_mismatch', message: 'Paid introductory credits can only be used in your personal workspace.' });
         return;
       }
-      const isPaidRequest = rawBody.allowPaidCloudSeats === true;
       if (isPaidRequest) {
         const dailyCap = cloudSeats.getDailySpendCapUsd();
         if ((await store.getGlobalHostedSpendLast24h()) >= dailyCap) {
