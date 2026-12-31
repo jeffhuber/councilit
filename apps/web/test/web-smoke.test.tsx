@@ -8,6 +8,7 @@ import { AdminAccessModal } from '../src/components/AdminAccessModal';
 import { BootstrapWizard } from '../src/components/BootstrapWizard';
 import { buildSeats, getHostedGatewayNote, pickDefaultOllamaModels, validateLocalOllamaSlug } from '../src/components/composerConfig';
 import { DecisionCanvas } from '../src/components/DecisionCanvas';
+import { LandingView } from '../src/components/LandingView';
 import { formatWorkspaceLabel, Sidebar } from '../src/components/Sidebar';
 
 const WEB_SRC_DIR = resolve(import.meta.dirname, '../src');
@@ -253,5 +254,32 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     expect(html).toContain('Retry Chair Assignment');
     expect(html).toContain('Switch to Built-in Hub Chair');
     expect(html).toContain('4 relayed contribution(s), 1 Chair handoff(s)');
+  });
+
+  it('renders consumer LandingView with invite banner and tucked-away admin token toggle', () => {
+    const landingHtml = renderToStaticMarkup(
+      React.createElement(LandingView, {
+        googleSignInEnabled: true,
+        magicLinkEnabled: true,
+        needsBootstrap: false,
+        inviteCode: 'ci_inv_1234567890abcdef1234',
+        invitePreview: { valid: true, label: 'Early Beta', maxCouncils: 20, creditCapUsd: 20, remainingUses: 1 },
+        magicEmail: '',
+        magicBusy: false,
+        magicNotice: null,
+        ownerKey: '',
+        showKeyLogin: false,
+        onMagicEmailChange: () => {},
+        onMagicSubmit: () => {},
+        onOwnerKeyChange: () => {},
+        onToggleKeyLogin: () => {},
+        onOpenBootstrap: () => {},
+      }),
+    );
+    expect(landingHtml).toContain('Get independent second opinions before you decide.');
+    expect(landingHtml).toContain('Beta Invite Active');
+    expect(landingHtml).toContain('20 free councils');
+    expect(landingHtml).toContain('/auth/google/start?invite=ci_inv_1234567890abcdef1234');
+    expect(landingHtml).toContain('Admin / CLI token');
   });
 });
