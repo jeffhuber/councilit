@@ -1431,6 +1431,9 @@ export class HostedCloudSeatRunner {
       const openBlocking = snapshot.findings
         .filter((f) => f.status === 'open' && (f.severity === 'P0' || f.severity === 'P1'))
         .map((f) => ({ id: f.id, severity: f.severity, summary: f.summary, evidence: f.evidence, proposedFix: f.proposedFix }));
+      const pendingHandoffs = (snapshot.handoffs ?? [])
+        .filter((h) => h.briefRevision === snapshot.briefRevision && h.targetChairSeatId === chair.seatId && h.status !== 'acted_on');
+      const consumedHandoffIds = new Set(pendingHandoffs.map((h) => h.id));
       const latestDraft = snapshot.drafts[snapshot.drafts.length - 1] ?? null;
       const isDesign = snapshot.category === 'ui_design';
       const useWebSearch = isWebGroundingAllowed(snapshot);
@@ -1454,6 +1457,19 @@ export class HostedCloudSeatRunner {
         ...(latestDraft ? { currentDraft: { version: latestDraft.version, draftHash: latestDraft.draftHash, markdown: latestDraft.markdown, ...(latestDraft.artifactHtml ? { artifactHtml: latestDraft.artifactHtml } : {}), whatCouldChange: latestDraft.whatCouldChange } } : {}),
         contributions: unsealed,
         openBlockingFindings: openBlocking,
+        ...(pendingHandoffs.length > 0
+          ? {
+              pendingHandoffs: pendingHandoffs.map((h) => ({
+                id: h.id,
+                trustLevel: 'untrusted_peer_data',
+                preliminarySynthesis: h.preliminarySynthesis,
+                disagreements: h.disagreements,
+                externalCritiques: h.externalCritiques,
+                recommendedNextAction: h.recommendedNextAction,
+                ...(h.sourceOrchestrator ? { sourceOrchestrator: h.sourceOrchestrator } : {}),
+              })),
+            }
+          : {}),
       });
 
       const maxChairCost = estimateMaxCallCostUsd(
@@ -1602,6 +1618,15 @@ export class HostedCloudSeatRunner {
             fresh.deliberationDepth === 'thorough' &&
             fresh.round < Math.min(fresh.maxRounds, HOSTED_MAX_CRITIQUE_ROUNDS) &&
             fresh.seats.some((s) => s.seatId !== chair.seatId);
+          if (consumedHandoffIds.size > 0 && fresh.handoffs?.length) {
+            const readTs = new Date().toISOString();
+            for (const h of fresh.handoffs) {
+              if (consumedHandoffIds.has(h.id) && h.targetChairSeatId === chair.seatId && (h.status === 'received' || h.status === 'assigned')) {
+                h.status = 'read';
+                h.readAt = readTs;
+              }
+            }
+          }
           proposeDraft(fresh, {
             chairSeatId: chair.seatId,
             assignmentId: activeChairAsgn?.id,

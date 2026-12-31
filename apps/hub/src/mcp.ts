@@ -20,6 +20,7 @@ import {
   proposeDraft,
   ProtocolError,
   recallDecisionMemory,
+  recordOrchestratorHandoff,
   recoverChairAssignment,
   retireExpiredAssignments,
   scanSensitiveData,
@@ -484,6 +485,28 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: false },
+  },
+  {
+    name: 'council_handoff',
+    title: 'Hand Off External Synthesis to Chair (Owner)',
+    description: 'Owner-only idempotent transfer of external synthesis, disagreements, and critiques to the authenticated Chair without impersonating the Chair.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        council_id: { type: 'string' },
+        expected_brief_revision: { type: 'number' },
+        idempotency_key: { type: 'string' },
+        preliminary_synthesis: { type: 'string' },
+        disagreements: { type: 'array', items: { type: 'string' } },
+        external_critiques: { type: 'array', items: { type: 'string' } },
+        recommended_next_action: { type: 'string' },
+        source_orchestrator: { type: 'string' },
+        acknowledgment_hash: { type: 'string', description: 'Exact SHA-256 acknowledgmentHash when intentionally handing off text with sensitive credentials/PII.' },
+      },
+      required: ['council_id', 'expected_brief_revision', 'idempotency_key', 'preliminary_synthesis'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: true },
   },
 ];
 
@@ -1167,10 +1190,26 @@ export function mountMcpEndpoint(
               if (v.newCursor > prevCursor) setObserverCursor(obsKey, v.newCursor);
               return v;
             }
-            if (v.newCursor === prevCursor) return v;
-            if (council.paused && !council.pausedAt) council.pausedAt = prevUpdatedAt;
             const prevMs = Date.parse(council.updatedAt);
-            council.updatedAt = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
+            const readTs = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
+            let markedHandoffRead = false;
+            if (effectiveSeat === council.chairSeatId && council.handoffs?.length) {
+              for (const h of council.handoffs) {
+                if (h.briefRevision === council.briefRevision && h.targetChairSeatId === effectiveSeat && (h.status === 'received' || h.status === 'assigned')) {
+                  h.status = 'read';
+                  h.readAt = readTs;
+                  markedHandoffRead = true;
+                }
+              }
+              if (markedHandoffRead && v.pendingHandoffs) {
+                v.pendingHandoffs = v.pendingHandoffs.map((h) =>
+                  h.status === 'received' || h.status === 'assigned' ? { ...h, status: 'read', readAt: readTs } : h,
+                );
+              }
+            }
+            if (v.newCursor === prevCursor && !markedHandoffRead) return v;
+            if (council.paused && !council.pausedAt) council.pausedAt = prevUpdatedAt;
+            council.updatedAt = readTs;
             const saved = await deps.store.saveCouncilIfUnchanged(council, prevUpdatedAt, prevNextCursor, 'council.read', effectiveSeat);
             if (saved) return v;
           }
@@ -1253,12 +1292,14 @@ export function mountMcpEndpoint(
         );
         const hasVisibleAssignment =
           !initialRead.allowUnseatedObserver &&
-          council.assignments.some(
+          (council.assignments.some(
             (a) =>
               a.seatId === initialRead.seatId &&
               isAssignmentCurrentlyActive(council, a) &&
               (a.cursor === undefined || a.cursor > sinceCursor),
-          );
+          ) ||
+            (initialRead.seatId === council.chairSeatId &&
+              Boolean(council.handoffs?.some((h) => h.targetChairSeatId === initialRead.seatId && (h.cursor ?? 0) > sinceCursor))));
         const hasStatusTransition = Boolean(
           council.statusCursor !== undefined && council.statusCursor > sinceCursor,
         );
@@ -1281,10 +1322,26 @@ export function mountMcpEndpoint(
               if (v.newCursor > prevCursor) setObserverCursor(obsKey, v.newCursor);
               return v;
             }
-            if (v.newCursor === prevCursor) return v;
-            if (refreshed.paused && !refreshed.pausedAt) refreshed.pausedAt = prevUpdatedAt;
             const prevMs = Date.parse(refreshed.updatedAt);
-            refreshed.updatedAt = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
+            const readTs = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
+            let markedHandoffRead = false;
+            if (effectiveSeat === refreshed.chairSeatId && refreshed.handoffs?.length) {
+              for (const h of refreshed.handoffs) {
+                if (h.briefRevision === refreshed.briefRevision && h.targetChairSeatId === effectiveSeat && (h.status === 'received' || h.status === 'assigned')) {
+                  h.status = 'read';
+                  h.readAt = readTs;
+                  markedHandoffRead = true;
+                }
+              }
+              if (markedHandoffRead && v.pendingHandoffs) {
+                v.pendingHandoffs = v.pendingHandoffs.map((h) =>
+                  h.status === 'received' || h.status === 'assigned' ? { ...h, status: 'read', readAt: readTs } : h,
+                );
+              }
+            }
+            if (v.newCursor === prevCursor && !markedHandoffRead) return v;
+            if (refreshed.paused && !refreshed.pausedAt) refreshed.pausedAt = prevUpdatedAt;
+            refreshed.updatedAt = readTs;
             const saved = await deps.store.saveCouncilIfUnchanged(
               refreshed,
               prevUpdatedAt,
@@ -2021,6 +2078,104 @@ export function mountMcpEndpoint(
         return;
       }
 
+      if (toolName === 'council_handoff') {
+        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can submit an orchestrator-to-Chair handoff.');
+        if (authCtx.assignmentId) throw new ProtocolError('FORBIDDEN_ASSIGNMENT', 'Ephemeral turn tokens cannot submit orchestrator handoffs.');
+        const councilId = String(args.council_id ?? '');
+        const strList = (v: unknown, label: string): string[] | undefined => {
+          if (v === undefined) return undefined;
+          if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) {
+            throw new ProtocolError('INVALID_INPUT', `${label} must be an array of strings.`);
+          }
+          return v;
+        };
+        if (typeof args.idempotency_key !== 'string' || !args.idempotency_key.trim()) {
+          throw new ProtocolError('INVALID_INPUT', 'idempotency_key must be a non-empty string.');
+        }
+        if (typeof args.preliminary_synthesis !== 'string' || !args.preliminary_synthesis.trim()) {
+          throw new ProtocolError('INVALID_INPUT', 'preliminary_synthesis must be a non-empty string.');
+        }
+        if (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1) {
+          throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
+        }
+        if (args.recommended_next_action !== undefined && typeof args.recommended_next_action !== 'string') {
+          throw new ProtocolError('INVALID_INPUT', 'recommended_next_action must be a string.');
+        }
+        if (args.source_orchestrator !== undefined && typeof args.source_orchestrator !== 'string') {
+          throw new ProtocolError('INVALID_INPUT', 'source_orchestrator must be a string.');
+        }
+        const disagreements = strList(args.disagreements, 'disagreements');
+        const externalCritiques = strList(args.external_critiques, 'external_critiques');
+        const scanStrings = [
+          args.idempotency_key,
+          args.preliminary_synthesis,
+          ...(disagreements ?? []),
+          ...(externalCritiques ?? []),
+          ...(typeof args.recommended_next_action === 'string' ? [args.recommended_next_action] : []),
+          ...(typeof args.source_orchestrator === 'string' ? [args.source_orchestrator] : []),
+        ];
+        const hits = scanStrings.flatMap((t) => scanSensitiveData(t).map((m) => `${m.label} (${m.preview})`));
+        if (hits.length > 0) {
+          const expectedHash = `sha256:${sha256(JSON.stringify(scanStrings))}`;
+          const providedHash = typeof args.acknowledgment_hash === 'string' ? args.acknowledgment_hash.trim() : '';
+          if (providedHash !== expectedHash) {
+            fail(-32000, `Sensitive credentials or PII detected in handoff (${hits.join(', ')}). Redact or resend with acknowledgment_hash="${expectedHash}".`, {
+              code: 'SENSITIVE_DATA_DETECTED',
+              acknowledgmentHash: expectedHash,
+            });
+            return;
+          }
+        }
+        const outcome = await mutateCouncilCas(councilId, 'council.handoff', authCtx.seatId, (council) => {
+          checkRoomScope(authCtx, council, 'owner_control');
+          return recordOrchestratorHandoff(council, {
+            idempotencyKey: args.idempotency_key as string,
+            expectedBriefRevision: args.expected_brief_revision as number,
+            submittedBy: authCtx.seatId,
+            preliminarySynthesis: args.preliminary_synthesis as string,
+            disagreements,
+            externalCritiques,
+            recommendedNextAction: args.recommended_next_action as string | undefined,
+            sourceOrchestrator: args.source_orchestrator as string | undefined,
+          });
+        });
+        for (const revokedId of outcome.value.revokedAssignmentIds) {
+          await deps.store.revokeTokensByAssignment(revokedId);
+        }
+        const cap = deps.getWorkspaceCapabilities?.(outcome.council.workspaceId) ?? {
+          runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+          hostedProviders: { anthropic: false, openai: false, google: false },
+          hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
+        };
+        const chairSeatObj = outcome.council.seats.find((s) => s.seatId === outcome.council.chairSeatId)!;
+        const chairTokenStatus =
+          chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
+            ? undefined
+            : await deps.store.getChairTokenReadiness(outcome.council.workspaceId, outcome.council.chairSeatId, {
+                councilId: outcome.council.id,
+                requiredVendor: chairSeatObj.vendorVerified && chairSeatObj.vendor !== 'custom' ? chairSeatObj.vendor : null,
+              });
+        const chairReadiness = assessChairReadiness({
+          chairSeat: chairSeatObj,
+          allowPaidCloudSeats: Boolean(outcome.council.allowPaidCloudSeats),
+          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(outcome.council.workspaceId)) },
+          tokenStatus: chairTokenStatus,
+        });
+        const wakes =
+          !outcome.value.deduplicated && outcome.value.woken
+            ? await safeDispatchWake({
+                eventType: 'council.round_opened',
+                council: outcome.council,
+                targetSeats: [outcome.council.chairSeatId],
+                detail: `Orchestrator handoff ${outcome.value.handoff.id} ready for Chair review on ${outcome.council.id}.`,
+                idempotencySalt: `handoff:${outcome.value.handoff.id}`,
+              })
+            : [];
+        if (!outcome.value.deduplicated && outcome.value.woken) deps.onHostedCloudTrigger?.(outcome.council);
+        toolResult({ handoff: outcome.value.handoff, deduplicated: outcome.value.deduplicated, chairSeatId: outcome.council.chairSeatId, chairReadiness, wakes });
+        return;
+      }
+
       fail(-32601, `Unknown tool '${toolName}'.`);
     } catch (err) {
       if (err instanceof ProtocolError) {
@@ -2031,7 +2186,7 @@ export function mountMcpEndpoint(
             blockerCode: 'VENDOR_ATTESTATION_REQUIRED',
             remediation:
               calledTool === 'council_propose_draft'
-                ? 'This token is not authenticated as the verified Chair seat. Do not impersonate the Chair; start with an autonomous Chair (panel="auto" / chair="hub-chair" / chair="runner_cli") or have the authenticated Chair publish the canonical draft.'
+                ? 'This token is not authenticated as the verified Chair seat. Do not impersonate the Chair; start with an autonomous Chair (panel="auto" / chair="hub-chair" / chair="runner_cli") or transfer external synthesis via council_handoff.'
                 : 'This token cannot write as this vendor-verified seat. Authenticate with a matching vendor-attested seat token, or have an authorized owner relay external material with provenance="relayed_by_orchestrator".',
           });
           return;

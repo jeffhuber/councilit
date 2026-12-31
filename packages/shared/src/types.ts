@@ -264,6 +264,30 @@ export interface OwnerQueueItem {
   answeredAt?: string;
 }
 
+export type HandoffStatus = 'received' | 'assigned' | 'read' | 'acted_on';
+
+export interface HandoffRecord {
+  id: string;
+  councilId: string;
+  briefRevision: number;
+  idempotencyKey: string;
+  payloadHash: string;
+  submittedBy: string;
+  targetChairSeatId: string;
+  preliminarySynthesis: string;
+  disagreements: string[];
+  externalCritiques: string[];
+  recommendedNextAction: string;
+  sourceOrchestrator?: string;
+  status: HandoffStatus;
+  assignmentId: string | null;
+  draftVersion?: number;
+  cursor?: number;
+  createdAt: string;
+  readAt?: string;
+  actedAt?: string;
+}
+
 export interface HandoffTraceEntry {
   id: string;
   councilId: string;
@@ -473,6 +497,7 @@ export interface Council {
   findings: Finding[];
   signOffs: Record<string, { draftHash: string; briefRevision: number; at: string }>;
   ownerQueue: OwnerQueueItem[];
+  handoffs?: HandoffRecord[];
   handoffTrace: HandoffTraceEntry[];
   attachments: CouncilAttachment[];
   seatCursors: Record<string, number>;

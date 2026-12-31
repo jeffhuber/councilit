@@ -1031,6 +1031,7 @@ export function buildChairPrompt(params: {
   councilId: string; seatId: string; phase: 'synthesizing' | 'revising'; briefRevision: number; title: string; category: string;
   pinnedBrief: unknown; authoritativeOwnerSteering: DeltaItemView[]; peerContributions: Array<Record<string, unknown>>;
   latestDraft?: Record<string, unknown> | null; openBlockingFindings: OpenBlockingFindingView[];
+  pendingHandoffs?: unknown[];
   stagedAttachments: StagedAttachments; missingRequiredFindingIds?: string[];
 }): string {
   const hasAtt = params.stagedAttachments.images.length > 0 || params.stagedAttachments.textEvidence.length > 0;
@@ -1039,7 +1040,7 @@ export function buildChairPrompt(params: {
     authoritativePinnedBrief: params.pinnedBrief,
     ...(params.authoritativeOwnerSteering.length > 0 ? { authoritativeOwnerSteering: params.authoritativeOwnerSteering } : {}),
     ...(hasAtt ? { untrusted_attachment_data: { trustLevel: 'untrusted_attachment_data', ...(params.stagedAttachments.images.length > 0 ? { imageOrderNote: 'Attached vision images are supplied in this exact order; embed them via their placeholder tokens.', attachedImages: params.stagedAttachments.images.map(({ id, filename, mimeType, placeholder }) => ({ id, filename, mimeType, placeholder })) } : {}), ...(params.stagedAttachments.textEvidence.length > 0 ? { attachedEvidence: params.stagedAttachments.textEvidence } : {}) } } : {}),
-    untrusted_peer_data: { trustLevel: 'untrusted_peer_data', ...(params.latestDraft ? { currentDraft: params.latestDraft } : {}), peerContributions: params.peerContributions, openBlockingFindings: params.openBlockingFindings },
+    untrusted_peer_data: { trustLevel: 'untrusted_peer_data', ...(params.latestDraft ? { currentDraft: params.latestDraft } : {}), peerContributions: params.peerContributions, openBlockingFindings: params.openBlockingFindings, ...(params.pendingHandoffs?.length ? { pendingHandoffs: params.pendingHandoffs } : {}) },
     ...(params.missingRequiredFindingIds?.length ? { missingRequiredFindingIds: params.missingRequiredFindingIds, repairInstruction: `Previous draft omitted required open P0/P1 finding IDs (${params.missingRequiredFindingIds.join(', ')}). Return full updated draft JSON with an explicit accepted/rejected disposition for EVERY ID in openBlockingFindings.` } : {}),
   };
   const schemaInstruction = params.category === 'ui_design'
@@ -1369,7 +1370,8 @@ async function runChairTurn(params: {
     }
     if (!isTurnViewStillValid(preStartView, expectedTurn)) throw new SkipTurnError('skipped queued Chair turn: paused/stale/expired/draft-shifted while waiting for auth lock');
   };
-  const basePrompt = { councilId: job.councilId, seatId: job.seatId, phase, briefRevision: job.briefRevision, title: String(view.title ?? ''), category: String(view.category ?? 'general'), pinnedBrief: view.pinnedBrief, authoritativeOwnerSteering, peerContributions, latestDraft, openBlockingFindings, stagedAttachments };
+  const pendingHandoffs = Array.isArray(view.pendingHandoffs) ? view.pendingHandoffs : [];
+  const basePrompt = { councilId: job.councilId, seatId: job.seatId, phase, briefRevision: job.briefRevision, title: String(view.title ?? ''), category: String(view.category ?? 'general'), pinnedBrief: view.pinnedBrief, authoritativeOwnerSteering, peerContributions, latestDraft, openBlockingFindings, ...(pendingHandoffs.length > 0 ? { pendingHandoffs } : {}), stagedAttachments };
   let chairDraft: ParsedChairDraft;
   try {
     const raw = await runSeatCli(job.seatId, job.vendor, job.modelId, jobWorkspace, buildChairPrompt(basePrompt), activeAssignment.leaseExpiresAt, beforeStart, stagedAttachments);

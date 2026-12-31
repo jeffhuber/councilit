@@ -31,6 +31,7 @@ function sanitizeCouncilForShare(council: Council): Council {
     findings: council.findings.map((f) => ({ ...f, seatId: sanitizeId(f.seatId) })),
     drafts: council.drafts.map((d) => ({ ...d, chairSeatId: sanitizeId(d.chairSeatId) })),
     attachments: [],
+    handoffs: [],
     handoffTrace: [],
     outcomeRetro: undefined,
     seatMetrics: {},
