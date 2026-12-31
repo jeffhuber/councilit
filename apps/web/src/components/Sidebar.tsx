@@ -34,6 +34,7 @@ interface Props {
   onToggleTheme: () => void;
   userEmail: string;
   isAdmin?: boolean;
+  powerUserMode?: boolean;
   onOpenAccess?: () => void;
   onSignOut: () => void;
 }
@@ -44,6 +45,8 @@ export function Sidebar(props: Props) {
   const [projColor, setProjColor] = useState<ProjectColor>('terracotta');
   const [projConstraints, setProjConstraints] = useState('');
   const [showArchived, setShowArchived] = useState(false);
+  const powerUserMode = props.powerUserMode ?? true;
+  const showWorkspaceSwitcher = powerUserMode || props.allowedWorkspaces.length > 1;
 
   const activeCouncils = props.councils.filter((c) => !c.archived);
   const archivedCouncils = props.councils.filter((c) => Boolean(c.archived));
@@ -90,19 +93,21 @@ export function Sidebar(props: Props) {
       </div>
 
       <div style={{ padding: '0 12px 10px', display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <select
-          className="select"
-          aria-label="Workspace"
-          style={{ padding: '7px 10px', fontSize: 13 }}
-          value={props.workspace}
-          onChange={(e) => props.onChangeWorkspace(e.target.value as WorkspaceId)}
-        >
-          {props.allowedWorkspaces.map((ws) => (
-            <option key={ws} value={ws}>
-              {formatWorkspaceLabel(ws)}
-            </option>
-          ))}
-        </select>
+        {showWorkspaceSwitcher && (
+          <select
+            className="select"
+            aria-label="Workspace"
+            style={{ padding: '7px 10px', fontSize: 13 }}
+            value={props.workspace}
+            onChange={(e) => props.onChangeWorkspace(e.target.value as WorkspaceId)}
+          >
+            {props.allowedWorkspaces.map((ws) => (
+              <option key={ws} value={ws}>
+                {formatWorkspaceLabel(ws)}
+              </option>
+            ))}
+          </select>
+        )}
 
         <button type="button" className="btn btn-primary" style={{ width: '100%', justifyContent: 'center' }} onClick={props.onNewCouncil}>
           <Plus size={15} />
@@ -285,16 +290,18 @@ export function Sidebar(props: Props) {
       </div>
 
       <div className="sidebar-footer">
-        <button
-          type="button"
-          className={`nav-item ${props.activeView === 'analytics' ? 'active' : ''}`}
-          onClick={props.onOpenAnalytics}
-        >
-          <span className="nav-item-main">
-            <BarChart3 size={14} />
-            <span>Model Leaderboard</span>
-          </span>
-        </button>
+        {powerUserMode && (
+          <button
+            type="button"
+            className={`nav-item ${props.activeView === 'analytics' ? 'active' : ''}`}
+            onClick={props.onOpenAnalytics}
+          >
+            <span className="nav-item-main">
+              <BarChart3 size={14} />
+              <span>Model Leaderboard</span>
+            </span>
+          </button>
+        )}
 
         <button
           type="button"
@@ -303,7 +310,7 @@ export function Sidebar(props: Props) {
         >
           <span className="nav-item-main">
             <Settings size={14} />
-            <span>Settings &amp; Diagnostics</span>
+            <span>{powerUserMode ? 'Settings & Diagnostics' : 'Settings'}</span>
           </span>
         </button>
 
@@ -312,10 +319,12 @@ export function Sidebar(props: Props) {
             <div style={{ fontSize: 12, fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {props.userEmail}
             </div>
-            <div style={{ fontSize: 11, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 5 }}>
-              <span className="proj-dot" style={{ width: 6, height: 6, background: props.runnerOnline ? 'var(--ok)' : 'var(--muted)' }} />
-              {props.runnerOnline ? 'Mac Runner online' : 'Cloud Ready'}
-            </div>
+            {powerUserMode && (
+              <div style={{ fontSize: 11, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span className="proj-dot" style={{ width: 6, height: 6, background: props.runnerOnline ? 'var(--ok)' : 'var(--muted)' }} />
+                {props.runnerOnline ? 'Local Runner online' : 'Cloud Ready'}
+              </div>
+            )}
           </div>
           <div style={{ display: 'flex', gap: 2 }}>
             {props.isAdmin && props.onOpenAccess && (

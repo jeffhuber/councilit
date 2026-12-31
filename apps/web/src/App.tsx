@@ -90,12 +90,17 @@ function StudioApp() {
   const [invitePreview, setInvitePreview] = useState<InvitePreview | null>(null);
   const [user, setUser] = useState<SessionUser | null>(null);
   const [userQuota, setUserQuota] = useState<UserQuotaSummary | null>(null);
-  const [powerUserPref] = useState<boolean | null>(() => {
+  const [powerUserPref, setPowerUserPref] = useState<boolean | null>(() => {
     try {
       const saved = localStorage.getItem('councilit_power_user');
       return saved === 'true' ? true : saved === 'false' ? false : null;
     } catch { return null; }
   });
+  const powerUserMode = powerUserPref ?? (Boolean(user?.isAdmin) || !userQuota);
+  const handleTogglePowerUserMode = (enabled: boolean) => {
+    setPowerUserPref(enabled);
+    try { localStorage.setItem('councilit_power_user', String(enabled)); } catch { /* ignore */ }
+  };
   const [pendingDraft, setPendingDraft] = useState<string>(() => {
     try { return sessionStorage.getItem(PENDING_DRAFT_STORAGE_KEY) ?? ''; } catch { return ''; }
   });
@@ -980,6 +985,7 @@ function StudioApp() {
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         userEmail={user.email}
         isAdmin={user.isAdmin}
+        powerUserMode={powerUserMode}
         onOpenAccess={() => setAccessOpen(true)}
         onSignOut={() => void handleSignOut()}
       />
@@ -1000,7 +1006,7 @@ function StudioApp() {
                     : activeView === 'analytics'
                       ? 'Model Leaderboard'
                       : activeView === 'settings'
-                        ? 'Settings & Diagnostics'
+                        ? (powerUserMode ? 'Settings & Diagnostics' : 'Settings')
                         : activeCouncil?.title ?? 'Council It'}
                 </span>
                 {activeView === 'council' && statusMeta && (
@@ -1170,7 +1176,7 @@ function StudioApp() {
                   projects={projects}
                   defaultProjectId={activeProjectId === 'unassigned' ? null : activeProjectId}
                   capabilities={capabilities}
-                  powerUserMode={powerUserPref ?? (Boolean(user.isAdmin) || !userQuota)}
+                  powerUserMode={powerUserMode}
                   initialDraft={pendingDraft}
                   onConsumeInitialDraft={() => {
                     setPendingDraft('');
@@ -1199,6 +1205,8 @@ function StudioApp() {
                   authHeaders={authHeaders}
                   isAdmin={user.isAdmin}
                   magicLinkEnabled={capabilities?.magicLinkEnabled}
+                  powerUserMode={powerUserMode}
+                  onTogglePowerUserMode={handleTogglePowerUserMode}
                   onOpenAccess={() => setAccessOpen(true)}
                   onModelsUpdated={() => void loadSession()}
                 />

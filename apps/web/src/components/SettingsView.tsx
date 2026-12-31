@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { HostedProviderSource, ModelCatalogEntry, ModelVendor, WorkspaceId } from '@councilit/shared';
-import { Bell, Check, Copy, Cpu, FileText, KeyRound, Mail, Play, RefreshCw, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { Bell, Check, Copy, Cpu, FileText, KeyRound, Mail, Play, RefreshCw, ShieldCheck, Sliders, Trash2, Users } from 'lucide-react';
+import { AdminInvitesCard } from './AdminInvitesCard';
 import { PROVIDER_SOURCE_LABELS } from './BootstrapWizard';
 import { formatWorkspaceLabel } from './Sidebar';
 
@@ -9,6 +10,8 @@ interface Props {
   authHeaders: Record<string, string>;
   isAdmin: boolean;
   magicLinkEnabled?: boolean;
+  powerUserMode?: boolean;
+  onTogglePowerUserMode?: (enabled: boolean) => void;
   onOpenAccess: () => void;
   onModelsUpdated: () => void;
 }
@@ -48,7 +51,7 @@ const urlB64ToBytes = (b64: string): Uint8Array<ArrayBuffer> => {
 };
 const bufToB64Url = (buf: ArrayBuffer | null): string => (buf ? btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') : '');
 
-export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled, onOpenAccess, onModelsUpdated }: Props) {
+export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled, powerUserMode = true, onTogglePowerUserMode, onOpenAccess, onModelsUpdated }: Props) {
   const [data, setData] = useState<SettingsData | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<string | null>(null);
@@ -167,17 +170,46 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
     ? Array.from(new Set(emailIntake.aliases?.length ? emailIntake.aliases : ['ask@councilit.com', `${workspace}@councilit.com`]))
     : [];
 
+  const workspaceTitle = !powerUserMode && workspace.startsWith('u_') ? 'Private Workspace' : formatWorkspaceLabel(workspace);
+
   return (
     <div style={WRAP}>
       <div style={{ ...ROW, alignItems: 'flex-end' }}>
         <div>
-          <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: 26, fontWeight: 500, margin: '0 0 4px', color: 'var(--ink)' }}>Settings &amp; Diagnostics</h1>
-          <div style={{ fontSize: 13.5, color: 'var(--muted)' }}>Workspace: <strong style={{ color: 'var(--ink)' }}>{formatWorkspaceLabel(workspace)}</strong></div>
+          <h1 style={{ fontFamily: 'var(--font-serif)', fontSize: 26, fontWeight: 500, margin: '0 0 4px', color: 'var(--ink)' }}>{powerUserMode ? 'Settings & Diagnostics' : 'Settings'}</h1>
+          <div style={{ fontSize: 13.5, color: 'var(--muted)' }}>Workspace: <strong style={{ color: 'var(--ink)' }}>{workspaceTitle}</strong></div>
         </div>
         <button type="button" className="btn btn-ghost btn-sm" disabled={loading} onClick={() => void loadSettings()}><RefreshCw size={13} /> Refresh</button>
       </div>
       {loadErr && <div style={{ fontSize: 12.5, color: 'var(--warn)' }}>{loadErr}</div>}
 
+      {onTogglePowerUserMode && (
+        <section className="card" style={COL}>
+          <div style={ROW}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Sliders size={15} style={{ color: 'var(--muted)' }} />
+                <h2 style={H2}>Power User Mode</h2>
+                <span className={`pill ${powerUserMode ? 'pill-accent' : ''}`}>{powerUserMode ? 'On' : 'Off'}</span>
+              </div>
+              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                Reveal advanced controls: custom model panels, local runner pairing, model overrides, provider diagnostics, and workspace switcher.
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`btn btn-sm ${powerUserMode ? '' : 'btn-primary'}`}
+              onClick={() => onTogglePowerUserMode(!powerUserMode)}
+            >
+              {powerUserMode ? 'Switch to Simple Mode' : 'Enable Power User Mode'}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {isAdmin && <AdminInvitesCard authHeaders={authHeaders} />}
+
+      {powerUserMode && (<>
       <section className="card" style={COL}>
         <div style={ROW}>
           <h2 style={H2}>Hosted Cloud Providers &amp; Live Smoke Test</h2>
@@ -324,18 +356,20 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
           </div>
         )}
       </section>
+      </>)}
 
       <section className="card" style={COL}>
-        <h2 style={H2}>Ambient Intake &amp; Integrations</h2>
+        <h2 style={H2}>{powerUserMode ? 'Ambient Intake & Integrations' : 'Connected Exports & Notifications'}</h2>
         <div className="card-subtle" style={ROW}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><FileText size={14} style={{ color: 'var(--muted)' }} /><strong style={{ fontSize: 13.5 }}>Google Docs Export (Single-Writer Safe)</strong><span className={`pill ${gdoc?.connected ? 'pill-ok' : ''}`}>{gdoc?.connected ? 'Connected' : 'Not Connected'}</span></div>
-            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{gdoc?.connected ? `${gdoc.accountEmail ?? 'Connected account'}${gdoc.source === 'env' ? ' · server env' : ''}` : 'Exports briefs with requiredRevisionId protection so manual edits are preserved.'}</div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><FileText size={14} style={{ color: 'var(--muted)' }} /><strong style={{ fontSize: 13.5 }}>Google Docs Export</strong><span className={`pill ${gdoc?.connected ? 'pill-ok' : ''}`}>{gdoc?.connected ? 'Connected' : 'Not Connected'}</span></div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{gdoc?.connected ? `${gdoc.accountEmail ?? 'Connected account'}${gdoc.source === 'env' ? ' · server env' : ''}` : 'Save accepted decision memos directly to Google Docs without overwriting your manual edits.'}</div>
           </div>
           {data.canManage && (gdoc?.connected ? (gdoc.source !== 'env' ? (
             <button type="button" className="btn btn-sm" disabled={busy.gdocDisconnect} onClick={() => { setIntErr(null); void runAction('gdocDisconnect', `/api/settings/google-docs?workspace=${encodeURIComponent(workspace)}`, 'DELETE', undefined, () => loadSettings(), setIntErr); }}>{busy.gdocDisconnect ? 'Disconnecting...' : 'Disconnect'}</button>
           ) : null) : <a href={`/auth/google/docs/start?workspace=${encodeURIComponent(workspace)}`} className="btn btn-primary btn-sm">Connect Google Docs</a>)}
         </div>
+        {powerUserMode && (
         <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}><Mail size={14} style={{ color: 'var(--muted)' }} /><strong style={{ fontSize: 13.5 }}>Email-to-Council Intake</strong><span className={`pill ${emailIntake?.enabled ? 'pill-ok' : ''}`}>{emailIntake?.enabled ? 'Enabled' : 'Unconfigured'}</span></div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
@@ -348,6 +382,7 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
             )}
           </div>
         </div>
+        )}
         {intErr && <div style={{ fontSize: 12.5, color: 'var(--warn)' }}>{intErr}</div>}
         <div className="card-subtle" style={ROW}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
@@ -355,25 +390,29 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
               <Bell size={14} style={{ color: 'var(--muted)' }} /><strong style={{ fontSize: 13.5 }}>Push Notifications</strong>
               <span className={`pill ${pushEnabled && pushCfg?.configured ? 'pill-ok' : ''}`}>{!pushSupported ? 'Unsupported' : !pushCfg?.configured ? 'Unconfigured' : pushEnabled ? 'Enabled' : 'Off'}</span>
             </div>
-            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{pushCfg?.configured ? `Notify this device when ${formatWorkspaceLabel(workspace)} councils need attention.` : 'Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the Hub to enable Web Push.'}</div>
+            <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>{pushCfg?.configured ? `Notify this device when ${workspaceTitle} councils need attention.` : 'Set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY on the Hub to enable Web Push.'}</div>
           </div>
           {pushSupported && pushCfg?.configured && <button type="button" className={`btn btn-sm ${pushEnabled ? '' : 'btn-primary'}`} disabled={busy.push} onClick={() => void togglePush()}>{busy.push ? 'Updating...' : pushEnabled ? 'Disable' : 'Enable'}</button>}
         </div>
         {pushErr && <div style={{ fontSize: 12.5, color: 'var(--warn)' }}>{pushErr}</div>}
       </section>
 
+      {(powerUserMode || isAdmin) && (
       <section className="card" style={COL}>
         <div style={ROW}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}><ShieldCheck size={16} style={{ color: 'var(--muted)' }} /><h2 style={H2}>People &amp; Workspace Access + Hub Diagnostics</h2></div>
           {isAdmin && <button type="button" className="btn btn-sm" onClick={onOpenAccess}><Users size={13} /> Manage People &amp; Workspace Access</button>}
         </div>
+        {powerUserMode && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           <span className={`pill ${data.authStatus?.masterSecretConfigured ? 'pill-ok' : 'pill-warn'}`}>Auth Key Mode: {data.authStatus?.masterSecretConfigured ? 'COUNCIL_MASTER_SECRET (HKDF)' : 'Legacy env keys'}</span>
           <span className={`pill ${data.authStatus?.googleSignInEnabled ? 'pill-ok' : ''}`}>Google Sign-In: {data.authStatus?.googleSignInEnabled ? 'Enabled' : 'Disabled'}</span>
           <span className={`pill ${(data.authStatus?.magicLinkEnabled ?? magicLinkEnabled) ? 'pill-ok' : ''}`}>Email Magic Link: {(data.authStatus?.magicLinkEnabled ?? magicLinkEnabled) ? 'Enabled' : 'Disabled'}</span>
           <span className="pill" style={MONO}>DB Schema: {data.authStatus?.schemaVersion ?? 'unknown'}</span>
         </div>
+        )}
       </section>
+      )}
     </div>
   );
 }
