@@ -498,6 +498,9 @@ export interface Council {
   signOffs: Record<string, { draftHash: string; briefRevision: number; at: string }>;
   ownerQueue: OwnerQueueItem[];
   handoffs?: HandoffRecord[];
+  startIdempotencyKey?: string;
+  startPayloadHash?: string;
+  initiatingOrchestrator?: string;
   handoffTrace: HandoffTraceEntry[];
   attachments: CouncilAttachment[];
   seatCursors: Record<string, number>;

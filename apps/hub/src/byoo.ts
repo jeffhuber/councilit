@@ -1,9 +1,12 @@
 import {
+  getAssuranceSummary,
   getOllamaModelFamily,
   HOSTED_DEFAULT_MODELS,
   isConcreteOllamaFamily,
   normalizeVendor,
   ProtocolError,
+  type AssuranceLevel,
+  type Council,
   type CreateCouncilInput,
   type ModelVendor,
   type SeatConfig,
@@ -268,5 +271,173 @@ export function assessChairReadiness(params: {
     tokenStatus: tokenStatus ?? 'missing',
     detail: `No active council:chair token found for '${chairSeat.seatId}' in this workspace.`,
     remediation: `Provision a workspace-scoped council:chair token for '${chairSeat.seatId}', or select an autonomous Hub/runner Chair.`,
+  };
+}
+
+export interface CouncilBlockerDiagnosis {
+  blockerCode: BlockerCode;
+  detail: string;
+  remediation?: string;
+}
+
+export function diagnoseCouncilBlocker(params: {
+  council: Council;
+  capabilities: WorkspaceRuntimeCapabilities;
+  chairTokenStatus?: ChairTokenReadiness;
+}): CouncilBlockerDiagnosis {
+  const { council, capabilities, chairTokenStatus } = params;
+  if (council.status === 'accepted' || council.status === 'ready_to_accept' || council.status === 'killed') {
+    return { blockerCode: 'NONE', detail: `Council is ${council.status}.` };
+  }
+  if (council.paused) {
+    return { blockerCode: 'NONE', detail: 'Council is paused by owner.' };
+  }
+  const chairSeat = council.seats.find((s) => s.seatId === council.chairSeatId);
+  if (!chairSeat) {
+    return { blockerCode: 'SEAT_NOT_GRANTED', detail: `Chair seat '${council.chairSeatId}' is not seated on this council.` };
+  }
+  const readiness = assessChairReadiness({
+    chairSeat,
+    allowPaidCloudSeats: Boolean(council.allowPaidCloudSeats),
+    capabilities,
+    tokenStatus: chairTokenStatus,
+  });
+  const latestChairAsgn = council.assignments
+    .filter((a) => a.seatId === council.chairSeatId && a.briefRevision === council.briefRevision && (a.phase === 'synthesizing' || a.phase === 'revising'))
+    .at(-1);
+  if (latestChairAsgn?.status === 'timed_out') {
+    if (!readiness.ready) {
+      return { blockerCode: readiness.blockerCode, detail: `${readiness.detail} Chair lease also expired.`, remediation: readiness.remediation };
+    }
+    const attemptTraces = council.handoffTrace.filter((t) => t.seatId === council.chairSeatId && t.createdAt >= latestChairAsgn.createdAt);
+    const chairRead = attemptTraces.some((t) => t.stage === 'read' || t.stage === 'replied');
+    const wakeDelivered = attemptTraces.some(
+      (t) =>
+        t.stage === 'wake_sent' &&
+        /\b(?:http\s+2\d\d|delivered|dispatched|pushed)\b/i.test(t.detail) &&
+        !/\b(?:fail(?:ed)?|error|skip(?:ped)?|http\s+[45]\d\d)\b/i.test(t.detail),
+    );
+    if (wakeDelivered && !chairRead) {
+      return {
+        blockerCode: 'WAKE_UNACKNOWLEDGED',
+        detail: `Wake delivered to '${council.chairSeatId}', but Chair never read the brief before lease expiry.`,
+        remediation: 'Verify Chair authentication and retry the Chair assignment, or switch Chair.',
+      };
+    }
+    return {
+      blockerCode: 'ASSIGNMENT_EXPIRED',
+      detail: `Chair '${council.chairSeatId}' lease expired before submitting a draft.`,
+      remediation: 'Retry the Chair assignment or switch Chair without restarting Round 1.',
+    };
+  }
+  if (!readiness.ready) {
+    return { blockerCode: readiness.blockerCode, detail: readiness.detail, remediation: readiness.remediation };
+  }
+  return council.status === 'degraded'
+    ? { blockerCode: 'NONE', detail: 'Council is degraded (insufficient verified quorum or incomplete critique).', remediation: 'Review assurance level, recover Chair, or accept as degraded.' }
+    : { blockerCode: 'NONE', detail: `Council is actively progressing in '${council.status}'.` };
+}
+
+export interface DecisionReference {
+  councilId: string;
+  draftHash: string;
+  briefRevision: number;
+  draftVersion: number;
+  acceptedAt: string;
+  scope: 'text_only_no_external_action';
+}
+
+export interface CouncilCompletionContract {
+  councilId: string;
+  briefRevision: number;
+  phase: Council['status'];
+  chairSeatId: string;
+  blockerCode: BlockerCode;
+  blockerDetail: string;
+  blockerRemediation?: string;
+  assuranceLevel: AssuranceLevel;
+  verifiedVendorCount: number;
+  unverifiedContributionCount: number;
+  relayedContributionCount: number;
+  quorumMet: boolean;
+  latestDraftHash: string | null;
+  openBlockingFindingsCount: number;
+  openOwnerQuestionsCount: number;
+  handoffCount: number;
+  terminal: boolean;
+  recommendedNextAction: string;
+  warRoomUrl: string;
+  decisionRef: DecisionReference | null;
+}
+
+export function buildDecisionRef(council: Council): DecisionReference | null {
+  if (!council.accepted) return null;
+  return {
+    councilId: council.id,
+    draftHash: council.accepted.draftHash,
+    briefRevision: council.briefRevision,
+    draftVersion: council.accepted.draftVersion,
+    acceptedAt: council.accepted.acceptedAt,
+    scope: 'text_only_no_external_action',
+  };
+}
+
+export function buildCouncilCompletionContract(params: {
+  council: Council;
+  warRoomBaseUrl: string;
+  capabilities: WorkspaceRuntimeCapabilities;
+  chairTokenStatus?: ChairTokenReadiness;
+  includeChairDiagnostics: boolean;
+}): CouncilCompletionContract {
+  const { council, warRoomBaseUrl, capabilities, chairTokenStatus, includeChairDiagnostics } = params;
+  const assurance = getAssuranceSummary(council);
+  const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
+  const diag: CouncilBlockerDiagnosis = includeChairDiagnostics
+    ? diagnoseCouncilBlocker({ council, capabilities, chairTokenStatus })
+    : { blockerCode: 'NONE', detail: `Council is ${council.status}.` };
+  const hasSealedRound = council.status === 'round1_blind' || council.contributions.some((c) => c.sealed && !c.stale);
+  const openBlockingFindingsCount = hasSealedRound
+    ? 0
+    : council.findings.filter((f) => f.status === 'open' && (f.severity === 'P0' || f.severity === 'P1')).length;
+  const openOwnerQuestionsCount = council.ownerQueue.filter((q) => q.status === 'open').length;
+  const terminal = council.status === 'accepted' || council.status === 'killed';
+  const recommendedNextAction =
+    council.status === 'accepted'
+      ? 'Decision accepted; retrieve canonical artifact or hand off decisionRef.'
+      : council.status === 'killed'
+        ? 'Council is closed.'
+        : council.paused
+          ? 'Council is paused; resume in War Room to continue.'
+          : diag.blockerCode !== 'NONE'
+            ? diag.remediation ?? 'Recover Chair authorization and resume synthesis via council_recover.'
+            : council.status === 'ready_to_accept' && latestDraft
+              ? `Review Draft v${latestDraft.version} and accept via council_accept(draft_hash="${latestDraft.draftHash}").`
+              : openOwnerQuestionsCount > 0
+                ? `Review ${openOwnerQuestionsCount} open owner question(s) in War Room or steer via council_steer.`
+                : council.status === 'round1_blind'
+                  ? 'Wait for Blind Round 1 proposals or force-unseal via council_unseal.'
+                  : `Wait for active '${council.status}' phase to complete.`;
+  const origin = warRoomBaseUrl.replace(/\/+$/, '');
+  return {
+    councilId: council.id,
+    briefRevision: council.briefRevision,
+    phase: council.status,
+    chairSeatId: council.chairSeatId,
+    blockerCode: diag.blockerCode,
+    blockerDetail: diag.detail,
+    ...(diag.remediation ? { blockerRemediation: diag.remediation } : {}),
+    assuranceLevel: assurance.assuranceLevel,
+    verifiedVendorCount: assurance.verifiedVendorCount,
+    unverifiedContributionCount: assurance.unverifiedContributionCount,
+    relayedContributionCount: assurance.relayedContributionCount,
+    quorumMet: assurance.verifiedVendorCount >= Math.max(2, council.quorumCount),
+    latestDraftHash: latestDraft?.draftHash ?? null,
+    openBlockingFindingsCount,
+    openOwnerQuestionsCount,
+    handoffCount: council.handoffs?.length ?? 0,
+    terminal,
+    recommendedNextAction,
+    warRoomUrl: `${origin}/?council=${encodeURIComponent(council.id)}`,
+    decisionRef: buildDecisionRef(council),
   };
 }
