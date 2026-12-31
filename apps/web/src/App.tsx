@@ -5,7 +5,7 @@ import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText,
 import { AdminAccessModal } from './components/AdminAccessModal';
 import { BootstrapWizard } from './components/BootstrapWizard';
 import { CommandPalette } from './components/CommandPalette';
-import { AnalyticsView, DecisionCanvas, type CouncilSubTab } from './components/DecisionCanvas';
+import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSubTab } from './components/DecisionCanvas';
 import { DemoShowcaseView } from './components/DemoShowcaseView';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { NewCouncilComposer, type CapabilitiesInfo } from './components/NewCouncilComposer';
@@ -110,6 +110,7 @@ function StudioApp() {
   } | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
   const [roiSummary, setRoiSummary] = useState<DecisionRoiSummary | null>(null);
+  const [activeDiagnostics, setActiveDiagnostics] = useState<CouncilDiagnostics | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<ProblemCategory | ''>('');
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -296,6 +297,26 @@ function StudioApp() {
   }, [user?.email, user?.authMethod]);
 
   const activeCouncil = councils.find((c) => c.id === selectedId) ?? null;
+
+  useEffect(() => {
+    if (!user || !activeCouncil) {
+      setActiveDiagnostics(null);
+      return;
+    }
+    let cancelled = false;
+    setActiveDiagnostics(null);
+    void fetch(`/api/councils/${encodeURIComponent(activeCouncil.id)}`, {
+      headers: authHeadersRef.current,
+      credentials: 'include',
+    })
+      .then(async (res) => {
+        if (cancelled || !res.ok) return;
+        const data = (await res.json()) as { diagnostics?: CouncilDiagnostics };
+        if (!cancelled) setActiveDiagnostics(data.diagnostics ?? null);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [user, activeCouncil?.id, activeCouncil?.updatedAt]);
   const latestDraft = activeCouncil ? activeCouncil.drafts[activeCouncil.drafts.length - 1] ?? null : null;
   const displayedDraft = activeCouncil && activeCouncil.drafts.length > 0
     ? activeCouncil.drafts[
@@ -400,6 +421,23 @@ function StudioApp() {
       body: JSON.stringify({ projectId }),
     });
     if (res.ok && workspaceRef.current === reqWorkspace) await loadData();
+  };
+
+  const handleRecoverChair = async (action: 'retry_assignment' | 'reassign_chair', chair?: string) => {
+    if (!activeCouncil) return;
+    const needsPaidOptIn = action === 'reassign_chair' && chair === 'hub-chair' && (!activeCouncil.allowPaidCloudSeats || activeCouncil.budgetCapUsd <= 0);
+    const body: Record<string, unknown> = { action, expectedBriefRevision: activeCouncil.briefRevision, ...(chair ? { chair } : {}) };
+    if (needsPaidOptIn) {
+      const cap = activeCouncil.budgetCapUsd > 0 ? activeCouncil.budgetCapUsd : 10;
+      if (!window.confirm(`Enable paid Built-in Hub Chair with a $${cap.toFixed(2)} spend cap to resume this council?`)) return;
+      body.allowPaidCloudSeats = true;
+      body.budgetCapUsd = cap;
+    }
+    const res = await fetch(`/api/councils/${encodeURIComponent(activeCouncil.id)}/recover`, {
+      method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify(body),
+    });
+    if (res.ok) { setNotice('Chair assignment recovered without restarting Round 1.'); await loadData(); }
+    else { const err = (await res.json().catch(() => ({}))) as { error?: string }; setNotice(err.error || 'Chair recovery failed.'); }
   };
 
   const handleToggleArchive = async (councilId: string, archived: boolean) => {
@@ -1162,6 +1200,9 @@ function StudioApp() {
                   council={activeCouncil}
                   ownerKey={ownerKey}
                   currentUserId={isCookieAuth(user.authMethod) ? user.email : 'owner'}
+                  isAdmin={user.isAdmin}
+                  diagnostics={activeDiagnostics}
+                  canSwitchToHubChair={Boolean(capabilities?.hostedProviders && (capabilities.hostedProviders.anthropic || capabilities.hostedProviders.openai || capabilities.hostedProviders.google))}
                   subTab={subTab}
                   selectedDraftIdx={selectedDraftIdx}
                   onSelectDraftIdx={setSelectedDraftIdx}
@@ -1170,6 +1211,7 @@ function StudioApp() {
                   onBlindVote={handleBlindVote}
                   onVerifyCrux={handleVerifyCrux}
                   onRecordRetro={handleRecordRetro}
+                  onRecoverChair={handleRecoverChair}
                 />
               )}
             </div>
