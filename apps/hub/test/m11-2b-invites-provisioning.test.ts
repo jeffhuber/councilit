@@ -57,12 +57,10 @@ describe('M11.2b — Revocable Beta Invites & Auto-Provisioned Isolated Workspac
     const created = (await mk.json()) as { invite: { id: string; maxCouncils: number; creditCapUsd: number; perCouncilCapUsd: number }; code: string; joinUrl: string };
     expect(created.invite).toMatchObject({ maxCouncils: 20, creditCapUsd: 20, perCouncilCapUsd: 2 });
     expect(created.joinUrl).toContain(`/join/${encodeURIComponent(created.code)}`);
-    const joinRes = await fetch(`${base}/join/${encodeURIComponent(created.code)}`);
-    expect(joinRes.status).toBe(200);
-    const joinHtml = await joinRes.text();
-    expect(joinHtml).toContain(`/auth/google/start?invite=${encodeURIComponent(created.code)}`);
-    expect(joinHtml).toContain('action="/auth/magic/request"');
-    expect((await fetch(`${base}/join/ci_inv_invalid_code_0000000000`)).status).toBe(404);
+    const joinRes = await fetch(`${base}/join/${encodeURIComponent(created.code)}`, { redirect: 'manual' });
+    expect(joinRes.status).toBe(302);
+    expect(joinRes.headers.get('location')).toBe(`/?invite=${encodeURIComponent(created.code)}`);
+    expect((await fetch(`${base}/join/not-an-invite`, { redirect: 'manual' })).headers.get('location')).toBe('/');
 
     // User 1 via Google -> isolated workspace + quota bound to workspace; unmetered Whisper transcription blocked
     const u1 = await googleLogin('newuser1@example.com', 'New User 1', created.code);

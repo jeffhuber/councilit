@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
-import { escapeHtml, hashToken, type HubAuthService, type WarRoomUser } from '../auth.js';
+import { hashToken, type HubAuthService, type WarRoomUser } from '../auth.js';
 import type { BetaInviteRecord, CouncilStore } from '../store.js';
 
 export const DEFAULT_INVITE_MAX_COUNCILS = 20;
@@ -26,10 +26,7 @@ const toPublicInvite = (inv: BetaInviteRecord) => ({
   createdBy: inv.createdBy, expiresAt: inv.expiresAt, revokedAt: inv.revokedAt, createdAt: inv.createdAt,
 });
 
-const joinHtmlPage = (title: string, body: string) =>
-  `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:64px auto;padding:24px;color:#0f172a;background:#f8fafc;"><div style="background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:28px;">${body}</div></body></html>`;
-
-export function mountInviteRoutes(app: Express, { auth, store, requireWarRoomUser, isMagicLinkEnabled }: InviteRouteDeps): void {
+export function mountInviteRoutes(app: Express, { auth, store, requireWarRoomUser }: InviteRouteDeps): void {
   const previewHits = new Map<string, number[]>();
 
   const requireAdminUser = async (req: Request, res: Response, isMutation = false): Promise<WarRoomUser | null> => {
@@ -53,27 +50,13 @@ export function mountInviteRoutes(app: Express, { auth, store, requireWarRoomUse
     recent.push(now); previewHits.set(ip, recent); return true;
   };
 
-  app.get('/join/:code', async (req: Request, res: Response) => {
+  app.get('/join/:code', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Referrer-Policy', 'same-origin');
     res.setHeader('X-Robots-Tag', 'noindex, nofollow');
-    if (!allowPreviewIp(req.ip || req.socket.remoteAddress || 'unknown')) { res.status(429).type('html').send(joinHtmlPage('Too Many Requests', '<h2>Too many requests</h2><p>Please wait a few minutes and try again.</p>')); return; }
     const code = String(req.params.code ?? '').trim();
-    const invite = auth.getSignupMode() !== 'allowlist' && !(await auth.needsBootstrap()) && isValidInviteCodeFormat(code)
-      ? await store.findActiveBetaInviteByCodeHash(hashToken(code))
-      : null;
-    if (!invite) {
-      res.status(404).type('html').send(joinHtmlPage('Invite Unavailable', '<h2 style="margin:0 0 8px;">Invite link unavailable</h2><p style="color:#475569;font-size:14px;">This invite link has expired, been used, or been revoked.</p><p><a href="/" style="color:#0f172a;font-weight:600;">Go to Council It</a></p>'));
-      return;
-    }
-    const googleBtn = auth.isGoogleSignInEnabled()
-      ? `<a href="/auth/google/start?invite=${encodeURIComponent(code)}" style="display:block;text-align:center;padding:12px 18px;background:#0f172a;color:#fff;text-decoration:none;border-radius:10px;font-weight:600;margin-bottom:14px;">Continue with Google</a>`
-      : '';
-    const magicForm = isMagicLinkEnabled?.()
-      ? `<form method="POST" action="/auth/magic/request" style="display:grid;gap:10px;"><input type="hidden" name="inviteCode" value="${escapeHtml(code)}" /><input type="email" name="email" required placeholder="you@example.com" style="padding:11px 12px;border:1px solid #cbd5e1;border-radius:10px;font-size:14px;" /><button type="submit" style="padding:11px 16px;background:#f1f5f9;color:#0f172a;border:1px solid #cbd5e1;border-radius:10px;font-weight:600;cursor:pointer;">Email me a sign-in link</button></form>`
-      : '';
-    const badge = invite.label ? `<p style="margin:0 0 6px;font-size:12px;font-weight:600;color:#4f46e5;">${escapeHtml(invite.label)}</p>` : '';
-    res.status(200).type('html').send(joinHtmlPage('Join Council It', `${badge}<h1 style="margin:0 0 10px;font-size:22px;">You're invited to Council It</h1><p style="color:#475569;font-size:14px;line-height:1.5;margin:0 0 20px;">Ask any decision question and get independent perspectives from multiple AI models in your own private workspace. Includes <strong>${invite.maxCouncils} free councils</strong> &mdash; no API keys or setup required.</p>${googleBtn}${magicForm}`));
+    if (!isValidInviteCodeFormat(code)) { res.redirect(302, '/'); return; }
+    res.redirect(302, `/?invite=${encodeURIComponent(code)}`);
   });
 
   app.get('/api/invites/preview', async (req: Request, res: Response) => {

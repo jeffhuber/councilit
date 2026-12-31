@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
 import { AdminAccessModal } from '../src/components/AdminAccessModal';
+import { AdminInvitesCard } from '../src/components/AdminInvitesCard';
 import { BlindChoreography } from '../src/components/BlindChoreography';
 import { BootstrapWizard } from '../src/components/BootstrapWizard';
 import { buildSeats, getHostedGatewayNote, pickDefaultOllamaModels, validateLocalOllamaSlug } from '../src/components/composerConfig';
@@ -327,5 +328,40 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     } as Parameters<typeof BlindChoreography>[0]['council'];
     const choreoHtml = renderToStaticMarkup(React.createElement(BlindChoreography, { council: blindCouncil, onUnseal: async () => {} }));
     expect(choreoHtml).toContain('Models Thinking Independently');
+  });
+
+  it('hides workspace switcher and runner chrome in Simple Mode and renders AdminInvitesCard', () => {
+    const simpleSidebar = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        collapsed: false, onToggleCollapse: () => {}, workspace: 'u_123456abcdef', allowedWorkspaces: ['u_123456abcdef'],
+        onChangeWorkspace: () => {}, projects: [], activeProjectId: null, onSelectProject: () => {},
+        onCreateProject: async () => {}, onDeleteProject: async () => {}, councils: [], selectedCouncilId: null,
+        activeView: 'composer', onSelectCouncil: () => {}, onNewCouncil: () => {}, onOpenAnalytics: () => {},
+        onOpenSettings: () => {}, onOpenCmdK: () => {}, runnerOnline: true, theme: 'light', onToggleTheme: () => {},
+        userEmail: 'beta@example.com', powerUserMode: false, onSignOut: () => {},
+      }),
+    );
+    expect(simpleSidebar).not.toContain('aria-label="Workspace"');
+    expect(simpleSidebar).not.toContain('Model Leaderboard');
+    expect(simpleSidebar).not.toContain('Runner online');
+    expect(simpleSidebar).toContain('Settings');
+    expect(simpleSidebar).not.toContain('Settings &amp; Diagnostics');
+
+    const powerSidebar = renderToStaticMarkup(
+      React.createElement(Sidebar, {
+        collapsed: false, onToggleCollapse: () => {}, workspace: 'personal', allowedWorkspaces: ['personal'],
+        onChangeWorkspace: () => {}, projects: [], activeProjectId: null, onSelectProject: () => {},
+        onCreateProject: async () => {}, onDeleteProject: async () => {}, councils: [], selectedCouncilId: null,
+        activeView: 'composer', onSelectCouncil: () => {}, onNewCouncil: () => {}, onOpenAnalytics: () => {},
+        onOpenSettings: () => {}, onOpenCmdK: () => {}, runnerOnline: true, theme: 'light', onToggleTheme: () => {},
+        userEmail: 'owner@example.com', powerUserMode: true, onSignOut: () => {},
+      }),
+    );
+    expect(powerSidebar).toContain('Local Runner online');
+    expect(powerSidebar).not.toContain('Mac Runner online');
+
+    const invitesHtml = renderToStaticMarkup(React.createElement(AdminInvitesCard, { authHeaders: {} }));
+    expect(invitesHtml).toContain('Beta Invite Links');
+    expect(invitesHtml).toContain('Create Link');
   });
 });
