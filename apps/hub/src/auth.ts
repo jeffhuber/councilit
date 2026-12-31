@@ -768,12 +768,14 @@ export class HubAuthService {
   mountGoogleAuthRoutes(app: Express, opts?: { isMagicLinkEnabled?: () => boolean }): void {
     app.get('/auth/me', async (req: Request, res: Response) => {
       const user = await this.authenticateWarRoom(req);
+      const quota = user && !user.isAdmin ? await this.store.getUserQuota(user.email) : null;
       res.json({
         authenticated: Boolean(user),
         googleSignInEnabled: this.isGoogleSignInEnabled(),
         magicLinkEnabled: Boolean(opts?.isMagicLinkEnabled?.()),
         needsBootstrap: await this.needsBootstrap(),
         user,
+        ...(quota ? { quota } : {}),
       });
     });
 

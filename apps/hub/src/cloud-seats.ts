@@ -5,6 +5,7 @@ import {
   VENDOR_CEILING_FLOORS,
   WEB_SEARCH_FEES_USD,
   assertWithinBudget,
+  getCouncilSpentUsd,
   getModelCatalogEntry,
   getVisibleViewForSeat,
   isAssignmentCurrentlyActive,
@@ -55,9 +56,12 @@ export interface CloudProviderConfig {
   anthropicModel?: string;
   openaiModel?: string;
   geminiModel?: string;
+  dailySpendCapUsd?: number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
+
+export const DEFAULT_HUB_DAILY_SPEND_CAP_USD = 50.0;
 
 const DEFAULT_LLM_TIMEOUT_MS = 60_000;
 const DESIGN_LLM_TIMEOUT_MS = 120_000;
@@ -443,6 +447,8 @@ export class HostedCloudSeatRunner {
   private readonly anthropicModel: string;
   private readonly openaiModel: string;
   private readonly geminiModel: string;
+  private readonly dailySpendCapUsd: number;
+  private readonly activeSpendReservations = new Map<string, string>();
   private readonly runWithLock: <T>(councilId: string, fn: () => Promise<T>) => Promise<T>;
   private readonly onAutoUnsealed?: (council: Council) => Promise<void>;
   private readonly onCritiqueOpened?: (council: Council) => Promise<void>;
@@ -466,6 +472,8 @@ export class HostedCloudSeatRunner {
     this.anthropicModel = config.anthropicModel ?? process.env.HOSTED_ANTHROPIC_MODEL ?? HOSTED_DEFAULT_MODELS.anthropic;
     this.openaiModel = config.openaiModel ?? process.env.HOSTED_OPENAI_MODEL ?? HOSTED_DEFAULT_MODELS.openai;
     this.geminiModel = config.geminiModel ?? process.env.HOSTED_GEMINI_MODEL ?? HOSTED_DEFAULT_MODELS.google;
+    const rawDailyCap = config.dailySpendCapUsd ?? (process.env.HOSTED_DAILY_SPEND_CAP_USD?.trim() ? Number(process.env.HOSTED_DAILY_SPEND_CAP_USD) : DEFAULT_HUB_DAILY_SPEND_CAP_USD);
+    this.dailySpendCapUsd = Number.isFinite(rawDailyCap) && rawDailyCap >= 0 ? rawDailyCap : 0;
     this.runWithLock = sharedCouncilLock ?? ((id, fn) => this.withFallbackLock(id, fn));
     this.onAutoUnsealed = onAutoUnsealed;
     this.onCritiqueOpened = onCritiqueOpened;
@@ -477,6 +485,10 @@ export class HostedCloudSeatRunner {
     if (norm === 'openai') return effectiveModels?.openai ?? this.openaiModel;
     if (norm === 'google') return effectiveModels?.google ?? this.geminiModel;
     return 'unknown';
+  }
+
+  getDailySpendCapUsd(): number {
+    return this.dailySpendCapUsd;
   }
 
   getDefaultModels(): { anthropic: string; openai: string; google: string } {
@@ -566,8 +578,21 @@ export class HostedCloudSeatRunner {
         if (!fresh) return null;
         const prevUpdatedAt = fresh.updatedAt;
         const prevNextCursor = fresh.nextCursor;
+        const prevCostUsd = getCouncilSpentUsd(fresh);
+        const prevTraceLen = fresh.handoffTrace.length;
         const { persist, value } = mutate(fresh);
         if (!persist) return value;
+        const deltaCostUsd = Math.max(0, getCouncilSpentUsd(fresh) - prevCostUsd);
+        const releasedKeys = fresh.handoffTrace
+          .slice(prevTraceLen)
+          .map((t) =>
+            t.detail.startsWith('hosted_release:')
+              ? t.detail.slice('hosted_release:'.length)
+              : t.detail.startsWith('hosted_pause_release:')
+                ? t.detail.slice('hosted_pause_release:'.length)
+                : null,
+          )
+          .filter((k): k is string => Boolean(k));
         const prevMs = Date.parse(prevUpdatedAt);
         const nowMs = Date.now();
         if (fresh.updatedAt === prevUpdatedAt) {
@@ -581,6 +606,25 @@ export class HostedCloudSeatRunner {
           actorSeatId,
         );
         if (saved) {
+          try {
+            if (releasedKeys.length > 0) {
+              for (let i = 0; i < releasedKeys.length; i += 1) {
+                const mapKey = `${fresh.id}:${releasedKeys[i]}`;
+                const reservationId = this.activeSpendReservations.get(mapKey) ?? mapKey;
+                this.activeSpendReservations.delete(mapKey);
+                await this.store.settleHostedSpendReservation({
+                  reservationId,
+                  workspaceId: fresh.workspaceId,
+                  councilId: fresh.id,
+                  actualCostUsd: i === 0 ? deltaCostUsd : 0,
+                });
+              }
+            } else if (deltaCostUsd > 0) {
+              await this.store.recordHostedSpend({ workspaceId: fresh.workspaceId, councilId: fresh.id, costUsd: deltaCostUsd });
+            }
+          } catch (err) {
+            console.error(`[councilit-hub] hosted spend settlement failed for ${fresh.id}:`, err);
+          }
           this.onCouncilMutated(fresh);
           return value;
         }
@@ -736,7 +780,30 @@ export class HostedCloudSeatRunner {
     validateFresh: (fresh: Council) => boolean,
     allowPaidOverride = false,
   ): Promise<{ claimed: boolean; error?: string }> {
-    const res = await this.mutateCas<{ claimed: boolean; error?: string }>(
+    const snap = await this.store.getCouncil(councilId);
+    if (!snap) return { claimed: false };
+    const mapKey = `${councilId}:${claimKey}`;
+    const reservationId = `sp_${randomUUID().slice(0, 12)}`;
+    const reserved = await this.store.claimHostedSpendReservation({
+      reservationId,
+      workspaceId: snap.workspaceId,
+      councilId,
+      reserveUsd: reserveCostUsd,
+      dailyCapUsd: this.dailySpendCapUsd,
+    });
+    if (!reserved.ok) {
+      return {
+        claimed: false,
+        error:
+          reserved.code === 'daily_cap'
+            ? `Global Hub daily hosted spend cap ($${reserved.limitUsd.toFixed(2)}) reached.`
+            : `Workspace introductory credit cap ($${reserved.limitUsd.toFixed(2)}) reached.`,
+      };
+    }
+    this.activeSpendReservations.set(mapKey, reservationId);
+    let res: { claimed: boolean; error?: string } | null = null;
+    try {
+      res = await this.mutateCas<{ claimed: boolean; error?: string }>(
       councilId,
       'council.hosted_claim',
       seatId,
@@ -772,6 +839,15 @@ export class HostedCloudSeatRunner {
         return { persist: true, value: { claimed: true } };
       },
     );
+    } catch (err) {
+      this.activeSpendReservations.delete(mapKey);
+      await this.store.settleHostedSpendReservation({ reservationId, workspaceId: snap.workspaceId, councilId, actualCostUsd: 0 }).catch(() => undefined);
+      throw err;
+    }
+    if (!res?.claimed) {
+      this.activeSpendReservations.delete(mapKey);
+      await this.store.settleHostedSpendReservation({ reservationId, workspaceId: snap.workspaceId, councilId, actualCostUsd: 0 }).catch(() => undefined);
+    }
     return res ?? { claimed: false };
   }
 
