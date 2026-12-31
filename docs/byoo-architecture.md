@@ -1,6 +1,6 @@
 # Bring Your Own Orchestrator (BYOO): Architecture, Incident Analysis & Roadmap
 
-* **Status:** Active Design & Roadmap (Milestone 10 — M10.1 shipped in PRs #26 & #28; reconciled against `main` @ `a9c9660`, [docs/architecture.md](architecture.md), and [docs/SECURITY.md](SECURITY.md))
+* **Status:** Implemented (Milestone 10 — M10.1–M10.4 shipped in PRs #26, #28, #29, #30, #31, #32, #33, #34, #35 & M10.4; ready for two-week live BYOO pilot; reconciled against [docs/architecture.md](architecture.md) and [docs/SECURITY.md](SECURITY.md))
 * **Origin:** Live 4-vendor dogfooding incident (`CI-308110`: T3 Code orchestrator + Claude/Codex/Gemini/Grok + Devin Chair) and owner vendor-independence direction
 * **Guiding Principle:** The council belongs to the user, not the agent or conversation that started it. Orchestrators, Chairs, participants, and execution environments are interchangeable; protocol enforcement, provenance, and decision history persist in the Hub.
 
@@ -91,14 +91,14 @@ Legend: **Verified** (tested live / CI), **Documented** (wired or vendor-documen
 
 ---
 
-## 5. Prioritized Implementation Plan (Independently Reviewable `<= 350` LOC PRs)
+## 5. Implementation Status (Shipped in Independently Reviewable PRs)
 
 * **M10.1 (Completed — PRs #26 & #28):** Canonical War Room URLs, `mcp.<root>` browser & Google Sign-In bounce, `council_capabilities`, and MCP `council_start` `enableWebGrounding`/`includeDecisionMemory`/`acknowledgment_hash`.
-* **M10.2a (~260 LOC) — Autonomous `council_start` & Chair Auth Preflight:** Vendor-neutral `panel: 'auto'` / `chair: 'auto'` defaults (strict zero-silent-paid-spillover), `store.hasActiveChairToken(workspaceId, seatId)` preflight exposed in `council_capabilities` and `council_start` (`chairReadiness`), and structured `blockerCode` derivation.
-* **M10.2b (~260 LOC) — External Deliberation Import, Provenance & `VENDOR_MISMATCH` Remediation:** `council_post` `provenance` + `externalEntries[]` (strictly non-quorum, anti-whitewashing critiques preserved), `assuranceLevel` metadata, actionable `VENDOR_MISMATCH` remediation payload, and War Room/readout provenance badges.
-* **M10.3a (~280 LOC) — Non-Destructive Recovery & Explicit Orchestrator-to-Chair Handoff:** `council_recover` + `POST /api/councils/:id/recover` (`retry_assignment` / `reassign_chair` without bumping `briefRevision`) and `council_handoff` (durable `HandoffRecord` with `expected_brief_revision` + `idempotency_key` + Chair wake).
-* **M10.3b (~260 LOC) — Portable Human Inbox, Completion Contract & Actionable Stall UX:** Enriched `council_inbox` / `council_read` (`completion`, `diagnostics`, `openOwnerQuestions`, `continuitySummary`, `decisionRef`), `council_steer` `expected_brief_revision` CAS guard, `council_start` `idempotencyKey`, and War Room actionable Degraded/Blocked banner + 1-click Retry/Switch Chair actions.
-* **M10.4 (~220 LOC) — 15-Scenario `CI-308110` Regression Suite & Two-Week Pilot:** Automated Vitest fixture suite covering all 15 acceptance scenarios (T3+Devin handoff, HTTP 200 wake + denied room access, room-locked Chair token detection, non-destructive recovery, 4-proposal external import & non-quorum counts, Chair impersonation rejection, Chair synthesis adoption, duplicate handoff/webhook idempotency, steer during recovery, disconnect/reconnect, cross-orchestrator handoff, completion contract, cross-workspace rejection, standalone operation without T3/Code Mower), followed by a 2-week live pilot across `>= 2` interchangeable orchestrators.
+* **M10.2a (Completed — PR #30):** Vendor-neutral `panel: 'auto'` / `chair: 'auto'` defaults (strict `runner_cli -> offline_ollama -> hosted_cloud [opt-in only] -> manual`), `store.getChairTokenReadiness` preflight exposed in `council_capabilities` and `council_start` (`chairReadiness`), and `apps/hub/src/byoo.ts`.
+* **M10.2b (Completed — PR #31):** `council_post` explicit non-quorum `provenance: 'relayed_by_orchestrator'`, `external_metadata`, atomic `external_entries[]` batch import with SHA-256 `acknowledgment_hash` PII screening, `computeAssuranceLevel` / `getAssuranceSummary`, actionable `VENDOR_MISMATCH` remediation, and War Room/readout provenance badges.
+* **M10.3a (Completed — PRs #32 & #33):** Non-destructive `recoverChairAssignment`, MCP `council_recover` + admin-only REST `POST /api/councils/:id/recover` (`retry_assignment` / `reassign_chair` without bumping `briefRevision`), and idempotent `council_handoff` (`HandoffRecord`, `assigned -> read -> acted_on` lifecycle, Hub & Runner Chair prompt delivery).
+* **M10.3b (Completed — PRs #34 & #35):** Portable `council_inbox` (`include_archived`, `needs_attention_only`, `openOwnerQuestions`, `blockerCode`, `decisionRef`), `council_read` `completion` + `continuitySummary`, `council_accept` `decisionRef`, `council_steer` `expected_brief_revision` CAS guard, serialized `idempotency_key` on `council_start`, REST `GET /api/councils/:id` `diagnostics`, and War Room actionable Chair/quorum diagnostic banner + 1-click Retry/Switch Chair buttons.
+* **M10.4 (Completed):** Automated 15-scenario `CI-308110` & BYOO acceptance suite (`apps/hub/test/m10-4-byoo-scenarios.test.ts`). Next operational step: run the two-week live pilot across `>= 2` interchangeable orchestrators (and rotate Devin's `MCP_COUNCIL_IT_KEY` to a workspace-scoped `council:chair` token when ready).
 
 ### Security Invariants & Measurable Success Criteria
 * **Invariants ([docs/SECURITY.md](SECURITY.md)):** Never weaken `checkRoomScope`, `council:vendor_verified`, or `VENDOR_MISMATCH`; never count relayed/unverified posts toward verified quorum; never auto-spill to paid cloud without `allowPaidCloudSeats: true`; never expose raw tokens or cross-workspace existence in diagnostics.
