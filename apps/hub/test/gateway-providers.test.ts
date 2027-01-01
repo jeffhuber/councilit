@@ -201,7 +201,7 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
     const xaiBad = await runHostedProviderSmoke({
       xaiApiKey: 'xai-secret-key-99887766',
       models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
-      fetchImpl: async () => chatOk('{"ok":true}'),
+      fetchImpl: async () => chatOk('Here is JSON: {"ok":true,"summary":"ok"}'),
     });
     expect(xaiBad.find((r) => r.provider === 'xai')).toMatchObject({ ok: false, detail: 'Invalid structured JSON output' });
 
@@ -218,6 +218,31 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
       fetchImpl: async () => chatOk('{"ok":true}'),
     });
     expect(xaiViaGwBad.find((r) => r.provider === 'xai')).toMatchObject({ ok: false, detail: 'Invalid structured JSON output' });
+
+    const orGroundNoCitations = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      grounding: true,
+      fetchImpl: async () => chatOk('{"ok":true,"summary":"RFC 9110"}'),
+    });
+    expect(orGroundNoCitations.find((r) => r.provider === 'xai')).toMatchObject({
+      ok: false,
+      detail: expect.stringMatching(/no web search citations/i),
+    });
+
+    const orGroundWithCitations = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      grounding: true,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url: 'https://www.rfc-editor.org/rfc/rfc9110' }] } }],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(orGroundWithCitations.find((r) => r.provider === 'xai')).toMatchObject({ ok: true, source: 'openrouter', mode: 'grounding' });
 
     expect(
       stripAnthropicCiteTags({

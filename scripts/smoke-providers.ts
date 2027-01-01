@@ -158,8 +158,14 @@ async function probeXai(apiKey: string, model: string, grounding: boolean, secre
     },
     secrets,
   )) as { choices?: Array<{ message?: { content?: string } }> };
-  const parsed = parseJsonObject(json.choices?.[0]?.message?.content ?? '');
-  if (!parsed || parsed.ok !== true || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse((json.choices?.[0]?.message?.content ?? '').trim());
+  } catch {
+    throw new Error('Invalid structured JSON output');
+  }
+  const obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  if (!obj || !Object.hasOwn(obj, 'ok') || obj.ok !== true || !Object.hasOwn(obj, 'summary') || typeof obj.summary !== 'string' || !obj.summary.trim()) {
     throw new Error('Invalid structured JSON output');
   }
   return 'HTTP 200 JSON ok';

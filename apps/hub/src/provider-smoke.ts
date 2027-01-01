@@ -118,8 +118,14 @@ async function probeGoogle(fetchImpl: typeof fetch, apiKey: string, model: strin
 }
 
 function assertValidSmokeJson(raw: string): void {
-  const parsed = parseJsonObject(raw);
-  if (!parsed || parsed.ok !== true || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    throw new Error('Invalid structured JSON output');
+  }
+  const obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  if (!obj || !Object.hasOwn(obj, 'ok') || obj.ok !== true || !Object.hasOwn(obj, 'summary') || typeof obj.summary !== 'string' || !obj.summary.trim()) {
     throw new Error('Invalid structured JSON output');
   }
 }
@@ -147,8 +153,18 @@ async function probeGateway(
     model: resolveGatewayModelSlug(model, gateway, vendor), max_tokens: useWeb ? 512 : 128, response_format: { type: 'json_object' },
     ...(useWeb ? { plugins: [{ id: 'web', max_results: 1 }] } : {}),
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: prompt }],
-  }, secrets, timeoutMs)) as { choices?: Array<{ message?: { content?: string } }> };
+  }, secrets, timeoutMs)) as {
+    citations?: unknown[];
+    choices?: Array<{ message?: { content?: string; annotations?: Array<{ type?: unknown; url?: unknown }> } }>;
+  };
   assertValidSmokeJson(json.choices?.[0]?.message?.content ?? '');
+  if (useWeb) {
+    const annotations = json.choices?.[0]?.message?.annotations;
+    const hasCitation =
+      (Array.isArray(annotations) && annotations.some((a) => a && typeof a === 'object' && (a.type === 'url_citation' || typeof a.url === 'string'))) ||
+      (Array.isArray(json.citations) && json.citations.some((c) => typeof c === 'string' && c.trim().length > 0));
+    if (!hasCitation) throw new Error('OpenRouter grounding response contained no web search citations');
+  }
   return `HTTP 200 JSON ok (${gateway})`;
 }
 
