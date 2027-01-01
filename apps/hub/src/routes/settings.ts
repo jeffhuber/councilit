@@ -63,6 +63,7 @@ export function mountSettingsRoutes(app: Express, deps: SettingsRouteDeps): void
         openaiModel: saved?.openaiModel ?? null,
         geminiModel: saved?.geminiModel ?? null,
       },
+      shareGlobalLeaderboard: Boolean(saved?.shareGlobalLeaderboard),
       effectiveModels,
       modelCatalog: MODEL_CATALOG,
       runner,
@@ -117,6 +118,23 @@ export function mountSettingsRoutes(app: Express, deps: SettingsRouteDeps): void
       workspaceModels: { anthropicModel: anthropic.value, openaiModel: openai.value, geminiModel: google.value },
       effectiveModels,
     });
+  });
+
+  app.put('/api/settings/analytics', async (req: Request, res: Response) => {
+    const user = await requireWarRoomUser(req, res, true);
+    if (!user) return;
+    if (!(await auth.isHubAdminUser(user))) { res.status(403).json({ error: 'admin_required' }); return; }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const parsedWs = WorkspaceIdSchema.safeParse(body.workspaceId);
+    if (!parsedWs.success) { res.status(400).json({ error: 'invalid_workspace' }); return; }
+    const ws = parsedWs.data;
+    if (!user.allowedWorkspaces.includes(ws)) { res.status(403).json({ error: 'forbidden_workspace' }); return; }
+    if (typeof body.shareGlobalLeaderboard !== 'boolean') {
+      res.status(400).json({ error: 'shareGlobalLeaderboard must be a boolean' });
+      return;
+    }
+    await store.setWorkspaceGlobalLeaderboard(ws, body.shareGlobalLeaderboard, user.email || user.actorId, new Date().toISOString());
+    res.json({ workspaceId: ws, shareGlobalLeaderboard: body.shareGlobalLeaderboard });
   });
 
   app.post('/api/settings/smoke-providers', async (req: Request, res: Response) => {

@@ -1,4 +1,4 @@
--- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 016_m11_invites_and_quotas)
+-- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 017_m13_global_leaderboard_opt_in)
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id TEXT PRIMARY KEY CHECK (id ~ '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$' AND char_length(id) <= 32),
@@ -472,4 +472,11 @@ ON CONFLICT (version) DO NOTHING;
 
 INSERT INTO schema_migrations (version, description)
 VALUES ('016_m11_invites_and_quotas', 'Milestone 11 beta invites, per-user introductory quotas, and global hosted spend ledger')
+ON CONFLICT (version) DO NOTHING;
+
+ALTER TABLE workspace_settings
+  ADD COLUMN IF NOT EXISTS share_global_leaderboard BOOLEAN NOT NULL DEFAULT FALSE;
+
+INSERT INTO schema_migrations (version, description)
+VALUES ('017_m13_global_leaderboard_opt_in', 'Milestone 13 opt-in anonymized global leaderboard sharing per workspace')
 ON CONFLICT (version) DO NOTHING;

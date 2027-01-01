@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { Council, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
+import type { AnalyticsScope, AnalyticsWindow, Council, CouncilDeltaSummary, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
 import { redactSensitiveData } from '@councilit/shared/pii';
 import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText, Link2, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
 import { AdminAccessModal } from './components/AdminAccessModal';
@@ -142,7 +142,12 @@ function StudioApp() {
   const [leaderboard, setLeaderboard] = useState<LeaderboardRow[]>([]);
   const [roiSummary, setRoiSummary] = useState<DecisionRoiSummary | null>(null);
   const [activeDiagnostics, setActiveDiagnostics] = useState<CouncilDiagnostics | null>(null);
+  const [activeCouncilDelta, setActiveCouncilDelta] = useState<CouncilDeltaSummary | null>(null);
   const [categoryFilter, setCategoryFilter] = useState<ProblemCategory | ''>('');
+  const [windowFilter, setWindowFilter] = useState<AnalyticsWindow>('all');
+  const [scopeFilter, setScopeFilter] = useState<AnalyticsScope>('workspace');
+  const [globalOptIn, setGlobalOptIn] = useState(false);
+  const [optedInWorkspaceCount, setOptedInWorkspaceCount] = useState<number | undefined>(undefined);
   const [notice, setNotice] = useState<string | null>(null);
 
   const authHeaders: Record<string, string> = {
@@ -258,7 +263,7 @@ function StudioApp() {
       const [cRes, pRes, aRes, capRes] = await Promise.all([
         fetch(`/api/councils?workspace=${workspace}`, { headers: authHeaders, credentials: 'include' }),
         fetch(`/api/projects?workspace=${workspace}`, { headers: authHeaders, credentials: 'include' }),
-        fetch(`/api/analytics?workspace=${workspace}${categoryFilter ? `&category=${categoryFilter}` : ''}`, {
+        fetch(`/api/analytics?workspace=${workspace}&window=${windowFilter}&scope=${scopeFilter}${categoryFilter ? `&category=${categoryFilter}` : ''}`, {
           headers: authHeaders,
           credentials: 'include',
         }),
@@ -287,10 +292,12 @@ function StudioApp() {
         }
       }
       if (aRes.ok) {
-        const data = (await aRes.json()) as { leaderboard: LeaderboardRow[]; roiSummary?: DecisionRoiSummary };
+        const data = (await aRes.json()) as { leaderboard: LeaderboardRow[]; roiSummary?: DecisionRoiSummary; globalOptIn?: boolean; optedInWorkspaceCount?: number };
         if (seq !== loadSeqRef.current) return;
         setLeaderboard(data.leaderboard);
         setRoiSummary(data.roiSummary ?? null);
+        if (typeof data.globalOptIn === 'boolean') setGlobalOptIn(data.globalOptIn);
+        setOptedInWorkspaceCount(data.optedInWorkspaceCount);
       }
     } catch {
       if (seq === loadSeqRef.current) setNotice('Unable to reach Council It Hub API.');
@@ -315,7 +322,7 @@ function StudioApp() {
 
   useEffect(() => {
     if (user) void loadData();
-  }, [user, workspace, categoryFilter]);
+  }, [user, workspace, categoryFilter, windowFilter, scopeFilter]);
 
   const loadDataRef = useRef(loadData);
   loadDataRef.current = loadData;
@@ -366,18 +373,23 @@ function StudioApp() {
   useEffect(() => {
     if (!user || !activeCouncil) {
       setActiveDiagnostics(null);
+      setActiveCouncilDelta(null);
       return;
     }
     let cancelled = false;
     setActiveDiagnostics(null);
+    setActiveCouncilDelta(null);
     void fetch(`/api/councils/${encodeURIComponent(activeCouncil.id)}`, {
       headers: authHeadersRef.current,
       credentials: 'include',
     })
       .then(async (res) => {
         if (cancelled || !res.ok) return;
-        const data = (await res.json()) as { diagnostics?: CouncilDiagnostics };
-        if (!cancelled) setActiveDiagnostics(data.diagnostics ?? null);
+        const data = (await res.json()) as { diagnostics?: CouncilDiagnostics; councilDelta?: CouncilDeltaSummary };
+        if (!cancelled) {
+          setActiveDiagnostics(data.diagnostics ?? null);
+          setActiveCouncilDelta(data.councilDelta ?? null);
+        }
       })
       .catch(() => {});
     return () => { cancelled = true; };
@@ -1307,6 +1319,30 @@ function StudioApp() {
                   roiSummary={roiSummary}
                   categoryFilter={categoryFilter}
                   onChangeCategory={setCategoryFilter}
+                  windowFilter={windowFilter}
+                  onChangeWindow={setWindowFilter}
+                  scopeFilter={scopeFilter}
+                  onChangeScope={setScopeFilter}
+                  globalOptIn={globalOptIn}
+                  optedInWorkspaceCount={optedInWorkspaceCount}
+                  isAdmin={user.isAdmin}
+                  onToggleGlobalOptIn={async (next) => {
+                    const targetWs = workspace;
+                    const res = await fetch('/api/settings/analytics', {
+                      method: 'PUT',
+                      headers: authHeaders,
+                      credentials: 'include',
+                      body: JSON.stringify({ workspaceId: targetWs, shareGlobalLeaderboard: next }),
+                    });
+                    if (workspaceRef.current !== targetWs) return;
+                    if (res.ok) {
+                      setGlobalOptIn(next);
+                      setNotice(next ? 'Enabled anonymized global leaderboard sharing for this workspace.' : 'Disabled global leaderboard sharing for this workspace.');
+                      void loadData();
+                    } else {
+                      setNotice(`Failed to update global leaderboard sharing (${res.status}).`);
+                    }
+                  }}
                 />
               )}
 
@@ -1330,6 +1366,7 @@ function StudioApp() {
                   currentUserId={isCookieAuth(user.authMethod) ? user.email : 'owner'}
                   isAdmin={user.isAdmin}
                   diagnostics={activeDiagnostics}
+                  councilDelta={activeCouncilDelta}
                   canSwitchToHubChair={Boolean(capabilities?.hostedProviders && (capabilities.hostedProviders.anthropic || capabilities.hostedProviders.openai || capabilities.hostedProviders.google))}
                   subTab={subTab}
                   selectedDraftIdx={selectedDraftIdx}

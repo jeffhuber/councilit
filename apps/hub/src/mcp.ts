@@ -5,6 +5,7 @@ import {
   askOwner,
   buildEvidenceManifest,
   closeBlindRound,
+  computeCouncilDelta,
   createCouncil,
   DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
   ExternalContributionMetadataSchema,
@@ -1390,7 +1391,12 @@ export function mountMcpEndpoint(
           includeChairDiagnostics: authCtx.isOwner,
         });
         const continuitySummary = `${councilSnap.id} (${councilSnap.status}, rev ${councilSnap.briefRevision}, chair=${councilSnap.chairSeatId}, assurance=${completion.assuranceLevel}, blocker=${completion.blockerCode}): ${completion.recommendedNextAction}`;
-        toolResult({ ...view, completion, continuitySummary });
+        const readSeat = resolveReadSeat(councilSnap, authCtx).seatId;
+        const exposeDelta =
+          councilSnap.status !== 'briefed' &&
+          councilSnap.status !== 'round1_blind' &&
+          !(councilSnap.status === 'critiquing' && !authCtx.isGlobalAdmin && readSeat !== councilSnap.chairSeatId);
+        toolResult({ ...view, completion, continuitySummary, ...(exposeDelta ? { councilDelta: computeCouncilDelta(councilSnap, { includePeerSummaries: false }) } : {}) });
         return;
       }
 
