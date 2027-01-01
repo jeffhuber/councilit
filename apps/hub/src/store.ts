@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 import { MemoryAuthStore } from './store-memory-auth.js';
+import { MemoryExtrasStore } from './store-memory-extras.js';
 import {
   CURRENT_SCHEMA_VERSION, classifyChairTokens, isTokenExpired, normalizeFinalizeSubset,
   type BetaInviteRecord, type ChairTokenProbeOptions, type ChairTokenReadiness, type CouncilFileOps,
@@ -158,30 +159,26 @@ function hydrateCouncil(council: Council): Council {
   return copy;
 }
 
+const RUNNING_COUNCIL_STATUSES = new Set(['briefed', 'round1_blind', 'synthesizing', 'critiquing', 'revising']);
+
 export class MemoryCouncilStore implements CouncilStore {
   private councils = new Map<string, Council>();
   private councilCreations: Array<{ actorSeatId: string; atMs: number }> = [];
   private projects = new Map<string, Project>();
   private tokens = new Map<string, SeatTokenRecord>();
-  private subscriptions = new Map<string, Sep3415Subscription>();
   private attachmentFiles = new Map<string, StoredAttachmentFile>();
-  private runnerPairingCodes = new Map<string, RunnerPairingCodeRecord>();
-  private runnerTokens = new Map<string, RunnerTokenRecord>();
-  private workspaceSettings = new Map<WorkspaceId, WorkspaceSettingsRecord>();
-  private shareLinks = new Map<string, ShareLinkRecord>();
-  private workspaceGoogleDocsAuth = new Map<WorkspaceId, WorkspaceGoogleDocsAuthRecord>();
-  private workspaceDriveFolders = new Map<WorkspaceId, string | null>();
-  private workspaceGoogleAccounts = new Map<WorkspaceId, string | null>();
-  private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
-  private userQuotas = new Map<string, UserQuotaRecord>();
-  private hostedSpendEvents = new Map<string, { id: string; workspaceId: WorkspaceId; councilId: string; costUsd: number; status: 'reserved' | 'settled'; atMs: number }>();
-  private pushSubscriptions = new Map<string, PushSubscriptionRecord>();
   private workspaces = new Map<WorkspaceId, string>([['personal', 'Personal']]);
+  private readonly extras = new MemoryExtrasStore({
+    countActiveRunningCouncils: (workspaceId) =>
+      [...this.councils.values()].filter((c) => c.workspaceId === workspaceId && !c.paused && RUNNING_COUNCIL_STATUSES.has(c.status)).length,
+    countRecentCouncilCreations: (normEmail, sinceMs) =>
+      this.councilCreations.filter((e) => (e.actorSeatId === normEmail || e.actorSeatId === `email:${normEmail}`) && e.atMs >= sinceMs).length,
+  });
   private readonly auth = new MemoryAuthStore({
     hasWorkspaceInUse: (id) => this.hasWorkspaceInUse(id),
     setWorkspace: (id, displayName) => { this.workspaces.set(id, displayName); },
-    hasUserQuota: (email) => this.userQuotas.has(email),
-    setUserQuota: (record) => { this.userQuotas.set(record.email, record); },
+    hasUserQuota: (email) => this.extras.hasUserQuota(email),
+    setUserQuota: (record) => { this.extras.setUserQuota(record); },
   });
 
   async init(): Promise<void> {}
@@ -201,16 +198,11 @@ export class MemoryCouncilStore implements CouncilStore {
     }
   }
   private hasWorkspaceInUse(id: WorkspaceId): boolean {
-    if (this.workspaces.has(id) || this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return true;
+    if (this.workspaces.has(id) || this.extras.hasWorkspaceInUse(id)) return true;
     for (const c of this.councils.values()) if (c.workspaceId === id) return true;
     for (const p of this.projects.values()) if (p.workspaceId === id) return true;
     if (this.auth.hasUserAccessForWorkspace(id)) return true;
     for (const t of this.tokens.values()) if (t.workspaceId === id) return true;
-    for (const t of this.runnerTokens.values()) if (t.workspaceId === id) return true;
-    for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return true;
-    for (const s of this.shareLinks.values()) if (s.workspaceId === id) return true;
-    for (const p of this.pushSubscriptions.values()) if (p.workspaceId === id) return true;
-    for (const e of this.emailIntakeJobs.values()) if (e.workspaceId === id) return true;
     return false;
   }
   async createWorkspaceIfAbsent(
@@ -228,19 +220,11 @@ export class MemoryCouncilStore implements CouncilStore {
   async deleteEmptyWorkspace(id: WorkspaceId): Promise<'deleted' | 'not_found' | 'not_empty'> {
     if (id === 'personal') return 'not_empty';
     if (!this.workspaces.has(id)) return 'not_found';
-    if (this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return 'not_empty';
+    if (this.extras.hasWorkspaceData(id)) return 'not_empty';
     for (const c of this.councils.values()) if (c.workspaceId === id) return 'not_empty';
     for (const p of this.projects.values()) if (p.workspaceId === id) return 'not_empty';
     if (this.auth.hasWorkspaceReference(id)) return 'not_empty';
     for (const t of this.tokens.values()) if (t.workspaceId === id) return 'not_empty';
-    for (const s of this.subscriptions.values()) if (s.workspaceId === id) return 'not_empty';
-    for (const r of this.runnerTokens.values()) if (r.workspaceId === id) return 'not_empty';
-    for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return 'not_empty';
-    for (const s of this.shareLinks.values()) if (s.workspaceId === id) return 'not_empty';
-    for (const e of this.emailIntakeJobs.values()) if (e.workspaceId === id) return 'not_empty';
-    for (const p of this.pushSubscriptions.values()) if (p.workspaceId === id) return 'not_empty';
-    for (const q of this.userQuotas.values()) if (q.workspaceId === id) return 'not_empty';
-    for (const e of this.hostedSpendEvents.values()) if (e.workspaceId === id) return 'not_empty';
     this.workspaces.delete(id);
     return 'deleted';
   }
@@ -457,32 +441,9 @@ export class MemoryCouncilStore implements CouncilStore {
   findActiveBetaInviteByCodeHash(codeHash: string): Promise<BetaInviteRecord | null> { return this.auth.findActiveBetaInviteByCodeHash(codeHash); }
   provisionInvitedOrOpenUser(input: ProvisionUserInput): Promise<UserAccessRecord | null> { return this.auth.provisionInvitedOrOpenUser(input); }
 
-  async saveSubscription(sub: Sep3415Subscription): Promise<void> {
-    this.subscriptions.set(sub.id, { ...sub });
-  }
-
-  async listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]> {
-    return Array.from(this.subscriptions.values()).filter(
-      (s) =>
-        s.active &&
-        (workspaceId === undefined || s.workspaceId === workspaceId) &&
-        (councilId === undefined || s.councilId === null || s.councilId === councilId),
-    );
-  }
-
-  async deleteSubscription(
-    id: string,
-    scope?: { workspaceId: WorkspaceId; councilId: string | null; seatId: string; isOwner: boolean; isGlobalAdmin: boolean },
-  ): Promise<boolean> {
-    const sub = this.subscriptions.get(id);
-    if (!sub) return false;
-    if (scope && !scope.isGlobalAdmin) {
-      if (sub.workspaceId !== scope.workspaceId) return false;
-      if (scope.councilId !== null && sub.councilId !== scope.councilId) return false;
-      if (!scope.isOwner && sub.seatId !== scope.seatId) return false;
-    }
-    return this.subscriptions.delete(id);
-  }
+  saveSubscription(sub: Sep3415Subscription): Promise<void> { return this.extras.saveSubscription(sub); }
+  listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]> { return this.extras.listSubscriptions(councilId, workspaceId); }
+  deleteSubscription(id: string, scope?: { workspaceId: WorkspaceId; councilId: string | null; seatId: string; isOwner: boolean; isGlobalAdmin: boolean }): Promise<boolean> { return this.extras.deleteSubscription(id, scope); }
 
   async getAttachmentFile(councilId: string, attachmentId: string): Promise<StoredAttachmentFile | null> {
     const found = this.attachmentFiles.get(`${councilId}:${attachmentId}`);
@@ -496,207 +457,44 @@ export class MemoryCouncilStore implements CouncilStore {
       .map((f) => ({ ...f, dataBytes: Buffer.from(f.dataBytes) }));
   }
 
-  async saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean> {
-    const now = Date.now();
-    for (const [k, v] of this.runnerPairingCodes.entries()) if (Date.parse(v.expiresAt) <= now) this.runnerPairingCodes.delete(k);
-    if (this.runnerPairingCodes.has(record.codeHash)) return false;
-    this.runnerPairingCodes.set(record.codeHash, { ...record });
-    return true;
-  }
-  async consumeRunnerPairingCode(codeHash: string): Promise<RunnerPairingCodeRecord | null> {
-    const entry = this.runnerPairingCodes.get(codeHash);
-    if (!entry) return null;
-    this.runnerPairingCodes.delete(codeHash);
-    return Date.parse(entry.expiresAt) <= Date.now() ? null : { ...entry };
-  }
-  async saveRunnerToken(record: RunnerTokenRecord): Promise<void> { this.runnerTokens.set(record.tokenHash, { ...record }); }
-  async findRunnerTokenByHash(tokenHash: string): Promise<RunnerTokenRecord | null> {
-    const t = this.runnerTokens.get(tokenHash);
-    return t && !t.revokedAt ? { ...t } : null;
-  }
-  async listRunnerTokens(workspaceId?: WorkspaceId): Promise<RunnerTokenRecord[]> {
-    return Array.from(this.runnerTokens.values())
-      .filter((t) => !t.revokedAt && (!workspaceId || t.workspaceId === workspaceId))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((t) => ({ ...t }));
-  }
-  async touchRunnerTokenLastSeen(id: string): Promise<void> {
-    for (const t of this.runnerTokens.values()) if (t.id === id && !t.revokedAt) t.lastSeenAt = new Date().toISOString();
-  }
-  async revokeRunnerToken(id: string, workspaceId?: WorkspaceId): Promise<boolean> {
-    for (const t of this.runnerTokens.values()) {
-      if (t.id === id && !t.revokedAt && (!workspaceId || t.workspaceId === workspaceId)) { t.revokedAt = new Date().toISOString(); return true; }
-    }
-    return false;
-  }
-  async getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null> {
-    const rec = this.workspaceSettings.get(workspaceId);
-    return rec ? { ...rec } : null;
-  }
-
-  async upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void> {
-    const prev = this.workspaceSettings.get(record.workspaceId);
-    this.workspaceSettings.set(record.workspaceId, {
-      ...record,
-      shareGlobalLeaderboard: record.shareGlobalLeaderboard !== undefined ? Boolean(record.shareGlobalLeaderboard) : Boolean(prev?.shareGlobalLeaderboard),
-    });
-  }
-  async setWorkspaceGlobalLeaderboard(workspaceId: WorkspaceId, enabled: boolean, updatedBy: string, updatedAt: string): Promise<void> {
-    const prev = this.workspaceSettings.get(workspaceId);
-    this.workspaceSettings.set(workspaceId, {
-      workspaceId,
-      anthropicModel: prev?.anthropicModel ?? null,
-      openaiModel: prev?.openaiModel ?? null,
-      geminiModel: prev?.geminiModel ?? null,
-      shareGlobalLeaderboard: enabled,
-      updatedBy,
-      updatedAt,
-    });
-  }
-  async listGlobalLeaderboardWorkspaces(): Promise<WorkspaceId[]> {
-    const out: WorkspaceId[] = [];
-    for (const [ws, rec] of this.workspaceSettings.entries()) {
-      if (rec.shareGlobalLeaderboard) out.push(ws);
-    }
-    return out;
-  }
-  private isShareLinkActive(rec: ShareLinkRecord, nowMs = Date.now()): boolean {
-    const exp = Date.parse(rec.expiresAt);
-    return !rec.revokedAt && Number.isFinite(exp) && exp > nowMs;
-  }
-  async saveShareLink(record: ShareLinkRecord): Promise<void> {
-    const now = Date.now();
-    for (const [k, v] of this.shareLinks.entries()) if (Date.parse(v.expiresAt) <= now) this.shareLinks.delete(k);
-    this.shareLinks.set(record.tokenHash, { ...record });
-  }
-  async findActiveShareLinkByHash(tokenHash: string): Promise<ShareLinkRecord | null> {
-    const rec = this.shareLinks.get(tokenHash);
-    return rec && this.isShareLinkActive(rec) ? { ...rec } : null;
-  }
-  async listActiveShareLinks(councilId: string, workspaceId: WorkspaceId): Promise<ShareLinkRecord[]> {
-    const now = Date.now();
-    return Array.from(this.shareLinks.values())
-      .filter((l) => l.councilId === councilId && l.workspaceId === workspaceId && this.isShareLinkActive(l, now))
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .map((l) => ({ ...l }));
-  }
-  async revokeShareLink(id: string, councilId: string, workspaceId: WorkspaceId): Promise<boolean> {
-    for (const l of this.shareLinks.values()) {
-      if (l.id === id && l.councilId === councilId && l.workspaceId === workspaceId && !l.revokedAt) { l.revokedAt = new Date().toISOString(); return true; }
-    }
-    return false;
-  }
-  async getWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<WorkspaceGoogleDocsAuthRecord | null> { const r = this.workspaceGoogleDocsAuth.get(workspaceId); return r ? { ...r } : null; }
-  async upsertWorkspaceGoogleDocsAuth(record: WorkspaceGoogleDocsAuthRecord): Promise<void> { this.workspaceGoogleDocsAuth.set(record.workspaceId, { ...record }); }
-  async deleteWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<boolean> { return this.workspaceGoogleDocsAuth.delete(workspaceId); }
-  async getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null> { return this.workspaceDriveFolders.get(workspaceId) ?? null; }
-  async getWorkspaceGoogleAccount(workspaceId: WorkspaceId): Promise<string | null> { return this.workspaceGoogleAccounts.get(workspaceId) ?? null; }
-  setWorkspaceGoogleAccount(workspaceId: WorkspaceId, email: string | null): void { this.workspaceGoogleAccounts.set(workspaceId, email); }
-  async createEmailIntakeJobIfAbsent(job: EmailIntakeJobRecord): Promise<boolean> {
-    if (this.emailIntakeJobs.has(job.id) || Array.from(this.emailIntakeJobs.values()).some((j) => j.providerMessageId === job.providerMessageId)) return false;
-    this.emailIntakeJobs.set(job.id, { ...job }); return true;
-  }
-  async attachCouncilToEmailIntakeJob(jobId: string, councilId: string): Promise<void> { const j = this.emailIntakeJobs.get(jobId); if (j) j.councilId = councilId; }
-  async deleteUnattachedEmailIntakeJob(jobId: string): Promise<void> { const j = this.emailIntakeJobs.get(jobId); if (j && !j.councilId) this.emailIntakeJobs.delete(jobId); }
-  async claimEmailIntakeJobForCouncil(councilId: string): Promise<EmailIntakeJobRecord | null> {
-    const j = Array.from(this.emailIntakeJobs.values()).find((x) => x.councilId === councilId && x.status === 'queued');
-    if (!j) return null; j.status = 'sending'; return { ...j };
-  }
-  async markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error: string | null = null): Promise<void> {
-    const j = this.emailIntakeJobs.get(jobId);
-    if (j) { j.status = status; j.error = error; if (status === 'sent') j.sentAt = new Date().toISOString(); }
-  }
-  async savePushSubscription(r: PushSubscriptionRecord): Promise<boolean> {
-    const email = r.userEmail.trim().toLowerCase(), prev = this.pushSubscriptions.get(r.endpoint);
-    if (prev && prev.userEmail !== email) return false;
-    this.pushSubscriptions.set(r.endpoint, { ...r, userEmail: email }); return true;
-  }
-  async deletePushSubscription(endpoint: string, userEmail?: string): Promise<boolean> {
-    const existing = this.pushSubscriptions.get(endpoint);
-    if (!existing || (userEmail && existing.userEmail !== userEmail.trim().toLowerCase())) return false;
-    return this.pushSubscriptions.delete(endpoint);
-  }
-  async listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> {
-    return Array.from(this.pushSubscriptions.values()).filter((s) => s.workspaceId === workspaceId).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((s) => ({ ...s }));
-  }
-  async getUserQuota(email: string): Promise<UserQuotaRecord | null> {
-    const q = this.userQuotas.get(email.trim().toLowerCase());
-    return q ? { ...q } : null;
-  }
-  async getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> {
-    for (const q of this.userQuotas.values()) if (q.workspaceId === workspaceId) return { ...q };
-    return null;
-  }
-  async upsertUserQuota(record: UserQuotaRecord): Promise<void> {
-    const norm = record.email.trim().toLowerCase();
-    this.userQuotas.set(norm, { ...record, email: norm });
-  }
-  async reserveUserCouncilQuota(input: {
-    email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number;
-  }): Promise<QuotaReserveOutcome> {
-    const norm = input.email.trim().toLowerCase();
-    const q = this.userQuotas.get(norm);
-    if (!q) return { ok: true, quota: null, reserved: false };
-    if (q.councilsUsed >= q.maxCouncils) return { ok: false, code: 'quota_councils_exhausted', quota: { ...q } };
-    if (input.isPaidCloud && q.spendUsd >= q.creditCapUsd) return { ok: false, code: 'quota_credit_exhausted', quota: { ...q } };
-    const runningStatuses = new Set(['briefed', 'round1_blind', 'synthesizing', 'critiquing', 'revising']);
-    const activeCount = [...this.councils.values()].filter(
-      (c) => c.workspaceId === input.workspaceId && !c.paused && runningStatuses.has(c.status),
-    ).length;
-    if (activeCount >= input.maxActiveCouncils) return { ok: false, code: 'rate_limited_concurrent', quota: { ...q } };
-    const sinceMs = Date.now() - 60 * 60 * 1000;
-    const recentStarts = this.councilCreations.filter((e) => (e.actorSeatId === norm || e.actorSeatId === `email:${norm}`) && e.atMs >= sinceMs).length;
-    if (recentStarts >= input.maxPerHour) return { ok: false, code: 'rate_limited_hourly', quota: { ...q } };
-    q.councilsUsed += 1;
-    q.updatedAt = new Date().toISOString();
-    return { ok: true, quota: { ...q }, reserved: true };
-  }
-  async refundUserCouncilQuota(email: string): Promise<void> {
-    const q = this.userQuotas.get(email.trim().toLowerCase());
-    if (q && q.councilsUsed > 0) { q.councilsUsed -= 1; q.updatedAt = new Date().toISOString(); }
-  }
-  async claimHostedSpendReservation(input: {
-    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number;
-  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> {
-    const now = Date.now(), cutoff = now - 24 * 60 * 60 * 1000;
-    if (this.hostedSpendEvents.has(input.reservationId)) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
-    let globalTotal = 0, wsReserved = 0;
-    for (const e of this.hostedSpendEvents.values()) {
-      if (e.atMs < cutoff) continue;
-      globalTotal += e.costUsd;
-      if (e.status === 'reserved' && e.workspaceId === input.workspaceId) wsReserved += e.costUsd;
-    }
-    const safeReserve = Number.isFinite(input.reserveUsd) && input.reserveUsd > 0 ? input.reserveUsd : 0;
-    if (globalTotal + safeReserve > input.dailyCapUsd) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
-    const q = [...this.userQuotas.values()].find((item) => item.workspaceId === input.workspaceId);
-    if (q && q.spendUsd + wsReserved + safeReserve > q.creditCapUsd) return { ok: false, code: 'credit_cap', limitUsd: q.creditCapUsd };
-    this.hostedSpendEvents.set(input.reservationId, { id: input.reservationId, workspaceId: input.workspaceId, councilId: input.councilId, costUsd: safeReserve, status: 'reserved', atMs: now });
-    return { ok: true };
-  }
-  async settleHostedSpendReservation(input: {
-    reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number;
-  }): Promise<void> {
-    const cost = Number.isFinite(input.actualCostUsd) && input.actualCostUsd > 0 ? input.actualCostUsd : 0;
-    const prev = this.hostedSpendEvents.get(input.reservationId);
-    if (cost <= 0) {
-      if (prev?.status === 'reserved') this.hostedSpendEvents.delete(input.reservationId);
-      return;
-    }
-    if (prev?.status === 'settled') return;
-    this.hostedSpendEvents.set(input.reservationId, { id: input.reservationId, workspaceId: input.workspaceId, councilId: input.councilId, costUsd: cost, status: 'settled', atMs: Date.now() });
-    for (const q of this.userQuotas.values()) {
-      if (q.workspaceId === input.workspaceId) { q.spendUsd += cost; q.updatedAt = new Date().toISOString(); }
-    }
-  }
-  async recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void> {
-    await this.settleHostedSpendReservation({ reservationId: `sp_${randomUUID().slice(0, 12)}`, ...input, actualCostUsd: input.costUsd });
-  }
-  async getGlobalHostedSpendLast24h(): Promise<number> {
-    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
-    let total = 0;
-    for (const e of this.hostedSpendEvents.values()) if (e.atMs >= cutoff) total += e.costUsd;
-    return total;
-  }
+  saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean> { return this.extras.saveRunnerPairingCode(record); }
+  consumeRunnerPairingCode(codeHash: string): Promise<RunnerPairingCodeRecord | null> { return this.extras.consumeRunnerPairingCode(codeHash); }
+  saveRunnerToken(record: RunnerTokenRecord): Promise<void> { return this.extras.saveRunnerToken(record); }
+  findRunnerTokenByHash(tokenHash: string): Promise<RunnerTokenRecord | null> { return this.extras.findRunnerTokenByHash(tokenHash); }
+  listRunnerTokens(workspaceId?: WorkspaceId): Promise<RunnerTokenRecord[]> { return this.extras.listRunnerTokens(workspaceId); }
+  touchRunnerTokenLastSeen(id: string): Promise<void> { return this.extras.touchRunnerTokenLastSeen(id); }
+  revokeRunnerToken(id: string, workspaceId?: WorkspaceId): Promise<boolean> { return this.extras.revokeRunnerToken(id, workspaceId); }
+  getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null> { return this.extras.getWorkspaceSettings(workspaceId); }
+  upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void> { return this.extras.upsertWorkspaceSettings(record); }
+  setWorkspaceGlobalLeaderboard(workspaceId: WorkspaceId, enabled: boolean, updatedBy: string, updatedAt: string): Promise<void> { return this.extras.setWorkspaceGlobalLeaderboard(workspaceId, enabled, updatedBy, updatedAt); }
+  listGlobalLeaderboardWorkspaces(): Promise<WorkspaceId[]> { return this.extras.listGlobalLeaderboardWorkspaces(); }
+  saveShareLink(record: ShareLinkRecord): Promise<void> { return this.extras.saveShareLink(record); }
+  findActiveShareLinkByHash(tokenHash: string): Promise<ShareLinkRecord | null> { return this.extras.findActiveShareLinkByHash(tokenHash); }
+  listActiveShareLinks(councilId: string, workspaceId: WorkspaceId): Promise<ShareLinkRecord[]> { return this.extras.listActiveShareLinks(councilId, workspaceId); }
+  revokeShareLink(id: string, councilId: string, workspaceId: WorkspaceId): Promise<boolean> { return this.extras.revokeShareLink(id, councilId, workspaceId); }
+  getWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<WorkspaceGoogleDocsAuthRecord | null> { return this.extras.getWorkspaceGoogleDocsAuth(workspaceId); }
+  upsertWorkspaceGoogleDocsAuth(record: WorkspaceGoogleDocsAuthRecord): Promise<void> { return this.extras.upsertWorkspaceGoogleDocsAuth(record); }
+  deleteWorkspaceGoogleDocsAuth(workspaceId: WorkspaceId): Promise<boolean> { return this.extras.deleteWorkspaceGoogleDocsAuth(workspaceId); }
+  getWorkspaceDriveFolderId(workspaceId: WorkspaceId): Promise<string | null> { return this.extras.getWorkspaceDriveFolderId(workspaceId); }
+  getWorkspaceGoogleAccount(workspaceId: WorkspaceId): Promise<string | null> { return this.extras.getWorkspaceGoogleAccount(workspaceId); }
+  setWorkspaceGoogleAccount(workspaceId: WorkspaceId, email: string | null): void { this.extras.setWorkspaceGoogleAccount(workspaceId, email); }
+  createEmailIntakeJobIfAbsent(job: EmailIntakeJobRecord): Promise<boolean> { return this.extras.createEmailIntakeJobIfAbsent(job); }
+  attachCouncilToEmailIntakeJob(jobId: string, councilId: string): Promise<void> { return this.extras.attachCouncilToEmailIntakeJob(jobId, councilId); }
+  deleteUnattachedEmailIntakeJob(jobId: string): Promise<void> { return this.extras.deleteUnattachedEmailIntakeJob(jobId); }
+  claimEmailIntakeJobForCouncil(councilId: string): Promise<EmailIntakeJobRecord | null> { return this.extras.claimEmailIntakeJobForCouncil(councilId); }
+  markEmailIntakeJobStatus(jobId: string, status: 'sent' | 'failed' | 'blocked_pii', error: string | null = null): Promise<void> { return this.extras.markEmailIntakeJobStatus(jobId, status, error); }
+  savePushSubscription(r: PushSubscriptionRecord): Promise<boolean> { return this.extras.savePushSubscription(r); }
+  deletePushSubscription(endpoint: string, userEmail?: string): Promise<boolean> { return this.extras.deletePushSubscription(endpoint, userEmail); }
+  listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> { return this.extras.listPushSubscriptionsForWorkspace(workspaceId); }
+  getUserQuota(email: string): Promise<UserQuotaRecord | null> { return this.extras.getUserQuota(email); }
+  getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> { return this.extras.getUserQuotaByWorkspace(workspaceId); }
+  upsertUserQuota(record: UserQuotaRecord): Promise<void> { return this.extras.upsertUserQuota(record); }
+  reserveUserCouncilQuota(input: { email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number }): Promise<QuotaReserveOutcome> { return this.extras.reserveUserCouncilQuota(input); }
+  refundUserCouncilQuota(email: string): Promise<void> { return this.extras.refundUserCouncilQuota(email); }
+  claimHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> { return this.extras.claimHostedSpendReservation(input); }
+  settleHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number }): Promise<void> { return this.extras.settleHostedSpendReservation(input); }
+  recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void> { return this.extras.recordHostedSpend(input); }
+  getGlobalHostedSpendLast24h(): Promise<number> { return this.extras.getGlobalHostedSpendLast24h(); }
 }
 
 export class PostgresCouncilStore implements CouncilStore {
