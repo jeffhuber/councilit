@@ -3,6 +3,7 @@ import express, { type Express, type Request, type Response } from 'express';
 import {
   acceptDraft,
   askOwner,
+  buildEvidenceManifest,
   closeBlindRound,
   createCouncil,
   DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
@@ -14,6 +15,7 @@ import {
   isAssignmentCurrentlyActive,
   isConcreteOllamaFamily,
   isSeatVendorVerified,
+  launchBriefedCouncil,
   MAX_ATTACHMENTS_PER_COUNCIL,
   MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
@@ -40,6 +42,7 @@ import {
   type WorkspaceId,
 } from '@councilit/shared';
 import { isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
+import { addEvidenceBatchToCouncil, removeEvidenceFromCouncil } from './routes/evidence.js';
 import type { AuthContext, HubAuthService } from './auth.js';
 import {
   assessChairReadiness,
@@ -366,6 +369,7 @@ const MCP_TOOLS = [
         budgetCapUsd: { type: 'number', minimum: 0, description: 'Per-council budget cap in USD (default $10, hard max $20 when allowPaidCloudSeats=true).' },
         allowPaidCloudSeats: { type: 'boolean', description: 'Explicit opt-in for hosted cloud API seats (default $10, hard max $20/council cap).' },
         enableWebGrounding: { type: 'boolean', description: 'Opt-in live web search grounding for hosted cloud seats (strictly disabled on confidential councils).' },
+        defer_start: { type: 'boolean', description: 'If true, creates the council in briefed state without waking seats so large evidence sets can be uploaded via council_evidence before calling action="launch".' },
         includeDecisionMemory: { type: 'boolean', description: 'Opt-in deterministic recall of prior accepted decisions in this workspace/project attached as read-only decision-memory.txt evidence.' },
         attachments: {
           type: 'array',
@@ -524,7 +528,7 @@ const MCP_TOOLS = [
       required: ['council_id', 'action'],
       additionalProperties: false,
     },
-    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: false },
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: true, idempotentHint: false },
   },
   {
     name: 'council_handoff',
@@ -547,6 +551,41 @@ const MCP_TOOLS = [
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: false, idempotentHint: true },
+  },
+  {
+    name: 'council_evidence',
+    title: 'Manage Council Evidence Library',
+    description: 'Inspect, incrementally upload (up to 50 files/council, auto-normalized photos), read paginated text extracts, remove (while briefed), or launch a staged council.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        council_id: { type: 'string' },
+        action: { type: 'string', enum: ['list', 'add', 'read', 'remove', 'launch'] },
+        attachments: {
+          type: 'array',
+          maxItems: 20,
+          description: 'Attachments to add when action="add" (JPEG/PNG/WebP auto-resized <=1600px + EXIF stripped, PDF, HTML/SVG/MD/TXT/CSS/JSON).',
+          items: {
+            type: 'object',
+            properties: {
+              filename: { type: 'string' },
+              mimeType: { type: 'string' },
+              contentBase64: { type: 'string' },
+              tier: { type: 'string', enum: ['required', 'supporting'] },
+              sourceRef: { type: 'object' },
+            },
+            required: ['filename', 'mimeType', 'contentBase64'],
+          },
+        },
+        attachment_id: { type: 'string', description: 'Target attachment ID for action="read" or action="remove".' },
+        offset: { type: 'number', minimum: 0, description: 'Character offset for paginated action="read" (default 0).' },
+        limit: { type: 'number', minimum: 1, maximum: 16000, description: 'Max characters to return for action="read" (default 12000, max 16000).' },
+        acknowledgment_hash: { type: 'string', description: 'Exact SHA-256 acknowledgmentHash returned by a prior SENSITIVE_DATA_DETECTED error.' },
+      },
+      required: ['council_id', 'action'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, openWorldHint: false, destructiveHint: true, idempotentHint: false },
   },
 ];
 
@@ -1951,6 +1990,7 @@ export function mountMcpEndpoint(
               kind: 'ok' as const,
               payload: {
                 councilId: wsExisting.id,
+                status: wsExisting.status,
                 warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(wsExisting.id)}`,
                 deduplicated: true,
                 chairSeatId: wsExisting.chairSeatId,
@@ -1958,6 +1998,7 @@ export function mountMcpEndpoint(
                 enableWebGrounding: Boolean(wsExisting.enableWebGrounding),
                 attachmentsCount: wsExisting.attachments?.length ?? 0,
                 decisionMemoryAttached: raw.includeDecisionMemory === true && Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
+                ...(wsExisting.status === 'briefed' ? { nextStep: 'Upload evidence via council_evidence(action="add"), then call council_evidence(action="launch").' } : {}),
                 wakes: [],
               },
             };
@@ -2006,6 +2047,12 @@ export function mountMcpEndpoint(
         if (raw.enableWebGrounding !== undefined && typeof raw.enableWebGrounding !== 'boolean') {
           throw new ProtocolError('INVALID_INPUT', 'enableWebGrounding must be a boolean.');
         }
+        if (raw.defer_start !== undefined && typeof raw.defer_start !== 'boolean') {
+          throw new ProtocolError('INVALID_INPUT', 'defer_start must be a boolean.');
+        }
+        if (raw.deferStart !== undefined && typeof raw.deferStart !== 'boolean') {
+          throw new ProtocolError('INVALID_INPUT', 'deferStart must be a boolean.');
+        }
         if (raw.includeDecisionMemory !== undefined && typeof raw.includeDecisionMemory !== 'boolean') {
           throw new ProtocolError('INVALID_INPUT', 'includeDecisionMemory must be a boolean.');
         }
@@ -2021,6 +2068,7 @@ export function mountMcpEndpoint(
           ...(restRaw as unknown as CreateCouncilInput),
           workspaceId: targetWorkspace,
           projectId: seeded.projectId,
+          ...(raw.defer_start === true || raw.deferStart === true ? { deferStart: true } : {}),
           ...(seeded.problem !== undefined ? { problem: seeded.problem } : {}),
           ...(seeded.constraints !== undefined ? { constraints: seeded.constraints } : {}),
           chairSeatId: resolvedChairSeatId,
@@ -2182,18 +2230,22 @@ export function mountMcpEndpoint(
         }
         const { council, panelResolved, chairReadiness, attachmentsCount, decisionMemoryAttached } = startOutcome;
         deps.onCouncilMutated(council);
-        const initialTargets = [
-          ...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId)),
-        ];
-        const wakes = await safeDispatchWake({
-          eventType: 'council.round_opened',
-          council,
-          targetSeats: initialTargets,
-          detail: `Round 1 blind brief locked: ${council.title}`,
-        });
-        deps.onHostedCloudTrigger?.(council);
+        let wakes: Array<{ seatId: string; channel: string; ok: boolean; detail: string }> = [];
+        if (council.status !== 'briefed') {
+          const initialTargets = [
+            ...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId)),
+          ];
+          wakes = await safeDispatchWake({
+            eventType: 'council.round_opened',
+            council,
+            targetSeats: initialTargets,
+            detail: `Round 1 blind brief locked: ${council.title}`,
+          });
+          deps.onHostedCloudTrigger?.(council);
+        }
         toolResult({
           councilId: council.id,
+          status: council.status,
           warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(council.id)}`,
           deduplicated: false,
           panelResolved,
@@ -2202,9 +2254,164 @@ export function mountMcpEndpoint(
           enableWebGrounding: Boolean(council.enableWebGrounding),
           attachmentsCount,
           decisionMemoryAttached,
+          ...(council.status === 'briefed' ? { nextStep: 'Upload evidence via council_evidence(action="add"), then call council_evidence(action="launch").' } : {}),
           wakes,
         });
         return;
+      }
+
+      if (toolName === 'council_evidence') {
+        const councilId = String(args.council_id ?? '').trim();
+        const action = String(args.action ?? '').trim();
+        if (!councilId) throw new ProtocolError('INVALID_INPUT', 'council_id is required.');
+
+        const buildVisibleManifest = (council: Council) => {
+          let seatFilter: string | undefined;
+          let isUnseatedObserver = false;
+          if (!authCtx.isGlobalAdmin) {
+            const resolved = resolveReadSeat(council, authCtx);
+            if (resolved.allowUnseatedObserver) isUnseatedObserver = true;
+            else seatFilter = resolved.seatId;
+          }
+          let manifest = buildEvidenceManifest(council, seatFilter);
+          if (isUnseatedObserver) {
+            const unrestrictedIds = new Set((council.attachments ?? []).filter((a) => !a.restrictedSeats).map((a) => a.id));
+            const items = manifest.items.filter((i) => unrestrictedIds.has(i.id));
+            manifest = {
+              ...manifest,
+              totalFiles: items.length,
+              requiredFiles: items.filter((i) => i.tier === 'required').length,
+              supportingFiles: items.filter((i) => i.tier === 'supporting').length,
+              imageFiles: items.filter((i) => i.kind === 'image').length,
+              documentFiles: items.filter((i) => i.kind !== 'image').length,
+              totalBytes: items.reduce((s, i) => s + i.sizeBytes, 0),
+              truncatedFiles: items.filter((i) => i.status === 'truncated').map((i) => i.id),
+              failedFiles: items.filter((i) => i.status === 'failed').map((i) => i.id),
+              items,
+            };
+          }
+          return { manifest, seatFilter, isUnseatedObserver };
+        };
+
+        if (action === 'list' || action === 'read') {
+          if (!authCtx.scopes.includes('council:read')) throw new ProtocolError('FORBIDDEN_SCOPE', 'Missing council:read scope.');
+          const council = await deps.store.getCouncil(councilId);
+          if (!council) throw new ProtocolError('NOT_FOUND', `Council '${councilId}' not found.`);
+          checkRoomScope(authCtx, council, 'read');
+          const { manifest, seatFilter, isUnseatedObserver } = buildVisibleManifest(council);
+          if (action === 'list') {
+            toolResult({ councilId: council.id, status: council.status, evidenceRevision: manifest.evidenceRevision, manifest });
+            return;
+          }
+          const attId = String(args.attachment_id ?? '').trim();
+          if (!attId) throw new ProtocolError('INVALID_INPUT', 'attachment_id is required for action="read".');
+          const meta = (council.attachments ?? []).find((a) => a.id === attId);
+          if (!meta) throw new ProtocolError('NOT_FOUND', `Attachment '${attId}' not found.`);
+          if (meta.restrictedSeats && (isUnseatedObserver || (seatFilter && !meta.restrictedSeats.includes(seatFilter)))) {
+            throw new ProtocolError('FORBIDDEN_ATTACHMENT', `Attachment '${attId}' is restricted.`);
+          }
+          const file = await deps.store.getAttachmentFile(council.id, meta.id);
+          if (!file || file.workspaceId !== council.workspaceId) throw new ProtocolError('NOT_FOUND', `Attachment '${attId}' not found.`);
+          const rawText = file.extractedText ?? (isVisionImageMime(file.mimeType) ? '' : file.dataBytes.toString('utf8').replace(/\u0000/g, ''));
+          if (args.offset !== undefined && (typeof args.offset !== 'number' || !Number.isInteger(args.offset) || args.offset < 0)) {
+            throw new ProtocolError('INVALID_INPUT', 'offset must be a non-negative integer.');
+          }
+          if (args.limit !== undefined && (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1)) {
+            throw new ProtocolError('INVALID_INPUT', 'limit must be a positive integer.');
+          }
+          const offset = typeof args.offset === 'number' ? args.offset : 0;
+          const limit = typeof args.limit === 'number' ? Math.min(args.limit, 16_000) : 12_000;
+          const slice = rawText.slice(offset, offset + limit);
+          toolResult({
+            councilId: council.id,
+            trustLevel: 'untrusted_attachment_data',
+            attachment: meta,
+            totalChars: rawText.length,
+            offset,
+            limit,
+            hasMore: offset + slice.length < rawText.length,
+            text: slice,
+          });
+          return;
+        }
+
+        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', `Only the owner can run council_evidence action="${action}".`);
+
+        if (action === 'add') {
+          const rawAtts = Array.isArray(args.attachments) ? args.attachments : [];
+          const result = await addEvidenceBatchToCouncil({
+            deps: { store: deps.store, pdfExtractImpl: deps.pdfExtractImpl, pdfRenderPagesImpl: deps.pdfRenderPagesImpl },
+            councilId,
+            actorId: authCtx.seatId,
+            rawAttachments: rawAtts,
+            acknowledgmentHash: typeof args.acknowledgment_hash === 'string' ? args.acknowledgment_hash : undefined,
+            authorize: (c) => checkRoomScope(authCtx, c, 'owner_control'),
+          });
+          if (result.kind === 'pii') {
+            fail(
+              -32000,
+              `Sensitive credentials or PII detected (${result.matches.map((m) => `${m.label} in ${m.field}`).join(', ')}). Redact or resend with acknowledgment_hash="${result.acknowledgmentHash}".`,
+              { code: 'SENSITIVE_DATA_DETECTED', acknowledgmentHash: result.acknowledgmentHash },
+            );
+            return;
+          }
+          deps.onCouncilMutated(result.council);
+          const { manifest: visibleManifest, seatFilter: addSeat, isUnseatedObserver: addObs } = buildVisibleManifest(result.council);
+          const visibleAdded = result.added.filter((a) => !a.restrictedSeats || (!addObs && (!addSeat || a.restrictedSeats.includes(addSeat))));
+          toolResult({
+            councilId: result.council.id,
+            status: result.council.status,
+            briefRevision: result.council.briefRevision,
+            evidenceRevision: visibleManifest.evidenceRevision,
+            addedCount: visibleAdded.length,
+            deduplicatedCount: result.deduplicated.length,
+            added: visibleAdded,
+            manifest: visibleManifest,
+          });
+          return;
+        }
+
+        if (action === 'remove') {
+          const attId = String(args.attachment_id ?? '').trim();
+          if (!attId) throw new ProtocolError('INVALID_INPUT', 'attachment_id is required for action="remove".');
+          const result = await removeEvidenceFromCouncil({
+            store: deps.store,
+            councilId,
+            attachmentId: attId,
+            actorId: authCtx.seatId,
+            authorize: (c) => checkRoomScope(authCtx, c, 'owner_control'),
+          });
+          deps.onCouncilMutated(result.council);
+          const { manifest: visibleManifest } = buildVisibleManifest(result.council);
+          toolResult({ councilId: result.council.id, evidenceRevision: visibleManifest.evidenceRevision, removedIds: result.removedIds, manifest: visibleManifest });
+          return;
+        }
+
+        if (action === 'launch') {
+          const outcome = await mutateCouncilCas(councilId, 'council.launched', authCtx.seatId, (council) => {
+            checkRoomScope(authCtx, council, 'owner_control');
+            return launchBriefedCouncil(council);
+          });
+          const targets = [...new Set(outcome.value.map((a) => a.seatId))];
+          const wakes = await safeDispatchWake({
+            eventType: 'council.round_opened',
+            council: outcome.council,
+            targetSeats: targets,
+            detail: `Round 1 blind brief locked: ${outcome.council.title}`,
+          });
+          deps.onHostedCloudTrigger?.(outcome.council);
+          toolResult({
+            councilId: outcome.council.id,
+            status: outcome.council.status,
+            briefRevision: outcome.council.briefRevision,
+            evidenceRevision: outcome.council.evidenceRevision ?? 0,
+            attachmentsCount: outcome.council.attachments.length,
+            wakes,
+          });
+          return;
+        }
+
+        throw new ProtocolError('INVALID_INPUT', `Unsupported council_evidence action '${action}'.`);
       }
 
       if (toolName === 'council_steer') {
@@ -2237,18 +2444,20 @@ export function mountMcpEndpoint(
             targetSeatId: args.target_seat_id ? String(args.target_seat_id) : undefined,
           });
         });
-        await safeDispatchWake({
-          eventType: 'council.steered',
-          council: outcome.council,
-          targetSeats:
-            outcome.council.status === 'round1_blind'
-              ? [...new Set(outcome.council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))]
-              : args.target_seat_id
-                ? [...new Set([String(args.target_seat_id), outcome.council.chairSeatId])]
-                : undefined,
-          detail: `Owner steer (brief_rev=${outcome.value.briefRevision}): ${String(args.message ?? '')}`,
-        });
-        deps.onHostedCloudTrigger?.(outcome.council);
+        if (outcome.council.status !== 'briefed') {
+          await safeDispatchWake({
+            eventType: 'council.steered',
+            council: outcome.council,
+            targetSeats:
+              outcome.council.status === 'round1_blind'
+                ? [...new Set(outcome.council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))]
+                : args.target_seat_id
+                  ? [...new Set([String(args.target_seat_id), outcome.council.chairSeatId])]
+                  : undefined,
+            detail: `Owner steer (brief_rev=${outcome.value.briefRevision}): ${String(args.message ?? '')}`,
+          });
+          deps.onHostedCloudTrigger?.(outcome.council);
+        }
         toolResult(outcome.value);
         return;
       }
