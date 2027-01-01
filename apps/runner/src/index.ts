@@ -9,7 +9,12 @@ import { connect as tlsConnect } from 'node:tls';
 import { hostname, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { normalizeVendor } from '@councilit/shared';
+import {
+  MAX_ATTACHMENTS_PER_COUNCIL,
+  MAX_ATTACHMENT_BYTES,
+  MAX_COUNCIL_ATTACHMENTS_BYTES,
+  normalizeVendor,
+} from '@councilit/shared';
 import WebSocket from 'ws';
 import { loadPairedRunnerConfig, runPairCommand } from './pair.js';
 
@@ -95,10 +100,10 @@ const DEFAULT_ENV_FILE =
   process.env.COUNCIL_RUNNER_ENV_FILE ??
   resolvePath(dirname(fileURLToPath(import.meta.url)), '../../../.env.local');
 const MAX_CLI_STDOUT_BYTES = 10 * 1024 * 1024;
-const MAX_RUNNER_ATTACHMENTS = 6;
-const MAX_RUNNER_ATTACHMENT_BYTES = 4 * 1024 * 1024;
-const MAX_RUNNER_TOTAL_BYTES = 12 * 1024 * 1024;
-const MAX_RUNNER_TEXT_EXTRACT_CHARS = 8_000;
+const MAX_RUNNER_ATTACHMENTS = MAX_ATTACHMENTS_PER_COUNCIL;
+const MAX_RUNNER_ATTACHMENT_BYTES = MAX_ATTACHMENT_BYTES;
+const MAX_RUNNER_TOTAL_BYTES = MAX_COUNCIL_ATTACHMENTS_BYTES;
+const MAX_RUNNER_TEXT_EXTRACT_CHARS = 30_000;
 const SAFE_ATTACHMENT_ID_RE = /^att_[a-zA-Z0-9_-]{4,64}$/;
 const VISION_MIME_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',

@@ -9,8 +9,9 @@ import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
   AttachmentUploadInputSchema, MAX_ATTACHMENTS_PER_COUNCIL, MAX_ATTACHMENT_BYTES, MAX_COUNCIL_ATTACHMENTS_BYTES,
-  ProtocolError, TEXT_ATTACHMENT_MIMES, VISION_IMAGE_MIMES,
-  type AllowedAttachmentMime, type CouncilAttachment, type DataClass, type VisionImageMime, type WorkspaceId,
+  MAX_NORMALIZED_ATTACHMENT_BYTES, ProtocolError,
+  TEXT_ATTACHMENT_MIMES, VISION_IMAGE_MIMES,
+  type AllowedAttachmentMime, type CouncilAttachment, type DataClass, type EvidenceStatus, type EvidenceTier, type VisionImageMime, type WorkspaceId,
 } from '@councilit/shared';
 
 export interface StoredAttachmentFile {
@@ -30,8 +31,11 @@ export interface StoredAttachmentFile {
 const VISION_SET = new Set<string>(VISION_IMAGE_MIMES);
 const TEXT_SET = new Set<string>(TEXT_ATTACHMENT_MIMES);
 const PNG_SAFE_CHUNKS = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'pHYs', 'bKGD', 'acTL', 'fcTL', 'fdAT']);
-const MAX_EXTRACTED_TEXT_CHARS = 24_000;
+export const MAX_EXTRACTED_TEXT_CHARS = 60_000;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+const MB = 1024 * 1024;
+const formatMb = (bytes: number): string => `${Math.round(bytes / MB)} MB`;
 
 export function isVisionImageMime(mimeType: string): mimeType is VisionImageMime {
   return VISION_SET.has(mimeType);
@@ -166,7 +170,21 @@ export function stripWebpMetadata(buf: Buffer): { buffer: Buffer; stripped: bool
 let activePdfExtracts = 0;
 const MAX_CONCURRENT_PDF_EXTRACTS = 4;
 
-export async function extractPdfText(buf: Buffer): Promise<string> {
+export function formatPdfPagesWithMarkers(rawText: string): { text: string; pageCount: number } {
+  const cleaned = rawText.replace(/\u0000/g, '');
+  const rawPages = cleaned.split('\f');
+  while (rawPages.length > 1 && rawPages[rawPages.length - 1]!.trim() === '') rawPages.pop();
+  const nonEmpty = rawPages.map((p) => p.trim());
+  const pageCount = Math.max(1, nonEmpty.length);
+  if (pageCount <= 1) return { text: nonEmpty[0] ?? '', pageCount };
+  const combined = nonEmpty
+    .map((body, idx) => (body ? `[Page ${idx + 1}]\n${body}` : ''))
+    .filter(Boolean)
+    .join('\n\n');
+  return { text: combined, pageCount };
+}
+
+export async function extractPdfTextWithMeta(buf: Buffer): Promise<{ text: string; pageCount: number; truncated: boolean }> {
   if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
     throw new ProtocolError('INVALID_ATTACHMENT', 'File bytes do not match application/pdf (%PDF- header required).');
   }
@@ -175,8 +193,8 @@ export async function extractPdfText(buf: Buffer): Promise<string> {
   }
   activePdfExtracts += 1;
   try {
-    return await new Promise<string>((resolve, reject) => {
-      const child = spawn('pdftotext', ['-layout', '-nopgbrk', '-', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    return await new Promise<{ text: string; pageCount: number; truncated: boolean }>((resolve, reject) => {
+      const child = spawn('pdftotext', ['-layout', '-', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
       const decoder = new StringDecoder('utf8');
       let text = '';
       let truncated = false;
@@ -202,7 +220,8 @@ export async function extractPdfText(buf: Buffer): Promise<string> {
       });
       child.on('error', () => done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'PDF extractor is unavailable on this Hub.'))));
       child.on('close', (code) => {
-        const finalText = (text + decoder.end().replace(/\u0000/g, '')).trim();
+        const rawCombined = text + decoder.end().replace(/\u0000/g, '');
+        const { text: formatted, pageCount } = formatPdfPagesWithMarkers(rawCombined);
         if (code !== 0 && !truncated) {
           done(() =>
             reject(
@@ -214,7 +233,7 @@ export async function extractPdfText(buf: Buffer): Promise<string> {
           );
           return;
         }
-        if (!finalText) {
+        if (!formatted) {
           done(() =>
             reject(
               new ProtocolError(
@@ -225,8 +244,10 @@ export async function extractPdfText(buf: Buffer): Promise<string> {
           );
           return;
         }
-        const out = truncated ? `${finalText}\n\n[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]` : finalText;
-        done(() => resolve(out));
+        const bounded = formatted.length > MAX_EXTRACTED_TEXT_CHARS ? formatted.slice(0, MAX_EXTRACTED_TEXT_CHARS) : formatted;
+        const wasTruncated = truncated || formatted.length > MAX_EXTRACTED_TEXT_CHARS;
+        const out = wasTruncated ? `${bounded}\n\n[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]` : bounded;
+        done(() => resolve({ text: out, pageCount, truncated: wasTruncated }));
       });
       child.stdin.on('error', () => undefined);
       child.stdin.end(buf);
@@ -236,25 +257,30 @@ export async function extractPdfText(buf: Buffer): Promise<string> {
   }
 }
 
-const DEFAULT_SCANNED_PDF_MAX_PAGES = 4;
-const DEFAULT_SCANNED_PDF_DPI = 150;
-const MAX_SCANNED_PDF_DIM_PX = 2048;
-const SCANNED_PDF_TIMEOUT_MS = 15_000;
+export async function extractPdfText(buf: Buffer): Promise<string> {
+  return (await extractPdfTextWithMeta(buf)).text;
+}
 
-export async function renderScannedPdfPages(
+const DEFAULT_SCANNED_PDF_MAX_PAGES = 12;
+const MAX_SCANNED_PDF_MAX_PAGES = 20;
+const DEFAULT_SCANNED_PDF_DPI = 150;
+const MAX_SCANNED_PDF_DIM_PX = 1600;
+const SCANNED_PDF_TIMEOUT_MS = 20_000;
+
+export async function renderScannedPdfPagesWithMeta(
   buf: Buffer,
   opts?: { maxPages?: number; dpi?: number },
-): Promise<Buffer[]> {
+): Promise<{ pages: Buffer[]; truncated: boolean }> {
   if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
     throw new ProtocolError('INVALID_ATTACHMENT', 'File bytes do not match application/pdf (%PDF- header required).');
   }
   if (buf.length > MAX_ATTACHMENT_BYTES) {
-    throw new ProtocolError('ATTACHMENT_TOO_LARGE', 'PDF exceeds the 4 MB per-file limit.');
+    throw new ProtocolError('ATTACHMENT_TOO_LARGE', `PDF exceeds the ${formatMb(MAX_ATTACHMENT_BYTES)} per-file limit.`);
   }
   const maxPages = opts?.maxPages ?? DEFAULT_SCANNED_PDF_MAX_PAGES;
   const dpi = opts?.dpi ?? DEFAULT_SCANNED_PDF_DPI;
-  if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 10) {
-    throw new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF maxPages must be an integer between 1 and 10.');
+  if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > MAX_SCANNED_PDF_MAX_PAGES) {
+    throw new ProtocolError('INVALID_ATTACHMENT', `Scanned PDF maxPages must be an integer between 1 and ${MAX_SCANNED_PDF_MAX_PAGES}.`);
   }
   if (!Number.isInteger(dpi) || dpi < 72 || dpi > 300) {
     throw new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF dpi must be an integer between 72 and 300.');
@@ -270,10 +296,11 @@ export async function renderScannedPdfPages(
     const outPrefix = join(tmpDir, 'page');
     writeFileSync(inputPath, buf, { mode: 0o600 });
 
+    // Render maxPages + 1 to detect honestly when a scanned PDF exceeds the page cap.
     await new Promise<void>((resolve, reject) => {
       const child = spawn(
         'pdftoppm',
-        ['-jpeg', '-r', String(dpi), '-scale-to', String(MAX_SCANNED_PDF_DIM_PX), '-f', '1', '-l', String(maxPages), inputPath, outPrefix],
+        ['-jpeg', '-r', String(dpi), '-scale-to', String(MAX_SCANNED_PDF_DIM_PX), '-f', '1', '-l', String(maxPages + 1), inputPath, outPrefix],
         { stdio: ['ignore', 'ignore', 'ignore'] },
       );
       let settled = false;
@@ -290,7 +317,7 @@ export async function renderScannedPdfPages(
         timedOut = true;
         child.kill('SIGKILL');
         killGraceTimer = setTimeout(
-          () => done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 15s.'))),
+          () => done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 20s.'))),
           1_000,
         );
         killGraceTimer.unref?.();
@@ -299,22 +326,17 @@ export async function renderScannedPdfPages(
         done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF renderer (pdftoppm) is unavailable on this Hub.'))),
       );
       child.on('close', (code) => {
-        if (timedOut) {
-          done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 15s.')));
-          return;
-        }
-        if (code !== 0) {
-          done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Could not render scanned PDF pages.')));
-          return;
-        }
+        if (timedOut) { done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 20s.'))); return; }
+        if (code !== 0) { done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Could not render scanned PDF pages.'))); return; }
         done(() => resolve());
       });
     });
 
-    const pageFiles = readdirSync(tmpDir)
+    const allRendered = readdirSync(tmpDir)
       .filter((name) => /^page-\d+\.jpg$/.test(name))
-      .sort((a, b) => Number.parseInt(a.slice(5), 10) - Number.parseInt(b.slice(5), 10))
-      .slice(0, maxPages);
+      .sort((a, b) => Number.parseInt(a.slice(5), 10) - Number.parseInt(b.slice(5), 10));
+    const truncated = allRendered.length > maxPages;
+    const pageFiles = allRendered.slice(0, maxPages);
     if (pageFiles.length === 0) {
       throw new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF rendering produced no valid page images.');
     }
@@ -323,29 +345,28 @@ export async function renderScannedPdfPages(
     for (const fileName of pageFiles) {
       const fullPath = join(tmpDir, fileName);
       const st = lstatSync(fullPath);
-      if (!st.isFile() || st.size === 0) {
-        throw new ProtocolError('INVALID_ATTACHMENT', 'Rendered scanned PDF page is invalid or empty.');
-      }
-      if (st.size > MAX_ATTACHMENT_BYTES) {
-        throw new ProtocolError('ATTACHMENT_TOO_LARGE', 'Rendered scanned PDF page exceeds the 4 MB per-file limit.');
+      if (!st.isFile() || st.size === 0) throw new ProtocolError('INVALID_ATTACHMENT', 'Rendered scanned PDF page is invalid or empty.');
+      if (st.size > MAX_NORMALIZED_ATTACHMENT_BYTES) {
+        throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Rendered scanned PDF page exceeds the ${formatMb(MAX_NORMALIZED_ATTACHMENT_BYTES)} per-file limit.`);
       }
       const { buffer: stripped } = stripJpegExif(readFileSync(fullPath));
-      if (stripped.length > MAX_ATTACHMENT_BYTES) {
-        throw new ProtocolError('ATTACHMENT_TOO_LARGE', 'Rendered scanned PDF page exceeds the 4 MB per-file limit.');
+      if (stripped.length > MAX_NORMALIZED_ATTACHMENT_BYTES) {
+        throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Rendered scanned PDF page exceeds the ${formatMb(MAX_NORMALIZED_ATTACHMENT_BYTES)} per-file limit.`);
       }
       pages.push(stripped);
     }
-    return pages;
+    return { pages, truncated };
   } finally {
-    if (tmpDir) {
-      try {
-        rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup of temp directory
-      }
-    }
+    if (tmpDir) { try { rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ } }
     activePdfExtracts = Math.max(0, activePdfExtracts - 1);
   }
+}
+
+export async function renderScannedPdfPages(
+  buf: Buffer,
+  opts?: { maxPages?: number; dpi?: number },
+): Promise<Buffer[]> {
+  return (await renderScannedPdfPagesWithMeta(buf, opts)).pages;
 }
 
 export function extractSafeAttachmentText(mimeType: AllowedAttachmentMime, buf: Buffer): string | undefined {
@@ -572,20 +593,23 @@ export async function fetchSafeUrlEvidence(
 
   const rawText = reply.body.toString('utf8').replace(/\u0000/g, '');
   const extracted = reply.contentType === 'text/html' ? htmlToSafePlainText(rawText) : rawText.trim();
-  const body = `Source URL: ${sanitizedSourceUrl}\n\n${extracted}`.slice(0, MAX_EXTRACTED_TEXT_CHARS);
+  const fullBody = `Source URL: ${sanitizedSourceUrl}\n\n${extracted}`;
+  const body =
+    fullBody.length > MAX_EXTRACTED_TEXT_CHARS
+      ? `${fullBody.slice(0, MAX_EXTRACTED_TEXT_CHARS)}\n\n[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]`
+      : fullBody;
   const outBuf = Buffer.from(body, 'utf8');
   return { filename: `${slug || 'web-evidence'}.txt`, mimeType: 'text/plain', contentBase64: outBuf.toString('base64'), sizeBytes: outBuf.length, sourceUrl: sanitizedSourceUrl };
 }
 
 export async function prepareAttachmentUpload(params: {
   rawInput: unknown; councilId: string; workspaceId: WorkspaceId; dataClass: DataClass;
-  allowedSeatIds?: string[]; existingCount: number; existingTotalBytes: number; now?: Date;
+  allowedSeatIds?: string[]; existingCount: number; existingTotalBytes: number;
+  existingAttachments?: CouncilAttachment[]; now?: Date;
   pdfExtractImpl?: (buf: Buffer) => Promise<string>;
   pdfRenderPagesImpl?: (buf: Buffer) => Promise<Buffer[]>;
-}): Promise<{ meta: CouncilAttachment; file: StoredAttachmentFile; derivedAttachments?: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> }> {
-  if (params.existingCount >= MAX_ATTACHMENTS_PER_COUNCIL) {
-    throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
-  }
+  imageNormalizeImpl?: (buf: Buffer, mimeType: VisionImageMime) => Promise<{ buffer: Buffer; mimeType: VisionImageMime; normalized: boolean }>;
+}): Promise<{ meta: CouncilAttachment; file: StoredAttachmentFile; duplicate?: boolean; derivedAttachments?: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> }> {
   const parsed = AttachmentUploadInputSchema.safeParse(params.rawInput);
   if (!parsed.success) throw new ProtocolError('INVALID_ATTACHMENT', parsed.error.issues[0]?.message ?? 'Invalid attachment payload.');
   let restrictedSeats: string[] | null = null;
@@ -597,16 +621,20 @@ export async function prepareAttachmentUpload(params: {
     restrictedSeats = deduped;
   }
   const filename = sanitizeFilename(parsed.data.filename);
-  const mimeType = parsed.data.mimeType;
+  let mimeType: AllowedAttachmentMime = parsed.data.mimeType;
   const cleanedB64 = parsed.data.contentBase64.replace(/\s+/g, '');
   if (!cleanedB64 || cleanedB64.length % 4 !== 0 || !BASE64_RE.test(cleanedB64)) {
     throw new ProtocolError('INVALID_ATTACHMENT', 'Attachment contentBase64 is not valid base64.');
   }
   let dataBytes: Buffer = Buffer.from(cleanedB64, 'base64');
+  const originalSizeBytes = dataBytes.length;
   if (dataBytes.length === 0) throw new ProtocolError('INVALID_ATTACHMENT', 'Attachment cannot be empty.');
-  if (dataBytes.length > MAX_ATTACHMENT_BYTES) throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Attachment '${filename}' exceeds the 4 MB per-file limit.`);
+  if (dataBytes.length > MAX_ATTACHMENT_BYTES) {
+    throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Attachment '${filename}' exceeds the ${formatMb(MAX_ATTACHMENT_BYTES)} per-file limit.`);
+  }
 
   let exifStripped = false;
+  let normalized = false;
   if (mimeType === 'image/jpeg') ({ buffer: dataBytes, stripped: exifStripped } = stripJpegExif(dataBytes));
   else if (mimeType === 'image/png') ({ buffer: dataBytes, stripped: exifStripped } = stripPngMetadata(dataBytes));
   else if (mimeType === 'image/webp') ({ buffer: dataBytes, stripped: exifStripped } = stripWebpMetadata(dataBytes));
@@ -618,21 +646,85 @@ export async function prepareAttachmentUpload(params: {
     if (dataBytes.includes(0x00)) throw new ProtocolError('INVALID_ATTACHMENT', `Text attachment '${mimeType}' contains NUL bytes.`);
     if (mimeType === 'image/svg+xml' && !/<svg[\s>]/i.test(dataBytes.toString('utf8'))) throw new ProtocolError('INVALID_ATTACHMENT', 'Invalid SVG element.');
   }
+
+  if (isVisionImageMime(mimeType)) {
+    if (params.imageNormalizeImpl) {
+      const normRes = await params.imageNormalizeImpl(dataBytes, mimeType);
+      if (normRes.normalized) {
+        dataBytes = normRes.buffer;
+        mimeType = normRes.mimeType;
+        normalized = true;
+        exifStripped = true;
+      }
+    }
+    if (dataBytes.length > MAX_NORMALIZED_ATTACHMENT_BYTES) {
+      throw new ProtocolError(
+        'ATTACHMENT_TOO_LARGE',
+        `Image '${filename}' exceeds the ${formatMb(MAX_NORMALIZED_ATTACHMENT_BYTES)} stored image limit.`,
+      );
+    }
+  }
+
+  const sha256 = createHash('sha256').update(dataBytes).digest('hex');
+  const createdAt = (params.now ?? new Date()).toISOString();
+  const tier: EvidenceTier = parsed.data.tier === 'supporting' ? 'supporting' : 'required';
+  const sourceRef = parsed.data.sourceRef ?? { type: 'upload' as const };
+
+  // Exact SHA-256 deduplication only when audience, tier, and sourceRef all match (never silently discards provenance or upgrades).
+  if (params.existingAttachments?.length) {
+    const seatsKey = (s: string[] | null) => JSON.stringify(s ? [...s].sort() : null);
+    const refKey = (r: CouncilAttachment['sourceRef']) => JSON.stringify(r ?? { type: 'upload' });
+    const targetSeats = seatsKey(restrictedSeats);
+    const targetRef = refKey(sourceRef);
+    const dup = params.existingAttachments.find(
+      (a) => a.sha256 === sha256 && seatsKey(a.restrictedSeats) === targetSeats && (a.tier === 'supporting' ? 'supporting' : 'required') === tier && refKey(a.sourceRef) === targetRef,
+    );
+    if (dup) {
+      return {
+        meta: dup,
+        file: {
+          id: dup.id, councilId: params.councilId, workspaceId: params.workspaceId, filename: dup.filename,
+          mimeType: dup.mimeType as AllowedAttachmentMime, sizeBytes: dup.sizeBytes, sha256: dup.sha256,
+          dataBytes, extractedText: undefined, exifStripped: dup.exifStripped, createdAt: dup.createdAt,
+        },
+        duplicate: true,
+      };
+    }
+  }
+
+  if (params.existingCount >= MAX_ATTACHMENTS_PER_COUNCIL) {
+    throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
+  }
   if (params.existingTotalBytes + dataBytes.length > MAX_COUNCIL_ATTACHMENTS_BYTES) {
-    throw new ProtocolError('ATTACHMENT_TOTAL_TOO_LARGE', 'Total attachments exceed the 12 MB limit.');
+    throw new ProtocolError('ATTACHMENT_TOTAL_TOO_LARGE', `Total attachments exceed the ${formatMb(MAX_COUNCIL_ATTACHMENTS_BYTES)} limit.`);
   }
 
   const id = `att_${randomUUID().slice(0, 10)}`;
-  const sha256 = createHash('sha256').update(dataBytes).digest('hex');
-  const createdAt = (params.now ?? new Date()).toISOString();
   let extractedText: string | undefined;
+  let pageCount: number | undefined;
+  let evidenceStatus: EvidenceStatus = 'ready';
   let derivedAttachments: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> | undefined;
   if (mimeType === 'application/pdf') {
     let needsVisionFallback = false;
     try {
-      const text = await (params.pdfExtractImpl ?? extractPdfText)(dataBytes);
-      if (text.trim()) extractedText = text;
-      else needsVisionFallback = true;
+      if (params.pdfExtractImpl) {
+        const text = await params.pdfExtractImpl(dataBytes);
+        if (text.trim()) {
+          extractedText = text;
+          if (text.includes(`[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]`)) evidenceStatus = 'truncated';
+        } else {
+          needsVisionFallback = true;
+        }
+      } else {
+        const res = await extractPdfTextWithMeta(dataBytes);
+        if (res.text.trim()) {
+          extractedText = res.text;
+          pageCount = res.pageCount;
+          if (res.truncated) evidenceStatus = 'truncated';
+        } else {
+          needsVisionFallback = true;
+        }
+      }
     } catch (err) {
       if (err instanceof ProtocolError && err.code === 'PDF_NO_TEXT') needsVisionFallback = true;
       else throw err;
@@ -641,7 +733,10 @@ export async function prepareAttachmentUpload(params: {
       if (params.existingCount + 1 >= MAX_ATTACHMENTS_PER_COUNCIL) {
         throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
       }
-      const rawPages = await (params.pdfRenderPagesImpl ?? renderScannedPdfPages)(dataBytes);
+      const rendered = params.pdfRenderPagesImpl
+        ? { pages: await params.pdfRenderPagesImpl(dataBytes), truncated: false }
+        : await renderScannedPdfPagesWithMeta(dataBytes);
+      const rawPages = rendered.pages;
       if (!Array.isArray(rawPages) || rawPages.length === 0) {
         throw new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF rendering produced no valid page images.');
       }
@@ -656,16 +751,16 @@ export async function prepareAttachmentUpload(params: {
         if (!Buffer.isBuffer(rawPage) || rawPage.length === 0) {
           throw new ProtocolError('INVALID_ATTACHMENT', 'Rendered scanned PDF page is empty.');
         }
-        if (rawPage.length > MAX_ATTACHMENT_BYTES) {
-          throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Rendered page ${i + 1} of '${filename}' exceeds the 4 MB per-file limit.`);
+        if (rawPage.length > MAX_NORMALIZED_ATTACHMENT_BYTES) {
+          throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Rendered page ${i + 1} of '${filename}' exceeds the ${formatMb(MAX_NORMALIZED_ATTACHMENT_BYTES)} per-file limit.`);
         }
         const { buffer: pageBytes } = stripJpegExif(rawPage);
-        if (pageBytes.length > MAX_ATTACHMENT_BYTES) {
-          throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Rendered page ${i + 1} of '${filename}' exceeds the 4 MB per-file limit.`);
+        if (pageBytes.length > MAX_NORMALIZED_ATTACHMENT_BYTES) {
+          throw new ProtocolError('ATTACHMENT_TOO_LARGE', `Rendered page ${i + 1} of '${filename}' exceeds the ${formatMb(MAX_NORMALIZED_ATTACHMENT_BYTES)} per-file limit.`);
         }
         totalPagesBytes += pageBytes.length;
         if (params.existingTotalBytes + dataBytes.length + totalPagesBytes > MAX_COUNCIL_ATTACHMENTS_BYTES) {
-          throw new ProtocolError('ATTACHMENT_TOTAL_TOO_LARGE', 'Total attachments exceed the 12 MB limit.');
+          throw new ProtocolError('ATTACHMENT_TOTAL_TOO_LARGE', `Total attachments exceed the ${formatMb(MAX_COUNCIL_ATTACHMENTS_BYTES)} limit.`);
         }
         const pageId = `att_${randomUUID().slice(0, 10)}`;
         const pageFilename = sanitizeFilename(`${baseName}-page-${i + 1}.jpg`);
@@ -674,7 +769,8 @@ export async function prepareAttachmentUpload(params: {
         derivedAttachments.push({
           meta: {
             id: pageId, councilId: params.councilId, filename: pageFilename, mimeType: 'image/jpeg', sizeBytes: pageBytes.length,
-            sha256: pageSha256, dataClass: params.dataClass, restrictedSeats: pageRestrictedSeats, pageImagePaths: [], exifStripped: true, createdAt,
+            sha256: pageSha256, dataClass: params.dataClass, restrictedSeats: pageRestrictedSeats,
+            tier, sourceRef, evidenceStatus: 'ready', pageImagePaths: [], exifStripped: true, createdAt,
           },
           file: {
             id: pageId, councilId: params.councilId, workspaceId: params.workspaceId, filename: pageFilename, mimeType: 'image/jpeg',
@@ -682,15 +778,24 @@ export async function prepareAttachmentUpload(params: {
           },
         });
       }
-      extractedText = `[Scanned PDF: rendered ${derivedAttachments.length} page image(s) for vision analysis]`;
+      pageCount = derivedAttachments.length;
+      if (rendered.truncated) evidenceStatus = 'truncated';
+      extractedText = rendered.truncated
+        ? `[Scanned PDF: rendered ${derivedAttachments.length} page image(s) for vision analysis; truncated at ${derivedAttachments.length} pages]`
+        : `[Scanned PDF: rendered ${derivedAttachments.length} page image(s) for vision analysis]`;
     }
   } else {
     extractedText = extractSafeAttachmentText(mimeType, dataBytes);
+    if (/truncated at \d+ (?:chars|pages)\]$/.test(extractedText ?? '')) evidenceStatus = 'truncated';
   }
   return {
     meta: {
       id, councilId: params.councilId, filename, mimeType, sizeBytes: dataBytes.length, sha256, dataClass: params.dataClass,
-      restrictedSeats, pageImagePaths: derivedAttachments ? derivedAttachments.map((d) => d.meta.id) : [], exifStripped, createdAt,
+      restrictedSeats, tier, sourceRef, evidenceStatus,
+      ...(extractedText ? { extractedChars: extractedText.length } : {}),
+      ...(pageCount !== undefined ? { pageCount } : {}),
+      ...(normalized ? { originalSizeBytes, normalized: true } : {}),
+      pageImagePaths: derivedAttachments ? derivedAttachments.map((d) => d.meta.id) : [], exifStripped, createdAt,
     },
     file: { id, councilId: params.councilId, workspaceId: params.workspaceId, filename, mimeType, sizeBytes: dataBytes.length, sha256, dataBytes, extractedText, exifStripped, createdAt },
     ...(derivedAttachments ? { derivedAttachments } : {}),
