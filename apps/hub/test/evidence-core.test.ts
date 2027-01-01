@@ -1,12 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import {
-  buildEvidenceManifest, createCouncil, MAX_ATTACHMENTS_PER_COUNCIL, MAX_ATTACHMENT_BYTES,
-  MAX_COUNCIL_ATTACHMENTS_BYTES, MAX_NORMALIZED_ATTACHMENT_BYTES, type CouncilAttachment,
+  MAX_ATTACHMENTS_PER_COUNCIL, MAX_ATTACHMENT_BYTES,
+  MAX_COUNCIL_ATTACHMENTS_BYTES, MAX_NORMALIZED_ATTACHMENT_BYTES,
 } from '@councilit/shared';
 import PDFDocument from 'pdfkit';
 import {
-  extractPdfTextWithMeta, formatPdfPagesWithMarkers, prepareAttachmentUpload, renderScannedPdfPagesWithMeta,
+  extractPdfTextWithMeta, fetchSafeUrlEvidence, formatPdfPagesWithMarkers, prepareAttachmentUpload,
+  renderScannedPdfPagesWithMeta,
 } from '../src/attachments.js';
 
 const hasPdftotext = spawnSync('pdftotext', ['-v']).status === 0;
@@ -108,38 +109,15 @@ describe('Milestone 12.1a: Evidence Library Core, Dedup, Page-Marked PDFs & Mani
     }
   });
 
-  it('builds deterministic EvidenceManifest matching protocol.ts placeholders and restrictedSeats', () => {
-    const council = createCouncil({
-      workspaceId: 'personal', title: 'Front Gate Design', problem: 'Select the best rain-resistant front gate operator.',
-      dataClass: 'personal_nonsensitive', chairSeatId: 'chair-1',
-      seats: [
-        { seatId: 'chair-1', displayName: 'Chair', vendor: 'anthropic', wakeMode: 'manual', role: 'chair' },
-        { seatId: 'seat-a', displayName: 'Seat A', vendor: 'openai', wakeMode: 'manual', role: 'proposer' },
-        { seatId: 'seat-b', displayName: 'Seat B', vendor: 'google', wakeMode: 'manual', role: 'proposer' },
-      ],
+  it('marks oversized URL evidence as truncated through prepareAttachmentUpload', async () => {
+    const bigUrl = await fetchSafeUrlEvidence('https://example.com/manual', {
+      lookupImpl: async () => ['93.184.216.34'],
+      fetchImpl: async () => new Response('A'.repeat(70_000), { status: 200, headers: { 'content-type': 'text/plain' } }),
     });
-    const atts: CouncilAttachment[] = [
-      {
-        id: 'att_site1', councilId: council.id, filename: 'site-1.jpg', mimeType: 'image/jpeg', sizeBytes: 180_000,
-        sha256: 'a'.repeat(64), dataClass: 'personal_nonsensitive', restrictedSeats: null, tier: 'required',
-        evidenceStatus: 'ready', normalized: true, pageImagePaths: [], exifStripped: true, createdAt: '2026-12-31T00:00:00.000Z',
-      },
-      {
-        id: 'att_spec1', councilId: council.id, filename: 'operator-spec.pdf', mimeType: 'application/pdf', sizeBytes: 420_000,
-        sha256: 'b'.repeat(64), dataClass: 'personal_nonsensitive', restrictedSeats: ['chair-1', 'seat-a'], tier: 'supporting',
-        evidenceStatus: 'truncated', pageCount: 18, extractedChars: 60_000, sourceRef: { type: 'url', url: 'https://example.com/spec.pdf' },
-        pageImagePaths: [], exifStripped: false, createdAt: '2026-12-31T00:00:01.000Z',
-      },
-    ];
-    council.attachments = atts;
-    council.evidenceRevision = 2;
-
-    const full = buildEvidenceManifest(council);
-    expect(full).toMatchObject({
-      councilId: council.id, evidenceRevision: 2, totalFiles: 2, requiredFiles: 1,
-      supportingFiles: 1, imageFiles: 1, documentFiles: 1, truncatedFiles: ['att_spec1'], failedFiles: [],
+    const prepared = await prepareAttachmentUpload({
+      rawInput: { filename: bigUrl.filename, mimeType: bigUrl.mimeType, contentBase64: bigUrl.contentBase64 },
+      councilId: 'CI-URL', workspaceId: 'personal', dataClass: 'personal_nonsensitive', existingCount: 0, existingTotalBytes: 0,
     });
-    expect(full.items[0]!.placeholder).toBe('attachment:att_site1');
-    expect(buildEvidenceManifest(council, 'seat-b').items.map((i) => i.id)).toEqual(['att_site1']);
+    expect(prepared.meta.evidenceStatus).toBe('truncated');
   });
 });

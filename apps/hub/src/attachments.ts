@@ -9,9 +9,9 @@ import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import {
   AttachmentUploadInputSchema, MAX_ATTACHMENTS_PER_COUNCIL, MAX_ATTACHMENT_BYTES, MAX_COUNCIL_ATTACHMENTS_BYTES,
-  MAX_NORMALIZED_ATTACHMENT_BYTES, ProtocolError, resolveAttachmentTier,
+  MAX_NORMALIZED_ATTACHMENT_BYTES, ProtocolError,
   TEXT_ATTACHMENT_MIMES, VISION_IMAGE_MIMES,
-  type AllowedAttachmentMime, type CouncilAttachment, type DataClass, type EvidenceStatus, type VisionImageMime, type WorkspaceId,
+  type AllowedAttachmentMime, type CouncilAttachment, type DataClass, type EvidenceStatus, type EvidenceTier, type VisionImageMime, type WorkspaceId,
 } from '@councilit/shared';
 
 export interface StoredAttachmentFile {
@@ -317,7 +317,7 @@ export async function renderScannedPdfPagesWithMeta(
         timedOut = true;
         child.kill('SIGKILL');
         killGraceTimer = setTimeout(
-          () => done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 15s.'))),
+          () => done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 20s.'))),
           1_000,
         );
         killGraceTimer.unref?.();
@@ -326,7 +326,7 @@ export async function renderScannedPdfPagesWithMeta(
         done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF renderer (pdftoppm) is unavailable on this Hub.'))),
       );
       child.on('close', (code) => {
-        if (timedOut) { done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 15s.'))); return; }
+        if (timedOut) { done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF page rendering timed out after 20s.'))); return; }
         if (code !== 0) { done(() => reject(new ProtocolError('INVALID_ATTACHMENT', 'Could not render scanned PDF pages.'))); return; }
         done(() => resolve());
       });
@@ -593,7 +593,11 @@ export async function fetchSafeUrlEvidence(
 
   const rawText = reply.body.toString('utf8').replace(/\u0000/g, '');
   const extracted = reply.contentType === 'text/html' ? htmlToSafePlainText(rawText) : rawText.trim();
-  const body = `Source URL: ${sanitizedSourceUrl}\n\n${extracted}`.slice(0, MAX_EXTRACTED_TEXT_CHARS);
+  const fullBody = `Source URL: ${sanitizedSourceUrl}\n\n${extracted}`;
+  const body =
+    fullBody.length > MAX_EXTRACTED_TEXT_CHARS
+      ? `${fullBody.slice(0, MAX_EXTRACTED_TEXT_CHARS)}\n\n[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]`
+      : fullBody;
   const outBuf = Buffer.from(body, 'utf8');
   return { filename: `${slug || 'web-evidence'}.txt`, mimeType: 'text/plain', contentBase64: outBuf.toString('base64'), sizeBytes: outBuf.length, sourceUrl: sanitizedSourceUrl };
 }
@@ -663,7 +667,7 @@ export async function prepareAttachmentUpload(params: {
 
   const sha256 = createHash('sha256').update(dataBytes).digest('hex');
   const createdAt = (params.now ?? new Date()).toISOString();
-  const tier = resolveAttachmentTier({ tier: parsed.data.tier });
+  const tier: EvidenceTier = parsed.data.tier === 'supporting' ? 'supporting' : 'required';
   const sourceRef = parsed.data.sourceRef ?? { type: 'upload' as const };
 
   // Exact SHA-256 deduplication only when audience, tier, and sourceRef all match (never silently discards provenance or upgrades).
@@ -673,7 +677,7 @@ export async function prepareAttachmentUpload(params: {
     const targetSeats = seatsKey(restrictedSeats);
     const targetRef = refKey(sourceRef);
     const dup = params.existingAttachments.find(
-      (a) => a.sha256 === sha256 && seatsKey(a.restrictedSeats) === targetSeats && resolveAttachmentTier(a) === tier && refKey(a.sourceRef) === targetRef,
+      (a) => a.sha256 === sha256 && seatsKey(a.restrictedSeats) === targetSeats && (a.tier === 'supporting' ? 'supporting' : 'required') === tier && refKey(a.sourceRef) === targetRef,
     );
     if (dup) {
       return {
@@ -782,7 +786,7 @@ export async function prepareAttachmentUpload(params: {
     }
   } else {
     extractedText = extractSafeAttachmentText(mimeType, dataBytes);
-    if (extractedText?.includes(`[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]`)) evidenceStatus = 'truncated';
+    if (/truncated at \d+ (?:chars|pages)\]$/.test(extractedText ?? '')) evidenceStatus = 'truncated';
   }
   return {
     meta: {
