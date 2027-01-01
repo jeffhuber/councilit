@@ -52,7 +52,7 @@ All per-seat tokens, webhook secrets, and your `COUNCIL_MASTER_SECRET` (or legac
   1. Open [chatgpt.com/#settings/Connectors](https://chatgpt.com/#settings/Connectors) (Developer Mode enabled) -> **Create MCP App**.
   2. **URL:** `https://mcp.councilit.ai/mcp`
   3. Complete OAuth approval in 1 click via your signed-in Hub admin session (or fallback Owner Token / legacy `COUNCIL_OWNER_KEY`; seat name `chatgpt`, workspace `personal`).
-  4. **Tip after Hub tool schema updates:** ChatGPT caches `tools/list` snapshots aggressively. After adding or changing MCP tools on the Hub, open **Council It** in ChatGPT Connectors Settings and click **Refresh** (or disconnect, `Cmd+Shift+R`, and reconnect).
+  4. **Refreshing cached schemas after Hub upgrades:** ChatGPT and Codex remote MCP connectors cache `tools/list` snapshots when first added. Whenever Council It ships new MCP tools or parameters (such as `council_capabilities`, `council_recover`, `council_handoff`, or `attachments` on `council_start`), open **Council It** in ChatGPT/Codex Connectors Settings and click **Refresh** (or toggle off/on) — this refreshes only Council It's cached schema without disrupting other MCP servers or revoking OAuth tokens.
 * **Codex CLI (Mac Studio):**
   * The Mac Studio Runner passes `-m gpt-6.2-sol` (configurable via `COUNCIL_CODEX_MODEL` in `.env.local`) explicitly to `codex exec`, overriding unsupported default slugs on ChatGPT-plan Codex logins.
 
@@ -75,7 +75,7 @@ npx -w @councilit/runner councilit-runner pair <6-digit-code> --hub https://<you
 /path/to/councilit/scripts/install-runner-launchd.sh
 ```
 
-Verify `"schemaVersion": "015_m10_member_capabilities"` at [https://councilit.ai/health](https://councilit.ai/health), confirm the runner shows online in the signed-in War Room (`/settings` or authenticated `GET /api/capabilities?workspace=<ws>`), and inspect logs at `~/Library/Logs/councilit-runner.log`.
+Verify `"schemaVersion": "016_m11_invites_and_quotas"` at [https://councilit.ai/health](https://councilit.ai/health), confirm the runner shows online in the signed-in War Room (`/settings` or authenticated `GET /api/capabilities?workspace=<ws>`), and inspect logs at `~/Library/Logs/councilit-runner.log`.
 
 * **Optional Local Ollama Seats (Mac Studio Runner):** Set `COUNCIL_OLLAMA_HOST=http://127.0.0.1:11434` (strictly numeric loopback `127.0.0.1` or `[::1]`; bypasses HTTP/HTTPS proxies) and `COUNCIL_OLLAMA_MODEL=qwen2.5:14b` in `.env.local`. The runner validates `/api/show` before each turn and fails closed on cloud-routed tags or remote aliases.
 

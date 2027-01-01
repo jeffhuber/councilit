@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import type { Express, Request, Response } from 'express';
+import express, { type Express, type Request, type Response } from 'express';
 import {
   acceptDraft,
   askOwner,
@@ -14,6 +14,7 @@ import {
   isAssignmentCurrentlyActive,
   isConcreteOllamaFamily,
   isSeatVendorVerified,
+  MAX_ATTACHMENTS_PER_COUNCIL,
   MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
@@ -29,6 +30,7 @@ import {
   submitContribution,
   WorkspaceIdSchema,
   type Council,
+  type CouncilAttachment,
   type CreateCouncilInput,
   type DispositionInput,
   type ExternalContributionMetadata,
@@ -37,7 +39,7 @@ import {
   type ModelVendor,
   type WorkspaceId,
 } from '@councilit/shared';
-import { prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
+import { isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import type { AuthContext, HubAuthService } from './auth.js';
 import {
   assessChairReadiness,
@@ -365,9 +367,23 @@ const MCP_TOOLS = [
         allowPaidCloudSeats: { type: 'boolean', description: 'Explicit opt-in for hosted cloud API seats (default $10, hard max $20/council cap).' },
         enableWebGrounding: { type: 'boolean', description: 'Opt-in live web search grounding for hosted cloud seats (strictly disabled on confidential councils).' },
         includeDecisionMemory: { type: 'boolean', description: 'Opt-in deterministic recall of prior accepted decisions in this workspace/project attached as read-only decision-memory.txt evidence.' },
+        attachments: {
+          type: 'array',
+          maxItems: 6,
+          description: 'Optional multimodal evidence attachments (up to 6 files, max 4 MB each / 12 MB total): JPEG/PNG/WebP photos (EXIF stripped), PDFs (text + scanned-PDF vision fallback), HTML/SVG/MD/TXT/CSS/JSON.',
+          items: {
+            type: 'object',
+            properties: {
+              filename: { type: 'string' },
+              mimeType: { type: 'string' },
+              contentBase64: { type: 'string' },
+            },
+            required: ['filename', 'mimeType', 'contentBase64'],
+          },
+        },
         constraints: { type: 'array', items: { type: 'string' } },
         evaluationCriteria: { type: 'array', items: { type: 'string' } },
-        acknowledge_sensitive_data: { type: 'boolean', description: 'Set true only after reviewing and explicitly acknowledging sensitive credentials/PII in caller-authored fields (when projectId or includeDecisionMemory is set, use acknowledgment_hash instead).' },
+        acknowledge_sensitive_data: { type: 'boolean', description: 'Set true only after reviewing and explicitly acknowledging sensitive credentials/PII in caller-authored fields (when projectId, attachments, or includeDecisionMemory is set, use acknowledgment_hash instead).' },
         acknowledgment_hash: { type: 'string', description: 'Exact SHA-256 acknowledgmentHash returned by a prior SENSITIVE_DATA_DETECTED error when overriding sensitive data in recalled Decision Memory or project defaults.' },
         panel: {
           type: 'string',
@@ -796,8 +812,21 @@ export function mountMcpEndpoint(
     onAcceptedRubricTrigger?: (council: Council) => void;
     waitForUpdate: (councilId: string, timeoutMs: number) => Promise<void>;
     withCouncilLock?: <T>(councilId: string, fn: () => Promise<T>) => Promise<T>;
+    pdfExtractImpl?: (buf: Buffer) => Promise<string>;
+    pdfRenderPagesImpl?: (buf: Buffer) => Promise<Buffer[]>;
   },
 ): void {
+  const mcpJsonParser = express.json({ limit: '18mb' });
+  const parseMcpJson = (req: Request, res: Response): Promise<boolean> =>
+    new Promise((resolve) => {
+      if (req.body !== undefined) { resolve(true); return; }
+      mcpJsonParser(req, res, (err) => {
+        if (!err) { resolve(true); return; }
+        const status = typeof (err as { status?: unknown }).status === 'number' ? (err as { status: number }).status : 400;
+        res.status(status).json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: err instanceof Error ? err.message : 'Invalid JSON payload' } });
+        resolve(false);
+      });
+    });
   const runLocked = <T>(councilId: string, fn: () => Promise<T>): Promise<T> =>
     deps.withCouncilLock ? deps.withCouncilLock(councilId, fn) : fn();
   const observerCursors = new Map<string, number>();
@@ -865,6 +894,7 @@ export function mountMcpEndpoint(
         .json({ error: 'unauthorized', message: 'Valid OAuth 2.1 or per-seat Bearer token required.' });
       return;
     }
+    if (!(await parseMcpJson(req, res))) return;
 
     const rpc = req.body ?? {};
     const hasId = rpc.id !== undefined && rpc.id !== null;
@@ -1914,7 +1944,8 @@ export function mountMcpEndpoint(
                 chairSeatId: wsExisting.chairSeatId,
                 chairReadiness: assessChairReadiness({ chairSeat: exChairSeat, allowPaidCloudSeats: Boolean(wsExisting.allowPaidCloudSeats), capabilities: runtimeCaps, tokenStatus: exTokenStatus }),
                 enableWebGrounding: Boolean(wsExisting.enableWebGrounding),
-                decisionMemoryAttached: Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
+                attachmentsCount: wsExisting.attachments?.length ?? 0,
+                decisionMemoryAttached: raw.includeDecisionMemory === true && Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
                 wakes: [],
               },
             };
@@ -1967,8 +1998,12 @@ export function mountMcpEndpoint(
           throw new ProtocolError('INVALID_INPUT', 'includeDecisionMemory must be a boolean.');
         }
         const seeded = await applyProjectDefaults(deps.store, targetWorkspace, raw.projectId, raw.problem, raw.constraints);
+        const { attachments: rawAttachments, ...restRaw } = raw;
+        if (rawAttachments !== undefined && !Array.isArray(rawAttachments)) {
+          throw new ProtocolError('INVALID_ATTACHMENT', 'attachments must be an array.');
+        }
         const input: CreateCouncilInput = {
-          ...(raw as unknown as CreateCouncilInput),
+          ...(restRaw as unknown as CreateCouncilInput),
           workspaceId: targetWorkspace,
           projectId: seeded.projectId,
           ...(seeded.problem !== undefined ? { problem: seeded.problem } : {}),
@@ -1977,9 +2012,30 @@ export function mountMcpEndpoint(
           seats: sanitizedSeats,
         };
         const council = createCouncil(input);
-        const attachmentFiles: StoredAttachmentFile[] = [];
+        const allowedSeatIds = council.seats.map((s) => s.seatId);
+        const preparedAttachments: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> = [];
+        let totalAttachmentBytes = 0;
+        for (const rawAtt of (rawAttachments as unknown[]) ?? []) {
+          const prepared = await prepareAttachmentUpload({
+            rawInput: rawAtt,
+            councilId: council.id,
+            workspaceId: council.workspaceId,
+            dataClass: council.dataClass,
+            allowedSeatIds,
+            existingCount: preparedAttachments.length,
+            existingTotalBytes: totalAttachmentBytes,
+            pdfExtractImpl: deps.pdfExtractImpl,
+            pdfRenderPagesImpl: deps.pdfRenderPagesImpl,
+          });
+          totalAttachmentBytes += prepared.file.sizeBytes;
+          preparedAttachments.push({ meta: prepared.meta, file: prepared.file });
+          for (const derived of prepared.derivedAttachments ?? []) {
+            totalAttachmentBytes += derived.file.sizeBytes;
+            preparedAttachments.push(derived);
+          }
+        }
         let memoryContextText = '';
-        if (raw.includeDecisionMemory === true) {
+        if (raw.includeDecisionMemory === true && preparedAttachments.length < MAX_ATTACHMENTS_PER_COUNCIL) {
           const wsCouncils = await deps.store.listCouncils(council.workspaceId);
           const recallPool = council.dataClass === 'public' ? wsCouncils.filter((c) => c.dataClass === 'public') : wsCouncils;
           const memoryMatches = recallDecisionMemory(recallPool, {
@@ -1989,7 +2045,7 @@ export function mountMcpEndpoint(
             includeConfidential: council.dataClass === 'confidential',
           });
           const memoryContext = formatDecisionMemoryContext(memoryMatches);
-          if (memoryContext && Buffer.byteLength(memoryContext, 'utf8') <= MAX_COUNCIL_ATTACHMENTS_BYTES) {
+          if (memoryContext && totalAttachmentBytes + Buffer.byteLength(memoryContext, 'utf8') <= MAX_COUNCIL_ATTACHMENTS_BYTES) {
             const preparedMemory = await prepareAttachmentUpload({
               rawInput: {
                 filename: 'decision-memory.txt',
@@ -1999,27 +2055,43 @@ export function mountMcpEndpoint(
               councilId: council.id,
               workspaceId: council.workspaceId,
               dataClass: council.dataClass,
-              allowedSeatIds: council.seats.map((s) => s.seatId),
-              existingCount: 0,
-              existingTotalBytes: 0,
+              allowedSeatIds,
+              existingCount: preparedAttachments.length,
+              existingTotalBytes: totalAttachmentBytes,
             });
-            council.attachments = [preparedMemory.meta];
-            attachmentFiles.push(preparedMemory.file);
+            totalAttachmentBytes += preparedMemory.file.sizeBytes;
+            preparedAttachments.push({ meta: preparedMemory.meta, file: preparedMemory.file });
             memoryContextText = memoryContext;
           }
         }
+        council.attachments = preparedAttachments.map((item) => item.meta);
+        const attachmentFiles: StoredAttachmentFile[] = preparedAttachments.map((item) => item.file);
         const scanTargets: Array<{ field: string; text: string }> = [
           { field: 'Title', text: council.title },
           { field: 'Problem', text: council.problem },
           { field: 'Constraints', text: council.constraints.join('\n') },
           { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
-          ...(memoryContextText ? [{ field: 'Decision Memory', text: memoryContextText }] : []),
+          ...preparedAttachments.map((item) => ({ field: 'Attachment Filename', text: item.file.filename })),
+          ...preparedAttachments
+            .map((item, idx) => {
+              const rawText =
+                !isVisionImageMime(item.file.mimeType) && item.file.mimeType !== 'application/pdf'
+                  ? item.file.dataBytes.toString('utf8').replace(/\u0000/g, '')
+                  : item.file.extractedText;
+              return rawText ? { field: `Attachment #${idx + 1}`, text: rawText } : null;
+            })
+            .filter((x): x is { field: string; text: string } => x !== null),
           ...(startIdempKey ? [{ field: 'Idempotency Key', text: startIdempKey }] : []),
           ...(initiatingOrchestrator ? [{ field: 'Orchestrator', text: initiatingOrchestrator }] : []),
         ];
         const matches = scanTargets.flatMap((t) =>
           scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
         );
+        preparedAttachments.forEach((item, idx) => {
+          if (item.file.mimeType === 'application/pdf' && /\[truncated at \d+ chars\]$/.test(item.file.extractedText ?? '')) {
+            matches.push(`Truncated PDF (Unscanned Tail) in Attachment #${idx + 1}`);
+          }
+        });
         if (matches.length > 0) {
           const expectedAckHash = `sha256:${sha256(
             JSON.stringify({
@@ -2070,7 +2142,8 @@ export function mountMcpEndpoint(
           council,
           panelResolved,
           chairReadiness,
-          decisionMemoryAttached: attachmentFiles.length > 0,
+          attachmentsCount: council.attachments.length,
+          decisionMemoryAttached: Boolean(memoryContextText),
         };
         };
         const startOutcome = startIdempKey
@@ -2084,7 +2157,7 @@ export function mountMcpEndpoint(
           toolResult(startOutcome.payload);
           return;
         }
-        const { council, panelResolved, chairReadiness, decisionMemoryAttached } = startOutcome;
+        const { council, panelResolved, chairReadiness, attachmentsCount, decisionMemoryAttached } = startOutcome;
         deps.onCouncilMutated(council);
         const initialTargets = [
           ...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId)),
@@ -2104,6 +2177,7 @@ export function mountMcpEndpoint(
           chairSeatId: council.chairSeatId,
           chairReadiness,
           enableWebGrounding: Boolean(council.enableWebGrounding),
+          attachmentsCount,
           decisionMemoryAttached,
           wakes,
         });
