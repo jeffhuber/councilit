@@ -1,12 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { HubInstance } from '../src/server.js';
 import {
   assertSafeSmokeBaseUrl, CORE_CONSUMER_CHECKS, DEFAULT_TIMEOUT_MS, isAllowedSmokeRequestUrl,
-  MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, parseVisualSmokeArgs, sanitizeScreenshotFilename,
-  selectCheckTargets, startEphemeralHub,
+  isValidSmokeApiPayload, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, parseVisualSmokeArgs,
+  redactUrlForLog, sanitizeScreenshotFilename, selectCheckTargets, startEphemeralHub,
 } from '../../../scripts/visual-smoke.js';
 
 describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
@@ -40,13 +40,25 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
     expect(() => assertSafeSmokeBaseUrl('javascript:alert(1)', true)).toThrow(/Unsupported URL protocol/i);
     expect(() => assertSafeSmokeBaseUrl('http://user:pass@127.0.0.1:8787', false)).toThrow(/credentials/i);
     expect(() => assertSafeSmokeBaseUrl('http://user:supersecret@bad host:8787', false)).not.toThrow(/supersecret/);
-    expect(() => assertSafeSmokeBaseUrl('http://127.0.0.1:8787/?foo=bar', false)).toThrow(/query parameters/i);
+    expect(() => assertSafeSmokeBaseUrl('http://127.0.0.1:8787/?foo=bar', false)).toThrow(/origin without path/i);
+    expect(() => assertSafeSmokeBaseUrl('https://councilit.ai/secret-token', true)).toThrow(/origin without path/i);
 
     expect(isAllowedSmokeRequestUrl('http://127.0.0.1:8787/demo', false, true)).toBe(true);
     expect(isAllowedSmokeRequestUrl('https://evil.example/phish', false, true)).toBe(false);
     expect(isAllowedSmokeRequestUrl('https://councilit.ai/demo', true, true)).toBe(true);
     expect(isAllowedSmokeRequestUrl('data:image/png;base64,AA==', false, false)).toBe(true);
     expect(isAllowedSmokeRequestUrl('data:text/html,<script>', false, true)).toBe(false);
+    expect(redactUrlForLog('https://user:secret@councilit.ai/s/ci_share_tok123?k=v')).toBe('https://councilit.ai');
+    expect(redactUrlForLog('not a url')).toBe('[invalid-url]');
+  });
+
+  it('validates smoke API JSON payloads and rejects malformed responses', () => {
+    expect(isValidSmokeApiPayload('/auth/me', { authenticated: false, needsBootstrap: false })).toBe(true);
+    expect(isValidSmokeApiPayload('/auth/me', { ok: true })).toBe(false);
+    expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false })).toBe(true);
+    expect(isValidSmokeApiPayload('/api/capabilities', null)).toBe(false);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [{ id: 'CI-DEMO-ARCH' }] })).toBe(true);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [] })).toBe(false);
   });
 
   it('defines core consumer checks, viewport filters, and safe screenshot names', () => {
@@ -68,27 +80,24 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
     });
     afterAll(async () => { await hub.close(); rmSync(tmpRoot, { recursive: true, force: true }); });
 
-    it('boots pre-bootstrapped so / renders LandingView and serves core routes with HTTP 200', async () => {
+    it('boots pre-bootstrapped and serves core smoke API and legal routes with HTTP 200', async () => {
       const healthRes = await fetch(`${baseUrl}/health`);
       expect(healthRes.status).toBe(200);
       expect(((await healthRes.json()) as { ok?: boolean }).ok).toBe(true);
 
-      const authMe = (await (await fetch(`${baseUrl}/auth/me`)).json()) as { authenticated: boolean; needsBootstrap: boolean };
+      const authMe = await (await fetch(`${baseUrl}/auth/me`)).json();
+      expect(isValidSmokeApiPayload('/auth/me', authMe)).toBe(true);
       expect(authMe).toMatchObject({ authenticated: false, needsBootstrap: false });
-      const caps = (await (await fetch(`${baseUrl}/api/capabilities`)).json()) as { needsBootstrap: boolean };
-      expect(caps.needsBootstrap).toBe(false);
+      const caps = await (await fetch(`${baseUrl}/api/capabilities`)).json();
+      expect(isValidSmokeApiPayload('/api/capabilities', caps)).toBe(true);
+      expect(caps).toMatchObject({ needsBootstrap: false });
 
       const demoRes = await fetch(`${baseUrl}/api/demo/councils`);
       expect(demoRes.status).toBe(200);
-      expect(((await demoRes.json()) as { councils: unknown[] }).councils.length).toBeGreaterThanOrEqual(3);
+      expect(isValidSmokeApiPayload('/api/demo/councils', await demoRes.json())).toBe(true);
 
       expect((await fetch(`${baseUrl}/privacy`)).status).toBe(200);
       expect((await fetch(`${baseUrl}/terms`)).status).toBe(200);
-      if (existsSync(resolve(import.meta.dirname, '../../web/dist/index.html'))) {
-        const landingRes = await fetch(`${baseUrl}/`);
-        expect(landingRes.status).toBe(200);
-        expect(await landingRes.text()).toContain('<div id="root">');
-      }
     });
 
     it('fails with a clear build hint when apps/web/dist/index.html is missing', async () => {

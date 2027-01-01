@@ -94,8 +94,17 @@ export function parseVisualSmokeArgs(argv: readonly string[]): VisualSmokeArgs {
   return args;
 }
 
-function redactUrlForLog(rawUrl: string): string {
-  try { const u = new URL(rawUrl); return `${u.protocol}//${u.host}${u.pathname}`; } catch { return '[invalid-url]'; }
+export function redactUrlForLog(rawUrl: string): string {
+  try { const u = new URL(rawUrl); return `${u.protocol}//${u.host}`; } catch { return '[invalid-url]'; }
+}
+
+export function isValidSmokeApiPayload(apiPath: string, payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const obj = payload as Record<string, unknown>;
+  if (apiPath === '/auth/me') return typeof obj.authenticated === 'boolean' && typeof obj.needsBootstrap === 'boolean';
+  if (apiPath === '/api/capabilities') return typeof obj.needsBootstrap === 'boolean';
+  if (apiPath === '/api/demo/councils') return Array.isArray(obj.councils) && obj.councils.length > 0;
+  return true;
 }
 
 export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): string {
@@ -105,11 +114,10 @@ export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): str
   try { parsed = new URL(trimmed); } catch { throw new Error('Invalid base URL syntax'); }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`Unsupported URL protocol "${parsed.protocol}"; expected http: or https:`);
   if (parsed.username || parsed.password) throw new Error('Base URL must not contain embedded credentials');
-  if (parsed.search || parsed.hash) throw new Error('Base URL must not include query parameters or fragments');
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) throw new Error('Base URL must be an origin without path, query, or fragment');
   const host = parsed.hostname.toLowerCase();
   if (!allowRemote && !LOOPBACK_HOSTS.has(host)) throw new Error(`Refusing non-loopback host "${host}" without --allow-remote`);
-  const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
-  return `${parsed.origin}${cleanPath}`;
+  return parsed.origin;
 }
 
 export function isAllowedSmokeRequestUrl(rawUrl: string, allowRemote: boolean, isNavigation: boolean): boolean {
@@ -152,7 +160,7 @@ export async function startEphemeralHub(repoRoot = REPO_ROOT): Promise<{ hub: Hu
   return { hub, baseUrl: `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}` };
 }
 
-interface PwResp { url(): string; status(): number }
+interface PwResp { url(): string; status(): number; headers(): Record<string, string>; json(): Promise<unknown> }
 interface PwFetchResp { status(): number; headers(): Record<string, string> }
 interface PwRoute {
   request(): { url(): string; isNavigationRequest(): boolean };
@@ -239,8 +247,14 @@ async function runSingleCheck(
     const apiPromises = (spec.waitForApiPaths ?? []).map((p) => {
       const expectedPath = new URL(p, `${baseUrl}/`).pathname;
       return page.waitForResponse((r) => {
-        try { return new URL(r.url()).pathname === expectedPath && r.status() === 200; } catch { return false; }
-      }, { timeout: remainingMs() }).catch((err) => { apiErrors.push(err); return null; });
+        try { return new URL(r.url()).pathname === expectedPath; } catch { return false; }
+      }, { timeout: remainingMs() }).then(async (res) => {
+        if (res.status() !== 200) throw new Error(`API ${p} returned HTTP ${res.status()}`);
+        const ct = (res.headers()['content-type'] ?? '').toLowerCase();
+        if (!ct.includes('application/json')) throw new Error(`API ${p} returned non-JSON content-type`);
+        const body = await res.json();
+        if (!isValidSmokeApiPayload(p, body)) throw new Error(`API ${p} returned malformed JSON payload`);
+      }).catch((err) => { apiErrors.push(err); return null; });
     });
 
     const response = await page.goto(`${baseUrl}${spec.path}`, { waitUntil: 'domcontentloaded', timeout: remainingMs() });
@@ -323,7 +337,7 @@ export async function runVisualSmoke(argv: readonly string[]): Promise<number> {
     for (const { spec, viewport } of targets) results.push(await runSingleCheck(browser, baseUrl, spec, viewport, args.timeoutMs, outDir, args.allowRemote));
     console.log(formatSummaryTable(results));
     const passed = results.filter((r) => r.ok).length;
-    console.log(JSON.stringify({ baseUrl, passed, failed: results.length - passed, total: results.length, outDir }));
+    console.log(JSON.stringify({ baseUrl: redactUrlForLog(baseUrl), passed, failed: results.length - passed, total: results.length, outDir }));
     return passed === results.length ? 0 : 1;
   } finally {
     await browser?.close().catch(() => undefined);
