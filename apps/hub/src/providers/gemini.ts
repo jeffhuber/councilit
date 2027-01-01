@@ -9,11 +9,14 @@ export async function callGeminiProvider(
   const docs = ctx.documents ?? [];
   const sendGemini = (withSearch: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
-    // Bound thorough thinking tokens so reasoning gets real depth without starving structured JSON or escaping spend ceilings.
-    const thinkingCfg = { thinkingConfig: { thinkingBudget: ctx.thorough ? 4096 : 0 } };
+    // Bound thinking tokens and add thinkingBudget to maxOutputTokens (Gemini 2.5 Pro counts thinking against maxOutputTokens and rejects thinkingBudget=0; estimateMaxCallCostUsd reserves the same budget).
+    const isProThinkingModel = /gemini-2\.5-pro/i.test(ctx.modelId);
+    const thinkingBudget = ctx.thorough ? 4096 : isProThinkingModel ? 128 : 0;
+    const thinkingCfg = { thinkingConfig: { thinkingBudget } };
+    const effectiveMaxOutputTokens = ctx.maxOutputTokens + thinkingBudget;
     const generationConfig = withSearch
-      ? { maxOutputTokens: ctx.maxOutputTokens, ...thinkingCfg }
-      : { maxOutputTokens: ctx.maxOutputTokens, responseMimeType: 'application/json', responseSchema: ctx.responseSchema, ...thinkingCfg };
+      ? { maxOutputTokens: effectiveMaxOutputTokens, ...thinkingCfg }
+      : { maxOutputTokens: effectiveMaxOutputTokens, responseMimeType: 'application/json', responseSchema: ctx.responseSchema, ...thinkingCfg };
     return ctx.fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
