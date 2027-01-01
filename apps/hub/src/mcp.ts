@@ -99,7 +99,7 @@ export const SEP3415_CATALOG = [
   },
 ];
 
-const MCP_TOOLS = [
+export const MCP_TOOLS = [
   {
     name: 'council_capabilities',
     title: 'Discover Workspace Capabilities',
@@ -615,6 +615,45 @@ const MCP_TOOLS = [
   },
 ];
 
+export const MCP_TOOL_CATALOG_VERSION = sha256(JSON.stringify(MCP_TOOLS)).slice(0, 12);
+
+const CATALOG_SESSION_ID_RE = /^ci_sess_([a-f0-9]{12})_[a-f0-9-]{8,36}$/;
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const MCP_PROTOCOL_VERSION_RE = /^\d{4}-\d{2}-\d{2}$/;
+const DEFAULT_MCP_PROTOCOL_VERSION = '2025-03-26';
+const TOOLS_LIST_CHANGED_SSE_FRAME = `event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' })}\n\n`;
+
+export function parseSessionCatalogVersion(sessionId: string | undefined): string | null {
+  if (!sessionId) return null;
+  const match = CATALOG_SESSION_ID_RE.exec(sessionId.trim());
+  return match ? match[1] : null;
+}
+
+function mintMcpSessionId(): string {
+  return `ci_sess_${MCP_TOOL_CATALOG_VERSION}_${randomUUID().slice(0, 12)}`;
+}
+
+function sanitizeSessionId(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return SAFE_SESSION_ID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function sanitizeMcpProtocolVersion(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return MCP_PROTOCOL_VERSION_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function setMcpVersionHeaders(res: Response, req: Request): void {
+  res.setHeader('X-Council-It-Version', HUB_VERSION);
+  res.setHeader('X-MCP-Tool-Catalog-Version', MCP_TOOL_CATALOG_VERSION);
+  const protocolVersion = sanitizeMcpProtocolVersion(req.header('mcp-protocol-version'));
+  if (protocolVersion) {
+    res.setHeader('MCP-Protocol-Version', protocolVersion);
+  }
+}
+
 export function mountMcpEndpoint(
   app: Express,
   deps: {
@@ -702,8 +741,34 @@ export function mountMcpEndpoint(
       throw new ProtocolError('CONCURRENT_MODIFICATION', 'Council was modified concurrently; please retry.');
     });
   // Support GET / DELETE on /mcp cleanly per MCP Streamable HTTP spec
-  app.get('/mcp', (_req: Request, res: Response) => {
-    res.status(405).setHeader('Allow', 'POST, DELETE').json({ error: 'method_not_allowed', message: 'Use POST /mcp for Streamable HTTP JSON-RPC.' });
+  app.get('/mcp', async (req: Request, res: Response) => {
+    const authCtx = await deps.auth.authenticateRequest(req);
+    if (!authCtx) {
+      res
+        .status(401)
+        .setHeader('WWW-Authenticate', `Bearer resource_metadata="${deps.publicBaseUrl}/.well-known/oauth-protected-resource"`)
+        .json({ error: 'unauthorized', message: 'Valid OAuth 2.1 or per-seat Bearer token required.' });
+      return;
+    }
+    setMcpVersionHeaders(res, req);
+    const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
+    if (!acceptHeader.includes('text/event-stream')) {
+      res.status(405).setHeader('Allow', 'POST, DELETE').json({ error: 'method_not_allowed', message: 'Use POST /mcp for Streamable HTTP JSON-RPC, or GET /mcp with Accept: text/event-stream.' });
+      return;
+    }
+    const rawSessionId = req.header('mcp-session-id');
+    const incomingSessionId = sanitizeSessionId(rawSessionId);
+    const isStaleSession = Boolean(rawSessionId && rawSessionId.trim()) && parseSessionCatalogVersion(incomingSessionId) !== MCP_TOOL_CATALOG_VERSION;
+    if (isStaleSession) {
+      res.setHeader('Mcp-Session-Id', mintMcpSessionId());
+    } else if (incomingSessionId) {
+      res.setHeader('Mcp-Session-Id', incomingSessionId);
+    }
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.end(isStaleSession ? TOOLS_LIST_CHANGED_SSE_FRAME : ': catalog-current\n\n');
   });
   app.delete('/mcp', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
@@ -718,6 +783,7 @@ export function mountMcpEndpoint(
         .json({ error: 'unauthorized', message: 'Valid OAuth 2.1 or per-seat Bearer token required.' });
       return;
     }
+    setMcpVersionHeaders(res, req);
     if (!(await parseMcpJson(req, res))) return;
 
     const rpc = req.body ?? {};
@@ -728,27 +794,39 @@ export function mountMcpEndpoint(
     const toolLabel = method === 'tools/call' ? ` tool=${String(params.name ?? '')}` : '';
     console.log(`[mcp] seat=${authCtx.seatId} method=${method}${toolLabel} ua="${String(req.headers['user-agent'] ?? '').slice(0, 60)}"`);
 
-    const incomingSessionId = req.header('mcp-session-id');
-    const sessionId = incomingSessionId || (method === 'initialize' ? `ci_sess_${randomUUID().slice(0, 12)}` : undefined);
+    const rawSessionId = req.header('mcp-session-id');
+    const incomingSessionId = sanitizeSessionId(rawSessionId);
+    const isStaleSession = Boolean(rawSessionId && rawSessionId.trim()) && parseSessionCatalogVersion(incomingSessionId) !== MCP_TOOL_CATALOG_VERSION;
+
+    const acceptHeader = String(req.headers.accept ?? '').toLowerCase();
+    const wantsSseOnly = acceptHeader.includes('text/event-stream') && !acceptHeader.includes('application/json');
+    const isNotification = !hasId || method.startsWith('notifications/');
+    const shouldEmitListChanged = !isNotification && wantsSseOnly && isStaleSession && method !== 'initialize' && method !== 'tools/list';
+
+    const sessionId =
+      method === 'initialize'
+        ? mintMcpSessionId()
+        : shouldEmitListChanged || (isStaleSession && method === 'tools/list')
+          ? mintMcpSessionId()
+          : incomingSessionId;
     if (sessionId) {
       res.setHeader('Mcp-Session-Id', sessionId);
     }
 
     // MCP Streamable HTTP: JSON-RPC notifications (e.g. notifications/initialized) MUST return 202 Accepted with empty body
-    if (!hasId || method.startsWith('notifications/')) {
+    if (isNotification) {
       res.status(202).end();
       return;
     }
 
-    const acceptHeader = String(req.headers.accept ?? '');
-    const wantsSseOnly = acceptHeader.includes('text/event-stream') && !acceptHeader.includes('application/json');
     const sendRpc = (payload: unknown) => {
       if (wantsSseOnly) {
         res.status(200);
         res.setHeader('Content-Type', 'text/event-stream');
         res.setHeader('Cache-Control', 'no-cache');
         res.setHeader('X-Accel-Buffering', 'no');
-        res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+        const prefix = shouldEmitListChanged ? TOOLS_LIST_CHANGED_SSE_FRAME : '';
+        res.end(`${prefix}event: message\ndata: ${JSON.stringify(payload)}\n\n`);
         return;
       }
       res.status(200).json(payload);
@@ -765,14 +843,18 @@ export function mountMcpEndpoint(
       }
 
       if (method === 'initialize') {
-        const clientVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
+        const clientVersion = sanitizeMcpProtocolVersion(params.protocolVersion)
+          ?? sanitizeMcpProtocolVersion(req.header('mcp-protocol-version'))
+          ?? DEFAULT_MCP_PROTOCOL_VERSION;
+        res.setHeader('MCP-Protocol-Version', clientVersion);
         ok({
           protocolVersion: clientVersion,
-          serverInfo: { name: 'councilit-hub', version: HUB_VERSION },
+          serverInfo: { name: 'councilit-hub', version: HUB_VERSION, title: 'Council It Hub' },
           capabilities: {
-            tools: { listChanged: false },
+            tools: { listChanged: true },
             experimental: {
               events: { version: 'SEP-3415', delivery: ['webhook'] },
+              catalog: { version: MCP_TOOL_CATALOG_VERSION, toolCount: MCP_TOOLS.length },
             },
           },
         });
@@ -790,7 +872,14 @@ export function mountMcpEndpoint(
       }
 
       if (method === 'tools/list') {
-        ok({ tools: MCP_TOOLS });
+        ok({
+          tools: MCP_TOOLS,
+          _meta: {
+            serverVersion: HUB_VERSION,
+            toolCatalogVersion: MCP_TOOL_CATALOG_VERSION,
+            toolCount: MCP_TOOLS.length,
+          },
+        });
         return;
       }
 
