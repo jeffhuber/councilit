@@ -1,7 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { Council, DecisionRoiSummary, LeaderboardRow, OutcomeRetroRating, ProblemCategory } from '@councilit/shared';
+import type {
+  AnalyticsScope,
+  AnalyticsWindow,
+  Council,
+  CouncilDeltaSummary,
+  DecisionRoiSummary,
+  LeaderboardRow,
+  OutcomeRetroRating,
+  ProblemCategory,
+} from '@councilit/shared';
 import { CheckCircle2, Compass, Globe, ShieldAlert } from 'lucide-react';
 import { BlindChoreography, BlindProposalsView } from './BlindChoreography';
 import { AttachmentsStrip, DesignArtifactFrame, useCouncilImageBindings } from './DesignArtifactFrame';
@@ -25,6 +34,7 @@ interface CanvasProps {
   currentUserId?: string;
   isAdmin?: boolean;
   diagnostics?: CouncilDiagnostics | null;
+  councilDelta?: CouncilDeltaSummary | null;
   canSwitchToHubChair?: boolean;
   subTab: CouncilSubTab;
   selectedDraftIdx: number | null;
@@ -44,7 +54,7 @@ const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
   reversed: 'Reversed',
 };
 
-export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, canSwitchToHubChair, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onFollowUp, onRecoverChair }: CanvasProps) {
+export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, councilDelta, canSwitchToHubChair, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onFollowUp, onRecoverChair }: CanvasProps) {
   const [verifyingCrux, setVerifyingCrux] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [retroRating, setRetroRating] = useState<OutcomeRetroRating | null>(council.outcomeRetro?.rating ?? null);
@@ -275,6 +285,61 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                 )}
               </div>
 
+              {councilDelta && councilDelta.verdict !== 'in_progress' && (selectedDraftIdx === null || selectedDraftIdx === council.drafts.length - 1) && (
+                <div className="card-subtle" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ink-secondary)' }}>
+                      Council Value-Add (vs. Single AI)
+                    </span>
+                    <span className={`pill ${councilDelta.verdict === 'material_improvement' ? 'pill-ok' : councilDelta.verdict === 'corroborated' ? 'pill-accent' : 'pill-warn'}`}>
+                      {councilDelta.verdict === 'material_improvement'
+                        ? 'Material Improvement'
+                        : councilDelta.verdict === 'corroborated'
+                          ? `${councilDelta.distinctVendors}-Vendor Corroborated`
+                          : 'Single Perspective'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 13.5, fontWeight: 500, color: 'var(--ink)' }}>{councilDelta.headline}</div>
+                  {councilDelta.highlights.length > 0 && (
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, color: 'var(--ink-secondary)', display: 'flex', flexDirection: 'column', gap: 3 }}>
+                      {councilDelta.highlights.map((h, i) => <li key={i}>{h}</li>)}
+                    </ul>
+                  )}
+                  {councilDelta.participantScores.length > 0 && (
+                    <div style={{ overflowX: 'auto' }}>
+                      <table className="studio-table" style={{ fontSize: 12 }}>
+                        <thead>
+                          <tr>
+                            <th>Participant</th>
+                            <th>Vendor / Model</th>
+                            <th>Score</th>
+                            <th>P0/P1 Accepted</th>
+                            <th>Solo Catches</th>
+                            <th>Spend</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {councilDelta.participantScores.map((p) => (
+                            <tr key={p.seatId}>
+                              <td style={{ fontWeight: 600 }}>
+                                {p.seatId} {p.blindWinner ? <span className="pill pill-ok" style={{ marginLeft: 4 }}>Blind Winner</span> : null}
+                              </td>
+                              <td>{p.vendor} · <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>{p.modelId}</code></td>
+                              <td style={{ fontWeight: 600 }}>
+                                {p.rubricOverall != null ? `${p.rubricOverall.toFixed(1)}/10 rubric` : `${p.contributionScore}/100`}
+                              </td>
+                              <td>{p.p0p1Accepted}/{p.p0p1Raised}</td>
+                              <td>{p.soloCatches}</td>
+                              <td>${p.costUsd.toFixed(3)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {council.status === 'accepted' && (!council.accepted || activeDraft.draftHash === council.accepted.draftHash) && (
                 <div className="card-subtle no-print" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -418,12 +483,29 @@ export function AnalyticsView({
   roiSummary,
   categoryFilter,
   onChangeCategory,
+  windowFilter = 'all',
+  onChangeWindow,
+  scopeFilter = 'workspace',
+  onChangeScope,
+  globalOptIn = false,
+  optedInWorkspaceCount,
+  isAdmin = false,
+  onToggleGlobalOptIn,
 }: {
   leaderboard: LeaderboardRow[];
   roiSummary?: DecisionRoiSummary | null;
   categoryFilter: ProblemCategory | '';
   onChangeCategory: (c: ProblemCategory | '') => void;
+  windowFilter?: AnalyticsWindow;
+  onChangeWindow?: (w: AnalyticsWindow) => void;
+  scopeFilter?: AnalyticsScope;
+  onChangeScope?: (s: AnalyticsScope) => void;
+  globalOptIn?: boolean;
+  optedInWorkspaceCount?: number;
+  isAdmin?: boolean;
+  onToggleGlobalOptIn?: (next: boolean) => Promise<void>;
 }) {
+  const [savingOptIn, setSavingOptIn] = useState(false);
   const kpis = [
     { label: 'P0/P1 Revision Lift', value: roiSummary?.p0p1RevisionLiftRate != null ? `${roiSummary.p0p1RevisionLiftRate}%` : '—', sub: roiSummary ? `${roiSummary.p0p1RevisionLiftCount}/${roiSummary.critiquedCouncils} critiqued` : '' },
     { label: 'Unique Catches', value: roiSummary ? String(roiSummary.uniqueCatchCount) : '—', sub: 'solo peer findings' },
@@ -445,21 +527,71 @@ export function AnalyticsView({
             Unbiased blind win rates, P0/P1 critique acceptance, solo catches, cross-vendor rubric scores, and spend per seat.
           </div>
         </div>
-        <select
-          className="select"
-          style={{ width: 190 }}
-          value={categoryFilter}
-          onChange={(e) => onChangeCategory(e.target.value as ProblemCategory | '')}
-        >
-          <option value="">All Categories</option>
-          <option value="ui_design">UI / UX Design</option>
-          <option value="consumer">Consumer</option>
-          <option value="code_review">Code Review</option>
-          <option value="hardware">Hardware</option>
-          <option value="strategy">Strategy</option>
-          <option value="general">General</option>
-        </select>
+        <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+          {onChangeScope && (
+            <div style={{ display: 'flex', gap: 4 }}>
+              {([['me', 'Me'], ['workspace', 'Workspace'], ['global', 'Global']] as const).map(([s, label]) => (
+                <button
+                  key={s}
+                  type="button"
+                  className={`btn btn-sm ${scopeFilter === s ? 'btn-primary' : ''}`}
+                  onClick={() => onChangeScope(s)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          {onChangeWindow && (
+            <div style={{ display: 'flex', gap: 4 }}>
+              {([['7d', '7d'], ['30d', '30d'], ['all', 'All time']] as const).map(([w, label]) => (
+                <button
+                  key={w}
+                  type="button"
+                  className={`btn btn-sm ${windowFilter === w ? 'btn-primary' : ''}`}
+                  onClick={() => onChangeWindow(w)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+          <select
+            className="select"
+            style={{ width: 175 }}
+            value={categoryFilter}
+            onChange={(e) => onChangeCategory(e.target.value as ProblemCategory | '')}
+          >
+            <option value="">All Categories</option>
+            <option value="ui_design">UI / UX Design</option>
+            <option value="consumer">Consumer</option>
+            <option value="code_review">Code Review</option>
+            <option value="hardware">Hardware</option>
+            <option value="strategy">Strategy</option>
+            <option value="general">General</option>
+          </select>
+        </div>
       </div>
+      {scopeFilter === 'global' && (
+        <div className="card-subtle" style={{ padding: '10px 14px', marginBottom: 14, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, fontSize: 12.5 }}>
+          <span style={{ color: 'var(--ink-secondary)' }}>
+            Anonymized global model aggregates across opted-in workspaces ({optedInWorkspaceCount ?? 0} opted in; zero prompts, titles, or custom seat names shared).
+          </span>
+          {isAdmin && onToggleGlobalOptIn && (
+            <button
+              type="button"
+              className={`btn btn-sm ${globalOptIn ? 'btn-primary' : ''}`}
+              disabled={savingOptIn}
+              onClick={async () => {
+                setSavingOptIn(true);
+                try { await onToggleGlobalOptIn(!globalOptIn); } finally { setSavingOptIn(false); }
+              }}
+            >
+              {savingOptIn ? 'Saving...' : globalOptIn ? 'Global Sharing: On' : 'Opt In This Workspace'}
+            </button>
+          )}
+        </div>
+      )}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: 10, marginBottom: 18 }}>
         {kpis.map((k) => (
           <div key={k.label} className="card" style={{ padding: '12px 14px' }}>

@@ -9,6 +9,7 @@ import {
   acceptDraft,
   closeBlindRound,
   computeAnalyticsLeaderboard,
+  computeCouncilDelta,
   computeDecisionRoiSummary,
   createCouncil,
   formatDecisionMemoryContext,
@@ -30,6 +31,8 @@ import {
   sha256,
   steerCouncil,
   WorkspaceIdSchema,
+  type AnalyticsScope,
+  type AnalyticsWindow,
   type Council,
   type CouncilAttachment,
   type ProblemCategory,
@@ -1243,7 +1246,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       chairTokenStatus,
       includeChairDiagnostics: user.isAdmin,
     });
-    res.json({ council, runnerOnline: runnerBroker.isOnline(council.workspaceId), diagnostics });
+    const councilDelta = computeCouncilDelta(council);
+    res.json({ council, runnerOnline: runnerBroker.isOnline(council.workspaceId), diagnostics, councilDelta });
   });
 
   app.post('/api/councils/:id/recover', async (req: Request, res: Response) => {
@@ -1788,14 +1792,66 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   app.get('/api/analytics', async (req: Request, res: Response) => {
     const user = await requireWarRoomUser(req, res);
     if (!user) return;
+    const rawWindow = req.query.window ? String(req.query.window) : 'all';
+    if (rawWindow !== '7d' && rawWindow !== '30d' && rawWindow !== 'all') {
+      res.status(400).json({ error: 'window must be 7d, 30d, or all' });
+      return;
+    }
+    const window = rawWindow as AnalyticsWindow;
+    const rawScope = req.query.scope ? String(req.query.scope) : 'workspace';
+    if (rawScope !== 'me' && rawScope !== 'workspace' && rawScope !== 'global') {
+      res.status(400).json({ error: 'scope must be me, workspace, or global' });
+      return;
+    }
+    const scope = rawScope as AnalyticsScope;
     const ws = resolveAllowedWorkspace(user, req.query.workspace, res);
     if (ws === null) return;
-    const all = await store.listCouncils(ws);
-    const councils = ws ? all : all.filter((c) => user.allowedWorkspaces.includes(c.workspaceId));
+    const activeWs = ws ?? user.allowedWorkspaces[0];
+    const activeWsSettings = activeWs ? await store.getWorkspaceSettings(activeWs) : null;
+    const globalOptIn = Boolean(activeWsSettings?.shareGlobalLeaderboard);
     const category = req.query.category ? (String(req.query.category) as ProblemCategory) : undefined;
-    const leaderboard = computeAnalyticsLeaderboard(councils, { category });
-    const roiSummary = computeDecisionRoiSummary(councils, { category });
-    res.json({ leaderboard, roiSummary, totalCouncils: councils.length });
+
+    let councils: Council[] = [];
+    let anonymizeSeats = false;
+    let optedInWorkspaceCount: number | undefined;
+    if (scope === 'global') {
+      const optedIn = await store.listGlobalLeaderboardWorkspaces();
+      optedInWorkspaceCount = optedIn.length;
+      if (optedIn.length > 0) {
+        const optedSet = new Set(optedIn);
+        // Never include confidential or still-sealed/in-flight councils in cross-workspace global analytics
+        councils = (await store.listCouncils()).filter(
+          (c) =>
+            optedSet.has(c.workspaceId) &&
+            c.dataClass !== 'confidential' &&
+            c.status !== 'briefed' &&
+            c.status !== 'round1_blind' &&
+            !c.contributions.some((x) => !x.stale && x.sealed),
+        );
+      }
+      anonymizeSeats = true;
+    } else if (scope === 'me') {
+      const userQuota = user.email ? await store.getUserQuota(user.email) : null;
+      const personalWs = userQuota?.workspaceId ?? (user.isAdmin ? user.allowedWorkspaces.find((w) => w === 'personal') : undefined);
+      const allAllowed = (await store.listCouncils()).filter((c) => user.allowedWorkspaces.includes(c.workspaceId));
+      const actorIds = new Set([user.actorId, user.email].filter(Boolean));
+      councils = allAllowed.filter((c) => (personalWs && c.workspaceId === personalWs) || (c.accepted && actorIds.has(c.accepted.ownerId)));
+    } else {
+      const all = await store.listCouncils(ws);
+      councils = ws ? all : all.filter((c) => user.allowedWorkspaces.includes(c.workspaceId));
+    }
+
+    const leaderboard = computeAnalyticsLeaderboard(councils, { category, window, anonymizeSeats });
+    const roiSummary = computeDecisionRoiSummary(councils, { category, window });
+    res.json({
+      leaderboard,
+      roiSummary,
+      totalCouncils: roiSummary.totalCouncils,
+      window,
+      scope,
+      globalOptIn,
+      ...(optedInWorkspaceCount !== undefined ? { optedInWorkspaceCount } : {}),
+    });
   });
 
   // Server-Sent Events stream for real-time War Room updates (strictly filtered to user's allowed workspaces)

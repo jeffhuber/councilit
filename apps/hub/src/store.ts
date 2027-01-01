@@ -6,7 +6,7 @@ import { Pool } from 'pg';
 import { formatWorkspaceLabel, normalizeVendor, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 
-export const CURRENT_SCHEMA_VERSION = '016_m11_invites_and_quotas';
+export const CURRENT_SCHEMA_VERSION = '017_m13_global_leaderboard_opt_in';
 
 export interface WorkspaceRecord {
   id: WorkspaceId;
@@ -209,6 +209,7 @@ export interface WorkspaceSettingsRecord {
   anthropicModel: string | null;
   openaiModel: string | null;
   geminiModel: string | null;
+  shareGlobalLeaderboard?: boolean;
   updatedBy: string;
   updatedAt: string;
 }
@@ -314,6 +315,8 @@ export interface CouncilStore {
   revokeRunnerToken(id: string, workspaceId?: WorkspaceId): Promise<boolean>;
   getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null>;
   upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void>;
+  setWorkspaceGlobalLeaderboard(workspaceId: WorkspaceId, enabled: boolean, updatedBy: string, updatedAt: string): Promise<void>;
+  listGlobalLeaderboardWorkspaces(): Promise<WorkspaceId[]>;
   saveShareLink(record: ShareLinkRecord): Promise<void>;
   findActiveShareLinkByHash(tokenHash: string): Promise<ShareLinkRecord | null>;
   listActiveShareLinks(councilId: string, workspaceId: WorkspaceId): Promise<ShareLinkRecord[]>;
@@ -920,7 +923,30 @@ export class MemoryCouncilStore implements CouncilStore {
   }
 
   async upsertWorkspaceSettings(record: WorkspaceSettingsRecord): Promise<void> {
-    this.workspaceSettings.set(record.workspaceId, { ...record });
+    const prev = this.workspaceSettings.get(record.workspaceId);
+    this.workspaceSettings.set(record.workspaceId, {
+      ...record,
+      shareGlobalLeaderboard: record.shareGlobalLeaderboard !== undefined ? Boolean(record.shareGlobalLeaderboard) : Boolean(prev?.shareGlobalLeaderboard),
+    });
+  }
+  async setWorkspaceGlobalLeaderboard(workspaceId: WorkspaceId, enabled: boolean, updatedBy: string, updatedAt: string): Promise<void> {
+    const prev = this.workspaceSettings.get(workspaceId);
+    this.workspaceSettings.set(workspaceId, {
+      workspaceId,
+      anthropicModel: prev?.anthropicModel ?? null,
+      openaiModel: prev?.openaiModel ?? null,
+      geminiModel: prev?.geminiModel ?? null,
+      shareGlobalLeaderboard: enabled,
+      updatedBy,
+      updatedAt,
+    });
+  }
+  async listGlobalLeaderboardWorkspaces(): Promise<WorkspaceId[]> {
+    const out: WorkspaceId[] = [];
+    for (const [ws, rec] of this.workspaceSettings.entries()) {
+      if (rec.shareGlobalLeaderboard) out.push(ws);
+    }
+    return out;
   }
   private isShareLinkActive(rec: ShareLinkRecord, nowMs = Date.now()): boolean {
     const exp = Date.parse(rec.expiresAt);
@@ -2062,7 +2088,7 @@ export class PostgresCouncilStore implements CouncilStore {
   }
   async getWorkspaceSettings(workspaceId: WorkspaceId): Promise<WorkspaceSettingsRecord | null> {
     const res = await this.pool.query(
-      'SELECT workspace_id, anthropic_model, openai_model, gemini_model, updated_by, updated_at FROM workspace_settings WHERE workspace_id = $1',
+      'SELECT workspace_id, anthropic_model, openai_model, gemini_model, share_global_leaderboard, updated_by, updated_at FROM workspace_settings WHERE workspace_id = $1',
       [workspaceId],
     );
     if (res.rowCount === 0) return null;
@@ -2072,6 +2098,7 @@ export class PostgresCouncilStore implements CouncilStore {
       anthropicModel: typeof r.anthropic_model === 'string' && r.anthropic_model ? r.anthropic_model : null,
       openaiModel: typeof r.openai_model === 'string' && r.openai_model ? r.openai_model : null,
       geminiModel: typeof r.gemini_model === 'string' && r.gemini_model ? r.gemini_model : null,
+      shareGlobalLeaderboard: Boolean(r.share_global_leaderboard),
       updatedBy: String(r.updated_by ?? ''),
       updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
     };
@@ -2090,6 +2117,22 @@ export class PostgresCouncilStore implements CouncilStore {
          updated_at = EXCLUDED.updated_at`,
       [record.workspaceId, record.anthropicModel, record.openaiModel, record.geminiModel, record.updatedBy, record.updatedAt],
     );
+  }
+  async setWorkspaceGlobalLeaderboard(workspaceId: WorkspaceId, enabled: boolean, updatedBy: string, updatedAt: string): Promise<void> {
+    await this.ensureWorkspaces([workspaceId]);
+    await this.pool.query(
+      `INSERT INTO workspace_settings (workspace_id, share_global_leaderboard, updated_by, updated_at)
+       VALUES ($1,$2,$3,$4)
+       ON CONFLICT (workspace_id) DO UPDATE SET
+         share_global_leaderboard = EXCLUDED.share_global_leaderboard,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = EXCLUDED.updated_at`,
+      [workspaceId, enabled, updatedBy, updatedAt],
+    );
+  }
+  async listGlobalLeaderboardWorkspaces(): Promise<WorkspaceId[]> {
+    const res = await this.pool.query('SELECT workspace_id FROM workspace_settings WHERE share_global_leaderboard = TRUE');
+    return res.rows.map((r) => String((r as Record<string, unknown>).workspace_id) as WorkspaceId);
   }
   private mapShareLinkRow(r: Record<string, unknown>): ShareLinkRecord {
     const iso = (v: unknown) => (v == null ? null : v instanceof Date ? v.toISOString() : String(v));
