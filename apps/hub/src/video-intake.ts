@@ -7,15 +7,15 @@ import { sanitizeFilename, stripJpegExif } from './attachments.js';
 
 export const ALLOWED_VIDEO_MIMES = ['video/mp4', 'video/webm', 'video/quicktime'] as const;
 export type AllowedVideoMime = (typeof ALLOWED_VIDEO_MIMES)[number];
-export const MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024;
+export const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
 export const MAX_VIDEO_DURATION_SEC = 300;
-export const MAX_VIDEO_KEYFRAMES = 5;
+export const MAX_VIDEO_KEYFRAMES = 16;
 export const MAX_CONCURRENT_VIDEO_JOBS = 2;
-export const MAX_VIDEO_OUTPUT_BYTES = 10 * 1024 * 1024;
+export const MAX_VIDEO_OUTPUT_BYTES = 32 * 1024 * 1024;
 
 const ALLOWED_VIDEO_MIME_SET = new Set<string>(ALLOWED_VIDEO_MIMES);
 const MOV_BOX_TYPES = new Set(['ftyp', 'moov', 'mdat', 'wide', 'free']);
-const FFPROBE_TIMEOUT_MS = 10_000, FFMPEG_TIMEOUT_MS = 20_000, WHISPER_TIMEOUT_MS = 25_000;
+const FFPROBE_TIMEOUT_MS = 15_000, FFMPEG_TIMEOUT_MS = 45_000, WHISPER_TIMEOUT_MS = 35_000;
 const MAX_TRANSCRIPT_CHARS = 12_000, SUMMARY_RESERVE_BYTES = 64 * 1024;
 
 export interface VideoProbeResult { durationSec: number; width: number; height: number; hasAudio: boolean; videoStreamIndex?: number }
@@ -33,7 +33,7 @@ export const isAllowedVideoMime = (mimeType: string): mimeType is AllowedVideoMi
 
 export function validateVideoMagicBytes(mimeType: AllowedVideoMime, bytes: Buffer): void {
   if (bytes.length === 0) throw new ProtocolError('INVALID_VIDEO', 'Video upload cannot be empty.');
-  if (bytes.length > MAX_VIDEO_UPLOAD_BYTES) throw new ProtocolError('VIDEO_TOO_LARGE', 'Video exceeds the 25 MB upload limit.');
+  if (bytes.length > MAX_VIDEO_UPLOAD_BYTES) throw new ProtocolError('VIDEO_TOO_LARGE', 'Video exceeds the 100 MB upload limit.');
   if (mimeType === 'video/webm') {
     if (bytes.length < 4 || bytes[0] !== 0x1a || bytes[1] !== 0x45 || bytes[2] !== 0xdf || bytes[3] !== 0xa3) {
       throw new ProtocolError('INVALID_VIDEO', 'File bytes do not match video/webm (EBML header required).');

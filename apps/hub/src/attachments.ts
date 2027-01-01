@@ -451,9 +451,19 @@ export function htmlToSafePlainText(html: string): string {
     .join('\n');
 }
 
-const MAX_URL_FETCH_BYTES = 1024 * 1024;
+const MAX_URL_FETCH_BYTES = 25 * 1024 * 1024;
 const MAX_URL_REDIRECTS = 3;
-const ALLOWED_REMOTE_TYPES = new Set(['text/html', 'text/plain', 'text/markdown', 'application/json', 'application/pdf']);
+const URL_FETCH_TIMEOUT_MS = 25_000;
+const ALLOWED_REMOTE_TYPES = new Set([
+  'text/html',
+  'text/plain',
+  'text/markdown',
+  'application/json',
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
 
 interface RemoteHopResponse { status: number; location?: string; contentType: string; body: Buffer }
 
@@ -476,7 +486,7 @@ function pinnedHttpsGet(parsed: URL, resolvedIp: string): Promise<RemoteHopRespo
         headers: {
           Host: parsed.host,
           'User-Agent': 'CouncilIt-EvidenceFetch/1.0',
-          Accept: 'text/html,text/plain,text/markdown,application/json,application/pdf;q=0.9',
+          Accept: 'text/html,text/plain,text/markdown,application/json,application/pdf,image/jpeg,image/png,image/webp;q=0.9',
           'Accept-Encoding': 'identity',
         },
       },
@@ -501,7 +511,7 @@ function pinnedHttpsGet(parsed: URL, resolvedIp: string): Promise<RemoteHopRespo
           total += chunk.length;
           if (total > MAX_URL_FETCH_BYTES) {
             res.destroy();
-            settle(() => reject(new ProtocolError('ATTACHMENT_TOO_LARGE', 'Remote URL response exceeds the 1 MB safety cap.')));
+            settle(() => reject(new ProtocolError('ATTACHMENT_TOO_LARGE', 'Remote URL response exceeds the 25 MB safety cap.')));
             return;
           }
           chunks.push(chunk);
@@ -511,8 +521,8 @@ function pinnedHttpsGet(parsed: URL, resolvedIp: string): Promise<RemoteHopRespo
       },
     );
     const deadline = setTimeout(() => {
-      req.destroy(new ProtocolError('URL_FETCH_FAILED', 'Remote URL timed out after 10s.'));
-    }, 10_000);
+      req.destroy(new ProtocolError('URL_FETCH_FAILED', 'Remote URL timed out after 25s.'));
+    }, URL_FETCH_TIMEOUT_MS);
     req.on('error', (err) => settle(() => reject(err)));
     req.end();
   });
@@ -522,8 +532,8 @@ async function fetchViaImpl(fetchImpl: typeof fetch, parsed: URL): Promise<Remot
   const res = await fetchImpl(parsed.toString(), {
     method: 'GET',
     redirect: 'manual',
-    headers: { 'User-Agent': 'CouncilIt-EvidenceFetch/1.0', Accept: 'text/html,text/plain,text/markdown,application/json,application/pdf;q=0.9', 'Accept-Encoding': 'identity' },
-    signal: AbortSignal.timeout(10_000),
+    headers: { 'User-Agent': 'CouncilIt-EvidenceFetch/1.0', Accept: 'text/html,text/plain,text/markdown,application/json,application/pdf,image/jpeg,image/png,image/webp;q=0.9', 'Accept-Encoding': 'identity' },
+    signal: AbortSignal.timeout(URL_FETCH_TIMEOUT_MS),
   });
   const contentType = (res.headers.get('content-type') ?? 'text/plain').split(';')[0].trim().toLowerCase();
   const location = res.headers.get('location') ?? undefined;
@@ -532,7 +542,7 @@ async function fetchViaImpl(fetchImpl: typeof fetch, parsed: URL): Promise<Remot
     return { status: res.status, location, contentType, body: Buffer.alloc(0) };
   }
   const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > MAX_URL_FETCH_BYTES) throw new ProtocolError('ATTACHMENT_TOO_LARGE', 'Remote URL response exceeds the 1 MB safety cap.');
+  if (buf.length > MAX_URL_FETCH_BYTES) throw new ProtocolError('ATTACHMENT_TOO_LARGE', 'Remote URL response exceeds the 25 MB safety cap.');
   return { status: res.status, location, contentType, body: buf };
 }
 
@@ -590,6 +600,22 @@ export async function fetchSafeUrlEvidence(
       throw new ProtocolError('INVALID_ATTACHMENT', 'Remote URL claimed application/pdf but lacked %PDF- header.');
     }
     return { filename: slug.endsWith('.pdf') ? slug : `${slug}.pdf`, mimeType: 'application/pdf', contentBase64: reply.body.toString('base64'), sizeBytes: reply.body.length, sourceUrl: sanitizedSourceUrl };
+  }
+  if (isVisionImageMime(reply.contentType)) {
+    const cleanImg =
+      reply.contentType === 'image/png'
+        ? stripPngMetadata(reply.body).buffer
+        : reply.contentType === 'image/webp'
+          ? stripWebpMetadata(reply.body).buffer
+          : stripJpegExif(reply.body).buffer;
+    const ext = reply.contentType === 'image/png' ? '.png' : reply.contentType === 'image/webp' ? '.webp' : '.jpg';
+    return {
+      filename: slug.toLowerCase().endsWith(ext) ? slug : `${slug || 'web-image'}${ext}`,
+      mimeType: reply.contentType,
+      contentBase64: cleanImg.toString('base64'),
+      sizeBytes: cleanImg.length,
+      sourceUrl: sanitizedSourceUrl,
+    };
   }
 
   const rawText = reply.body.toString('utf8').replace(/\u0000/g, '');

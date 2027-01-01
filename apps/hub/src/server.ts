@@ -139,7 +139,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     next();
   });
   const defaultJsonParser = express.json({ limit: '2mb' });
-  const attachmentJsonParser = express.json({ limit: '18mb' });
+  const attachmentJsonParser = express.json({ limit: '72mb' });
   const parseAttachmentJson = (req: Request, res: Response): Promise<boolean> =>
     new Promise((resolve) => {
       attachmentJsonParser(req, res, (err) => {
