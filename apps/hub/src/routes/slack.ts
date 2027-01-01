@@ -124,6 +124,7 @@ export function mountSlackRoutes(app: Express, deps: SlackRouteDeps): { onCounci
           providers.anthropic && ['cloud-claude', 'Claude', 'anthropic', models.anthropic],
           providers.openai && ['cloud-openai', 'OpenAI', 'openai', models.openai],
           providers.google && ['cloud-gemini', 'Gemini', 'google', models.google],
+          deps.cloudSeats.hasDirectXaiKey() && ['cloud-grok', 'Grok (xAI)', 'xai', deps.cloudSeats.getXaiModel()],
         ].filter(Boolean) as Array<[string, string, string, string]>).map(([seatId, displayName, vendor, modelId]) => ({
           seatId, displayName, vendor, vendorVerified: true, modelId, wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 300,
         }));

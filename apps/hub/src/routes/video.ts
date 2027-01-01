@@ -43,7 +43,7 @@ const mapVideoErrorStatus = (err: unknown): number => {
 };
 
 export function mountVideoIntakeRoutes(app: Express, deps: VideoIntakeRouteDeps): void {
-  const videoJsonParser = express.json({ limit: '36mb' });
+  const videoJsonParser = express.json({ limit: '140mb' });
   const videoRawParser = express.raw({ type: [...ALLOWED_VIDEO_MIMES, 'application/octet-stream'], limit: `${Math.ceil((MAX_VIDEO_UPLOAD_BYTES + 1024 * 1024) / (1024 * 1024))}mb` });
   let inFlightUploads = 0;
   const transcribeHistory = new Map<string, number[]>();

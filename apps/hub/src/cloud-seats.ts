@@ -687,6 +687,14 @@ export class HostedCloudSeatRunner {
     return this.resolveProviderRoute(vendor).source !== 'none';
   }
 
+  hasDirectXaiKey(): boolean {
+    return Boolean(this.xaiKey);
+  }
+
+  getXaiModel(): string {
+    return this.xaiModel;
+  }
+
   getConfiguredProviders(): { anthropic: boolean; openai: boolean; google: boolean } {
     const sources = this.getProviderSources();
     return {

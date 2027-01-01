@@ -239,7 +239,12 @@ export class EmailIntakeService {
     }
 
     const [models, cfg] = [await this.deps.cloudSeats.getEffectiveModels(workspaceId), this.deps.cloudSeats.getConfiguredProviders()];
-    const hosted: SeatConfig[] = ([cfg.anthropic && ['cloud-claude', 'Claude', 'anthropic', models.anthropic], cfg.openai && ['cloud-openai', 'OpenAI', 'openai', models.openai], cfg.google && ['cloud-gemini', 'Gemini', 'google', models.google]].filter(Boolean) as Array<[string, string, string, string]>).map(([seatId, displayName, vendor, modelId]) => ({ seatId, displayName, vendor, vendorVerified: true, modelId, wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 300 }));
+    const hosted: SeatConfig[] = ([
+      cfg.anthropic && ['cloud-claude', 'Claude', 'anthropic', models.anthropic],
+      cfg.openai && ['cloud-openai', 'OpenAI', 'openai', models.openai],
+      cfg.google && ['cloud-gemini', 'Gemini', 'google', models.google],
+      this.deps.cloudSeats.hasDirectXaiKey() && ['cloud-grok', 'Grok (xAI)', 'xai', this.deps.cloudSeats.getXaiModel()],
+    ].filter(Boolean) as Array<[string, string, string, string]>).map(([seatId, displayName, vendor, modelId]) => ({ seatId, displayName, vendor, vendorVerified: true, modelId, wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 300 }));
     const usePaidCloud = this.allowPaid && this.budgetCap > 0 && hosted.length > 0;
     const senderQuota = !access.isAdmin ? await this.deps.store.getUserQuota(routed.senderEmail) : null;
     if (usePaidCloud && (await this.deps.store.getGlobalHostedSpendLast24h()) >= this.deps.cloudSeats.getDailySpendCapUsd()) {

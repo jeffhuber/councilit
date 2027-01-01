@@ -3,6 +3,7 @@ import {
   getAssuranceSummary,
   getOllamaModelFamily,
   HOSTED_DEFAULT_MODELS,
+  HOSTED_DEFAULT_XAI_MODEL,
   isConcreteOllamaFamily,
   isContributionVendorVerified,
   normalizeVendor,
@@ -11,6 +12,7 @@ import {
   type AssuranceLevel,
   type Council,
   type CreateCouncilInput,
+  type HostedSeatVendor,
   type ModelVendor,
   type SeatConfig,
   type SeatLimitation,
@@ -37,6 +39,8 @@ export interface WorkspaceRuntimeCapabilities {
   runner: RunnerStatus;
   hostedProviders: Record<ModelVendor, boolean>;
   xaiConfigured?: boolean;
+  xaiAutoEnabled?: boolean;
+  xaiModel?: string;
   hasDevinWebhook: boolean;
 }
 
@@ -102,7 +106,10 @@ export function resolveAutonomousPanelAndChair(params: {
     ...(rc?.agy ? [{ seatId: 'antigravity', chairId: 'antigravity-chair', displayName: 'Antigravity CLI', vendor: 'google' as const }] : []),
   ];
   const ollamaFamilies = rc?.ollama ? getDistinctOllamaModels(rc.ollamaModels) : [];
-  const configuredHosted = (['anthropic', 'openai', 'google'] as const).filter((v) => hostedProviders[v]);
+  const configuredHosted: HostedSeatVendor[] = [
+    ...(['anthropic', 'openai', 'google'] as const).filter((v) => hostedProviders[v]),
+    ...(params.capabilities.xaiAutoEnabled ? (['xai'] as const) : []),
+  ];
 
   // Strict 'auto' order: runner_cli -> offline_ollama -> hosted_cloud (ONLY when allowPaidCloudSeats) -> manual fail-closed
   const panelResolved: ResolvedPanelPreset =
@@ -148,15 +155,17 @@ export function resolveAutonomousPanelAndChair(params: {
     if (configuredHosted.length < 2) {
       throw new ProtocolError('PROVIDER_UNAVAILABLE', 'hosted_cloud panel requires at least 2 configured cloud providers for cross-vendor quorum.');
     }
-    const chairVendor = firstHostedVendor(hostedProviders)!;
-    const meta: Record<ModelVendor, { seatId: string; name: string }> = {
-      anthropic: { seatId: 'claude-cloud', name: 'Claude (Cloud)' },
-      openai: { seatId: 'openai-cloud', name: 'OpenAI (Cloud)' },
-      google: { seatId: 'gemini-cloud', name: 'Gemini (Cloud)' },
+    const chairVendor = firstHostedVendor(hostedProviders) ?? (params.capabilities.xaiAutoEnabled ? 'xai' : null)!;
+    const xaiModel = params.capabilities.xaiModel || HOSTED_DEFAULT_XAI_MODEL;
+    const meta: Record<HostedSeatVendor, { seatId: string; name: string; modelId: string }> = {
+      anthropic: { seatId: 'claude-cloud', name: 'Claude (Cloud)', modelId: HOSTED_DEFAULT_MODELS.anthropic },
+      openai: { seatId: 'openai-cloud', name: 'OpenAI (Cloud)', modelId: HOSTED_DEFAULT_MODELS.openai },
+      google: { seatId: 'gemini-cloud', name: 'Gemini (Cloud)', modelId: HOSTED_DEFAULT_MODELS.google },
+      xai: { seatId: 'grok-cloud', name: 'Grok (xAI)', modelId: xaiModel },
     };
     seats = [
-      { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 },
-      ...configuredHosted.map((v) => ({ seatId: meta[v].seatId, displayName: meta[v].name, vendor: v, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[v], wakeMode: 'byok_api' as const, role: 'proposer' as const, leaseSeconds: 600 })),
+      { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: meta[chairVendor].modelId, wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 },
+      ...configuredHosted.map((v) => ({ seatId: meta[v].seatId, displayName: meta[v].name, vendor: v, vendorVerified: true, modelId: meta[v].modelId, wakeMode: 'byok_api' as const, role: 'proposer' as const, leaseSeconds: 600 })),
     ];
     chairSeatId = 'hub-chair';
   } else {

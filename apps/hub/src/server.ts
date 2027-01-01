@@ -428,6 +428,8 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       hostedProviders: cloudSeats.getConfiguredProviders(),
       hostedProviderSources: cloudSeats.getProviderSources(),
       xaiConfigured: cloudSeats.isVendorConfigured('xai'),
+      xaiAutoEnabled: cloudSeats.hasDirectXaiKey(),
+      xaiModel: cloudSeats.getXaiModel(),
     }),
     onCouncilMutated: emitCouncilUpdate,
     onHostedCloudTrigger: triggerHostedCloudAsync,
@@ -550,6 +552,9 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       ...(googleDocsConnected !== undefined ? { googleDocsConnected } : {}),
       hostedProviders: cloudSeats.getConfiguredProviders(),
       hostedProviderSources: cloudSeats.getProviderSources(),
+      ...(cloudSeats.isVendorConfigured('xai')
+        ? { xaiConfigured: true, xaiAutoEnabled: cloudSeats.hasDirectXaiKey(), ...(user ? { xaiModel: cloudSeats.getXaiModel() } : {}) }
+        : {}),
       maxHostedBudgetCapUsd: MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
     });
   });
