@@ -8,7 +8,12 @@ import type {
   WorkspaceId,
 } from '@councilit/shared';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
-import { ArrowRight, ChevronDown, ChevronUp, FileCode2, FolderUp, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronUp, FileCode2, FolderUp, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, Upload, X, Zap } from 'lucide-react';
+import {
+  PENDING_EVIDENCE_STORAGE_KEY,
+  parseStagedEvidence,
+  type StagedEvidenceMeta,
+} from './LandingView';
 import {
   buildSeats,
   getHostedGatewayNote,
@@ -40,6 +45,28 @@ import { ComposerMemoryPreview, ComposerOllamaPanel, ComposerPiiGuardBanner, typ
 
 export { deriveDecisionTitle };
 export type { CapabilitiesInfo, HostedProviderSource };
+
+export function readPendingEvidence(): StagedEvidenceMeta[] {
+  try {
+    return typeof sessionStorage === 'undefined' ? [] : parseStagedEvidence(sessionStorage.getItem(PENDING_EVIDENCE_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
+
+export function clearPendingEvidence(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(PENDING_EVIDENCE_STORAGE_KEY);
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function formatEvidenceBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${bytes} B`;
+}
 
 export interface UserQuotaSummary {
   maxCouncils: number;
@@ -181,6 +208,11 @@ export function NewCouncilComposer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   attachmentsRef.current = attachments;
+  const [stagedEvidence, setStagedEvidence] = useState<StagedEvidenceMeta[]>(() => readPendingEvidence());
+  const dismissStagedEvidence = () => {
+    setStagedEvidence([]);
+    clearPendingEvidence();
+  };
   const [urlInput, setUrlInput] = useState('');
   const [fetchingUrl, setFetchingUrl] = useState(false);
   const fetchingUrlRef = useRef(false);
@@ -304,6 +336,7 @@ export function NewCouncilComposer({
           setErrorMsg(rejection);
           return;
         }
+        dismissStagedEvidence();
         if (skippedCount > 0) {
           setErrorMsg(`Attached ${prepared.length} file(s); skipped ${skippedCount} unsupported/hidden file(s).`);
         }
@@ -344,6 +377,7 @@ export function NewCouncilComposer({
           }));
           const rejection = appendAttachments(mapped);
           if (rejection) throw new Error(rejection);
+          dismissStagedEvidence();
         } finally {
           extractingVideoRef.current = false;
           setExtractingVideo((c) => Math.max(0, c - 1));
@@ -505,6 +539,8 @@ export function NewCouncilComposer({
         ...cfg,
         budgetCapUsd: effectiveCap,
       });
+      clearPendingEvidence();
+      if (!unmountedRef.current) setStagedEvidence([]);
     } catch (err) {
       const piiErr = err as Error & {
         code?: string;
@@ -580,6 +616,29 @@ export function NewCouncilComposer({
             {voiceState === 'listening' ? <Square size={12} /> : <Mic size={13} />} {voiceState === 'listening' ? 'Stop' : voiceState === 'transcribing' ? 'Transcribing...' : 'Voice'}
           </button>
         </div>
+
+        {stagedEvidence.length > 0 && (
+          <div role="status" aria-label="Staged landing evidence handoff" className="card-subtle" style={{ borderLeft: '3px solid var(--accent)', display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
+                <Upload size={13} style={{ color: 'var(--accent)', flexShrink: 0 }} />
+                Re-select the {stagedEvidence.length} {stagedEvidence.length === 1 ? 'file' : 'files'} you staged before sign-in to attach {stagedEvidence.length === 1 ? 'it' : 'them'} securely:
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <button type="button" className="btn btn-primary btn-sm" disabled={extractingVideo > 0} onClick={() => fileInputRef.current?.click()}>Select Files</button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={dismissStagedEvidence}>Dismiss</button>
+              </div>
+            </div>
+            <div className="attach-strip" style={{ gap: 6 }}>
+              {stagedEvidence.map((item) => (
+                <span key={`${item.name}-${item.sizeBytes}-${item.mimeType}`} className="attach-chip" title={`${item.name} (${formatEvidenceBytes(item.sizeBytes)})`} style={{ fontSize: 11.5 }}>
+                  <span style={{ maxWidth: 180, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name}</span>
+                  <span style={{ color: 'var(--muted)', fontFamily: 'var(--font-mono)', fontSize: 10.5 }}>{formatEvidenceBytes(item.sizeBytes)}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div
           className={`attach-dropzone ${dragOver ? 'drag-over' : ''}`}
