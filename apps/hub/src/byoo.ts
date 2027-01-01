@@ -513,6 +513,7 @@ export function buildCouncilCompletionContract(params: {
   const deliveryMap = council.seatEvidenceDelivery ?? {};
   const coverageBySeat: Record<string, SeatEvidenceCoverage> = {};
   const missingRequiredSet = new Set<string>();
+  let hasAnyMissingRequired = false;
   const allSeats = council.seats;
   for (const seat of allSeats) {
     const visibleRequired = (council.attachments ?? [])
@@ -521,6 +522,7 @@ export function buildCouncilCompletionContract(params: {
     const rec = deliveryMap[seat.seatId];
     const deliveredSet = new Set<string>([...(rec?.deliveredDirectly ?? []), ...(rec?.deliveredViaContactSheet ?? [])]);
     const missingRequired = visibleRequired.filter((id) => !rec || rec.manifestRevision !== fullManifest.evidenceRevision || !deliveredSet.has(id));
+    if (missingRequired.length > 0) hasAnyMissingRequired = true;
     for (const id of missingRequired) {
       if (includeChairDiagnostics || unrestrictedIds.has(id)) missingRequiredSet.add(id);
     }
@@ -530,9 +532,9 @@ export function buildCouncilCompletionContract(params: {
       : [
           ...council.contributions
             .filter((c) => c.seatId === seat.seatId && !c.stale && !c.sealed && c.briefRevision === council.briefRevision)
-            .map((c) => `${c.summary}\n${c.body}`),
+            .map((c) => `${c.summary}\n${c.body}\n${c.artifactHtml ?? ''}`),
           ...(seat.seatId === council.chairSeatId && latestDraft && latestDraft.briefRevision === council.briefRevision
-            ? [latestDraft.markdown]
+            ? [`${latestDraft.markdown}\n${latestDraft.artifactHtml ?? ''}`]
             : []),
         ].join('\n');
     const seatVisibleIds = new Set(
@@ -545,13 +547,14 @@ export function buildCouncilCompletionContract(params: {
           .filter((i) => seatVisibleIds.has(i.id) && (seatText.includes(i.id) || seatText.includes(i.filename) || seatText.includes(i.placeholder)))
           .map((i) => i.id)
       : [];
+    const visibleId = (id: string) => includeChairDiagnostics || unrestrictedIds.has(id);
     coverageBySeat[seat.seatId] = {
       manifestRevision: rec?.manifestRevision ?? null,
-      deliveredDirectly: rec?.deliveredDirectly ?? [],
-      deliveredViaContactSheet: rec?.deliveredViaContactSheet ?? [],
-      omitted: rec?.omitted ?? [],
-      citedIds,
-      missingRequired,
+      deliveredDirectly: (rec?.deliveredDirectly ?? []).filter(visibleId),
+      deliveredViaContactSheet: (rec?.deliveredViaContactSheet ?? []).filter(visibleId),
+      omitted: (rec?.omitted ?? []).filter(visibleId),
+      citedIds: citedIds.filter(visibleId),
+      missingRequired: missingRequired.filter(visibleId),
     };
   }
   const visibleTruncated = includeChairDiagnostics
@@ -566,7 +569,7 @@ export function buildCouncilCompletionContract(params: {
     requiredFiles: requiredItems.length,
     truncatedFiles: visibleTruncated,
     failedFiles: visibleFailed,
-    requiredEvidenceDeliveredToAll: requiredItems.length === 0 || (allSeats.length > 0 && missingRequiredSet.size === 0),
+    requiredEvidenceDeliveredToAll: fullManifest.requiredFiles === 0 || (allSeats.length > 0 && !hasAnyMissingRequired),
     missingRequiredEvidence: Array.from(missingRequiredSet),
     coverageBySeat: exposeCriticIdentities ? coverageBySeat : {},
   };

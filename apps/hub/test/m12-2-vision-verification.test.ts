@@ -130,7 +130,16 @@ describe('Milestone 12.2: Contact Sheets & Honest evidenceVerification', () => {
     const nonOwnerView = buildCouncilCompletionContract({
       council, warRoomBaseUrl: 'https://councilit.ai', capabilities: caps, includeChairDiagnostics: false,
     });
+    expect(nonOwnerView.evidenceVerification.requiredEvidenceDeliveredToAll).toBe(false);
     expect(nonOwnerView.evidenceVerification.missingRequiredEvidence).not.toContain('att_secret_restricted');
     expect(nonOwnerView.evidenceVerification.truncatedFiles).not.toContain('att_secret_restricted');
+
+    // Even when all unrestricted required items are delivered, a missing restricted required item prevents a false all-clear
+    council.evidenceRevision = 2;
+    const restrictedOnlyGap = buildCouncilCompletionContract({
+      council, warRoomBaseUrl: 'https://councilit.ai', capabilities: caps, includeChairDiagnostics: false,
+    });
+    expect(restrictedOnlyGap.evidenceVerification.requiredEvidenceDeliveredToAll).toBe(false);
+    expect(restrictedOnlyGap.evidenceVerification.missingRequiredEvidence).toEqual([]);
   });
 });
