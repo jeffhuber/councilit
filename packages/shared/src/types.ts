@@ -534,6 +534,15 @@ export interface Council {
   handoffTrace: HandoffTraceEntry[];
   attachments: CouncilAttachment[];
   evidenceRevision?: number;
+  seatEvidenceDelivery?: Record<
+    string,
+    {
+      manifestRevision: number;
+      deliveredDirectly: string[];
+      deliveredViaContactSheet: string[];
+      omitted: string[];
+    }
+  >;
   seatCursors: Record<string, number>;
   seatMetrics: Record<string, SeatRunMetrics>;
   evaluations: SeatEvaluation[];

@@ -1,4 +1,5 @@
 import {
+  buildEvidenceManifest,
   getAssuranceSummary,
   getOllamaModelFamily,
   HOSTED_DEFAULT_MODELS,
@@ -6,6 +7,7 @@ import {
   isContributionVendorVerified,
   normalizeVendor,
   ProtocolError,
+  resolveAttachmentTier,
   type AssuranceLevel,
   type Council,
   type CreateCouncilInput,
@@ -361,6 +363,26 @@ export interface CritiqueVerificationSummary {
   openBlockingFindings: number;
 }
 
+export interface SeatEvidenceCoverage {
+  manifestRevision: number | null;
+  deliveredDirectly: string[];
+  deliveredViaContactSheet: string[];
+  omitted: string[];
+  citedIds: string[];
+  missingRequired: string[];
+}
+
+export interface EvidenceVerificationSummary {
+  manifestRevision: number;
+  totalFiles: number;
+  requiredFiles: number;
+  truncatedFiles: string[];
+  failedFiles: string[];
+  requiredEvidenceDeliveredToAll: boolean;
+  missingRequiredEvidence: string[];
+  coverageBySeat: Record<string, SeatEvidenceCoverage>;
+}
+
 export interface CouncilCompletionContract {
   councilId: string;
   briefRevision: number;
@@ -379,6 +401,7 @@ export interface CouncilCompletionContract {
   openOwnerQuestionsCount: number;
   handoffCount: number;
   critiqueVerification: CritiqueVerificationSummary;
+  evidenceVerification: EvidenceVerificationSummary;
   terminal: boolean;
   recommendedNextAction: string;
   warRoomUrl: string;
@@ -481,6 +504,75 @@ export function buildCouncilCompletionContract(params: {
     resolvedBlockingFindings,
     openBlockingFindings: openBlockingFindingsCount,
   };
+  const fullManifest = buildEvidenceManifest(council);
+  const unrestrictedIds = new Set((council.attachments ?? []).filter((a) => !a.restrictedSeats).map((a) => a.id));
+  const visibleItems = includeChairDiagnostics
+    ? fullManifest.items
+    : fullManifest.items.filter((i) => unrestrictedIds.has(i.id));
+  const requiredItems = visibleItems.filter((i) => i.tier === 'required');
+  const deliveryMap = council.seatEvidenceDelivery ?? {};
+  const coverageBySeat: Record<string, SeatEvidenceCoverage> = {};
+  const missingRequiredSet = new Set<string>();
+  let hasAnyMissingRequired = false;
+  const allSeats = council.seats;
+  for (const seat of allSeats) {
+    const visibleRequired = (council.attachments ?? [])
+      .filter((a) => resolveAttachmentTier(a) === 'required' && (!a.restrictedSeats || a.restrictedSeats.includes(seat.seatId)))
+      .map((a) => a.id);
+    const rec = deliveryMap[seat.seatId];
+    const deliveredSet = new Set<string>([...(rec?.deliveredDirectly ?? []), ...(rec?.deliveredViaContactSheet ?? [])]);
+    const missingRequired = visibleRequired.filter((id) => !rec || rec.manifestRevision !== fullManifest.evidenceRevision || !deliveredSet.has(id));
+    if (missingRequired.length > 0) hasAnyMissingRequired = true;
+    for (const id of missingRequired) {
+      if (includeChairDiagnostics || unrestrictedIds.has(id)) missingRequiredSet.add(id);
+    }
+
+    const seatText = hasSealedRound
+      ? ''
+      : [
+          ...council.contributions
+            .filter((c) => c.seatId === seat.seatId && !c.stale && !c.sealed && c.briefRevision === council.briefRevision)
+            .map((c) => `${c.summary}\n${c.body}\n${c.artifactHtml ?? ''}`),
+          ...(seat.seatId === council.chairSeatId && latestDraft && latestDraft.briefRevision === council.briefRevision
+            ? [`${latestDraft.markdown}\n${latestDraft.artifactHtml ?? ''}`]
+            : []),
+        ].join('\n');
+    const seatVisibleIds = new Set(
+      (council.attachments ?? [])
+        .filter((a) => !a.restrictedSeats || a.restrictedSeats.includes(seat.seatId))
+        .map((a) => a.id),
+    );
+    const citedIds = seatText
+      ? fullManifest.items
+          .filter((i) => seatVisibleIds.has(i.id) && (seatText.includes(i.id) || seatText.includes(i.filename) || seatText.includes(i.placeholder)))
+          .map((i) => i.id)
+      : [];
+    const visibleId = (id: string) => includeChairDiagnostics || unrestrictedIds.has(id);
+    coverageBySeat[seat.seatId] = {
+      manifestRevision: rec?.manifestRevision ?? null,
+      deliveredDirectly: (rec?.deliveredDirectly ?? []).filter(visibleId),
+      deliveredViaContactSheet: (rec?.deliveredViaContactSheet ?? []).filter(visibleId),
+      omitted: (rec?.omitted ?? []).filter(visibleId),
+      citedIds: citedIds.filter(visibleId),
+      missingRequired: missingRequired.filter(visibleId),
+    };
+  }
+  const visibleTruncated = includeChairDiagnostics
+    ? fullManifest.truncatedFiles
+    : fullManifest.truncatedFiles.filter((id) => unrestrictedIds.has(id));
+  const visibleFailed = includeChairDiagnostics
+    ? fullManifest.failedFiles
+    : fullManifest.failedFiles.filter((id) => unrestrictedIds.has(id));
+  const evidenceVerification: EvidenceVerificationSummary = {
+    manifestRevision: fullManifest.evidenceRevision,
+    totalFiles: visibleItems.length,
+    requiredFiles: requiredItems.length,
+    truncatedFiles: visibleTruncated,
+    failedFiles: visibleFailed,
+    requiredEvidenceDeliveredToAll: fullManifest.requiredFiles === 0 || (allSeats.length > 0 && !hasAnyMissingRequired),
+    missingRequiredEvidence: Array.from(missingRequiredSet),
+    coverageBySeat: exposeCriticIdentities ? coverageBySeat : {},
+  };
   const openOwnerQuestionsCount = council.ownerQueue.filter((q) => q.status === 'open').length;
   const terminal = council.status === 'accepted' || council.status === 'killed';
   const recommendedNextAction =
@@ -518,6 +610,7 @@ export function buildCouncilCompletionContract(params: {
     openOwnerQuestionsCount,
     handoffCount: council.handoffs?.length ?? 0,
     critiqueVerification,
+    evidenceVerification,
     terminal,
     recommendedNextAction,
     warRoomUrl: `${origin}/?council=${encodeURIComponent(council.id)}`,
