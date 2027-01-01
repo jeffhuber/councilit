@@ -9,8 +9,8 @@ import {
 } from '@councilit/shared';
 import { stripJpegExif } from './attachments.js';
 
-const IMAGE_NORMALIZE_THRESHOLD_BYTES = 512 * 1024;
-const IMAGE_NORMALIZE_MAX_DIM_PX = 1600;
+const IMAGE_NORMALIZE_THRESHOLD_BYTES = Math.round(3.5 * 1024 * 1024);
+const IMAGE_NORMALIZE_MAX_DIM_PX = 3200;
 const IMAGE_NORMALIZE_MAX_PIXELS = 40_000_000;
 const IMAGE_NORMALIZE_TIMEOUT_MS = 10_000;
 const MAX_CONCURRENT_IMAGE_NORMALIZES = 4;

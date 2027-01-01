@@ -23,15 +23,17 @@ const DEPTHS = new Set<DeliberationDepth>(['quick', 'thorough']);
 const CATEGORIES = new Set<ProblemCategory>(['consumer', 'code_review', 'hardware', 'strategy', 'ui_design', 'general']);
 const EXPORT_FORMATS = new Set(['md', 'pdf', 'html'] as const);
 const WAIT_DONE = new Set<Council['status']>(['ready_to_accept', 'needs_evidence', 'needs_preference', 'degraded', 'accepted']);
-const MAX_CLI_ATTACHMENTS = 50;
-const MAX_CLI_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const MAX_CLI_ATTACHMENTS = 200;
+const MAX_CLI_ATTACHMENT_BYTES = 50 * 1024 * 1024;
 const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '__pycache__']);
 const EXT_TO_MIME: Record<string, AllowedAttachmentMime> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.pdf': 'application/pdf',
   '.html': 'text/html', '.htm': 'text/html', '.svg': 'image/svg+xml', '.css': 'text/css',
   '.txt': 'text/plain', '.md': 'text/markdown', '.markdown': 'text/markdown', '.diff': 'text/plain', '.patch': 'text/plain',
-  '.json': 'application/json', '.csv': 'text/plain', '.log': 'text/plain', '.yaml': 'text/plain', '.yml': 'text/plain',
-  '.ts': 'text/plain', '.tsx': 'text/plain', '.js': 'text/plain', '.mjs': 'text/plain', '.py': 'text/plain', '.sql': 'text/plain', '.sh': 'text/plain',
+  '.json': 'application/json', '.csv': 'text/csv', '.tsv': 'text/tab-separated-values', '.xml': 'application/xml', '.rtf': 'application/rtf',
+  '.log': 'text/plain', '.yaml': 'text/yaml', '.yml': 'text/yaml', '.toml': 'text/plain',
+  '.ts': 'text/plain', '.tsx': 'text/plain', '.js': 'text/plain', '.jsx': 'text/plain', '.mjs': 'text/plain', '.cjs': 'text/plain',
+  '.py': 'text/plain', '.go': 'text/plain', '.rs': 'text/plain', '.sql': 'text/plain', '.sh': 'text/plain',
 };
 const HELP = `Usage: councilit <command> [options]
   start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--attach <path>]... [--defer] [--web] [--paid] [--budget 10] [--wait] [--json]

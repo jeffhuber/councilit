@@ -29,11 +29,11 @@ function buildMinimalPng(): Buffer {
 }
 
 describe('Milestone 12.1a: Evidence Library Core, Dedup, Page-Marked PDFs & Manifest', () => {
-  it('raises limits to 50 files, 8 MB raw / 4 MB normalized images, and 32 MB total', () => {
-    expect(MAX_ATTACHMENTS_PER_COUNCIL).toBe(50);
-    expect(MAX_ATTACHMENT_BYTES).toBe(8 * 1024 * 1024);
+  it('raises limits to 200 files, 50 MB raw / 4 MB normalized images, and 250 MB total', () => {
+    expect(MAX_ATTACHMENTS_PER_COUNCIL).toBe(200);
+    expect(MAX_ATTACHMENT_BYTES).toBe(50 * 1024 * 1024);
     expect(MAX_NORMALIZED_ATTACHMENT_BYTES).toBe(4 * 1024 * 1024);
-    expect(MAX_COUNCIL_ATTACHMENTS_BYTES).toBe(32 * 1024 * 1024);
+    expect(MAX_COUNCIL_ATTACHMENTS_BYTES).toBe(250 * 1024 * 1024);
   });
 
   it('deduplicates identical SHA-256 attachments only when audience, tier, and sourceRef match', async () => {
@@ -112,7 +112,7 @@ describe('Milestone 12.1a: Evidence Library Core, Dedup, Page-Marked PDFs & Mani
   it('marks oversized URL evidence as truncated through prepareAttachmentUpload', async () => {
     const bigUrl = await fetchSafeUrlEvidence('https://example.com/manual', {
       lookupImpl: async () => ['93.184.216.34'],
-      fetchImpl: async () => new Response('A'.repeat(70_000), { status: 200, headers: { 'content-type': 'text/plain' } }),
+      fetchImpl: async () => new Response('A'.repeat(510_000), { status: 200, headers: { 'content-type': 'text/plain' } }),
     });
     const prepared = await prepareAttachmentUpload({
       rawInput: { filename: bigUrl.filename, mimeType: bigUrl.mimeType, contentBase64: bigUrl.contentBase64 },

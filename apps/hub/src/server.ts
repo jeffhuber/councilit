@@ -153,7 +153,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       });
     });
   app.use((req, res, next) => {
-    if (req.method === 'POST' && (/^\/api\/councils\/?$/.test(req.path) || /^\/api\/councils\/[^/]+\/evidence\/?$/.test(req.path) || /^\/mcp\/?$/.test(req.path) || /^\/api\/webhooks\/email\/inbound\/?$/.test(req.path) || /^\/api\/attachments\/(?:extract-video|transcribe-audio)\/?$/.test(req.path) || /^\/api\/integrations\/slack\/(commands|interactions)\/?$/.test(req.path))) { next(); return; }
+    if (req.method === 'POST' && (/^\/api\/councils\/?$/.test(req.path) || /^\/api\/councils\/[^/]+\/evidence(?:\/raw)?\/?$/.test(req.path) || /^\/mcp\/?$/.test(req.path) || /^\/api\/webhooks\/email\/inbound\/?$/.test(req.path) || /^\/api\/attachments\/(?:extract-video|transcribe-audio)\/?$/.test(req.path) || /^\/api\/integrations\/slack\/(commands|interactions)\/?$/.test(req.path))) { next(); return; }
     defaultJsonParser(req, res, next);
   });
   const defaultUrlencodedParser = express.urlencoded({ extended: false });

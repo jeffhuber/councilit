@@ -32,7 +32,7 @@ export interface StoredAttachmentFile {
 const VISION_SET = new Set<string>(VISION_IMAGE_MIMES);
 const TEXT_SET = new Set<string>(TEXT_ATTACHMENT_MIMES);
 const PNG_SAFE_CHUNKS = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'pHYs', 'bKGD', 'acTL', 'fcTL', 'fdAT']);
-export const MAX_EXTRACTED_TEXT_CHARS = 60_000;
+export const MAX_EXTRACTED_TEXT_CHARS = 500_000;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
 
 const MB = 1024 * 1024;

@@ -231,7 +231,8 @@ export interface EvidenceRouteDeps {
 }
 
 export function mountEvidenceRoutes(app: Express, deps: EvidenceRouteDeps): void {
-  const jsonParser = express.json({ limit: '18mb' });
+  const jsonParser = express.json({ limit: '72mb' });
+  const rawBinaryParser = express.raw({ limit: '52mb', type: () => true });
 
   app.get('/api/councils/:id/evidence', async (req: Request, res: Response) => {
     const warRoomUser = await deps.auth.authenticateWarRoom(req);
@@ -284,6 +285,61 @@ export function mountEvidenceRoutes(app: Express, deps: EvidenceRouteDeps): void
         res.status(422).json({
           error: 'sensitive_data_detected',
           message: 'Sensitive credentials or PII detected in uploaded evidence. Redact or resend with acknowledgmentHash.',
+          matches: result.matches,
+          acknowledgmentHash: result.acknowledgmentHash,
+        });
+        return;
+      }
+      deps.onCouncilMutated(result.council);
+      res.status(201).json({
+        evidenceRevision: result.manifest.evidenceRevision,
+        added: result.added,
+        deduplicated: result.deduplicated,
+        manifest: result.manifest,
+      });
+    } catch (err) {
+      const status = err instanceof ProtocolError
+        ? err.code === 'NOT_FOUND' ? 404 : err.code === 'FORBIDDEN_WORKSPACE' ? 403 : err.code === 'CONFLICT' ? 409 : 400
+        : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to upload evidence' });
+    }
+  });
+
+  app.post('/api/councils/:id/evidence/raw', async (req: Request, res: Response) => {
+    const user = await deps.requireWarRoomUser(req, res, true);
+    if (!user) return;
+    await new Promise<void>((resolve, reject) => rawBinaryParser(req, res, (err) => (err ? reject(err) : resolve()))).catch((err) => {
+      res.status(413).json({ error: err instanceof Error ? err.message : 'Payload too large' });
+    });
+    if (res.headersSent) return;
+    try {
+      const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (buf.length === 0) throw new ProtocolError('INVALID_ATTACHMENT', 'Binary upload body cannot be empty.');
+      const rawFn = String(req.header('x-filename') ?? 'attachment.bin');
+      let filename = rawFn;
+      try { filename = decodeURIComponent(rawFn); } catch { throw new ProtocolError('INVALID_ATTACHMENT', 'Invalid URL encoding in X-Filename header.'); }
+      const mimeType = String(req.header('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+      const rawTier = req.header('x-tier')?.trim();
+      const tier = rawTier === 'supporting' ? 'supporting' : rawTier === 'required' ? 'required' : undefined;
+      const rawSourceRef = req.header('x-source-ref')?.trim();
+      let sourceRef: unknown;
+      if (rawSourceRef) {
+        try { sourceRef = JSON.parse(rawSourceRef); } catch { throw new ProtocolError('INVALID_ATTACHMENT', 'Invalid X-Source-Ref JSON.'); }
+      }
+      const result = await addEvidenceBatchToCouncil({
+        deps: { store: deps.store, pdfExtractImpl: deps.pdfExtractImpl, pdfRenderPagesImpl: deps.pdfRenderPagesImpl },
+        councilId: String(req.params.id),
+        actorId: user.actorId,
+        rawAttachments: [{ filename, mimeType, contentBase64: buf.toString('base64'), ...(tier ? { tier } : {}), ...(sourceRef ? { sourceRef } : {}) }],
+        acknowledgmentHash: req.header('x-acknowledgment-hash')?.trim() || undefined,
+        authorize: (c) => {
+          if (!user.allowedWorkspaces.includes(c.workspaceId)) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'Forbidden workspace.');
+        },
+      });
+      if (result.kind === 'pii') {
+        res.status(422).json({
+          error: 'sensitive_data_detected',
+          message: 'Sensitive credentials or PII detected in uploaded evidence. Redact or resend with X-Acknowledgment-Hash.',
           matches: result.matches,
           acknowledgmentHash: result.acknowledgmentHash,
         });
