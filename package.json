@@ -17,7 +17,8 @@
     "dev:web": "npm run dev -w @councilit/web",
     "dev:runner": "npm run dev -w @councilit/runner",
     "cli": "tsx apps/hub/src/cli.ts",
-    "smoke:providers": "tsx scripts/smoke-providers.ts"
+    "smoke:providers": "tsx scripts/smoke-providers.ts",
+    "smoke:visual": "tsx scripts/visual-smoke.ts"
   },
   "devDependencies": {
     "tsx": "^4.19.3",
