@@ -2384,6 +2384,9 @@ export interface SeatVisibleView {
   councilId: string;
   title: string;
   category: Council['category'];
+  dataClass: Council['dataClass'];
+  deliberationDepth?: Council['deliberationDepth'];
+  enableWebGrounding: boolean;
   status: Council['status'];
   round: number;
   maxRounds: number;
@@ -2401,6 +2404,7 @@ export interface SeatVisibleView {
     sizeBytes: number;
     placeholder: string;
     trustLevel: 'untrusted_attachment_data';
+    allowRawPdf?: boolean;
   }>;
   yourActiveAssignment: Assignment | null;
   latestDraft: {
@@ -2533,6 +2537,7 @@ export function getVisibleViewForSeat(
       sizeBytes: att.sizeBytes,
       placeholder: hasRestrictedAttachments ? `attachment:${att.id}` : `{{attachment:${idx + 1}}}`,
       trustLevel: 'untrusted_attachment_data' as const,
+      ...(att.mimeType === 'application/pdf' ? { allowRawPdf: att.piiScreened === true } : {}),
     }));
 
   const minValidBriefRevision = getMinValidBriefRevision(council);
@@ -2556,6 +2561,9 @@ export function getVisibleViewForSeat(
     councilId: council.id,
     title: council.title,
     category: council.category,
+    dataClass: council.dataClass,
+    ...(council.deliberationDepth ? { deliberationDepth: council.deliberationDepth } : {}),
+    enableWebGrounding: Boolean(council.enableWebGrounding && council.dataClass !== 'confidential'),
     status: council.status,
     round: council.round,
     maxRounds: council.maxRounds,
