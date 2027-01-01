@@ -223,11 +223,18 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
       openRouterApiKey: 'sk-or-xai-secret-123456',
       models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
       grounding: true,
-      fetchImpl: async () => chatOk('{"ok":true,"summary":"RFC 9110"}'),
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url_citation: { url: '' } }] } }],
+            citations: ['not-a-url'],
+          }),
+          { status: 200 },
+        ),
     });
     expect(orGroundNoCitations.find((r) => r.provider === 'xai')).toMatchObject({
       ok: false,
-      detail: expect.stringMatching(/no web search citations/i),
+      detail: expect.stringMatching(/no valid web search citation URL/i),
     });
 
     const orGroundWithCitations = await runHostedProviderSmoke({
@@ -237,7 +244,7 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
-            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url: 'https://www.rfc-editor.org/rfc/rfc9110' }] } }],
+            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url_citation: { url: 'https://www.rfc-editor.org/rfc/rfc9110' } }] } }],
           }),
           { status: 200 },
         ),

@@ -155,15 +155,23 @@ async function probeGateway(
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: prompt }],
   }, secrets, timeoutMs)) as {
     citations?: unknown[];
-    choices?: Array<{ message?: { content?: string; annotations?: Array<{ type?: unknown; url?: unknown }> } }>;
+    choices?: Array<{ message?: { content?: string; annotations?: Array<{ type?: unknown; url?: unknown; url_citation?: { url?: unknown } }> } }>;
   };
   assertValidSmokeJson(json.choices?.[0]?.message?.content ?? '');
   if (useWeb) {
+    const isHttpUrl = (val: unknown): boolean => typeof val === 'string' && /^https?:\/\/\S+$/i.test(val.trim());
     const annotations = json.choices?.[0]?.message?.annotations;
     const hasCitation =
-      (Array.isArray(annotations) && annotations.some((a) => a && typeof a === 'object' && (a.type === 'url_citation' || typeof a.url === 'string'))) ||
-      (Array.isArray(json.citations) && json.citations.some((c) => typeof c === 'string' && c.trim().length > 0));
-    if (!hasCitation) throw new Error('OpenRouter grounding response contained no web search citations');
+      (Array.isArray(annotations) &&
+        annotations.some(
+          (a) =>
+            Boolean(a) &&
+            typeof a === 'object' &&
+            a.type === 'url_citation' &&
+            (isHttpUrl(a.url_citation?.url) || isHttpUrl(a.url)),
+        )) ||
+      (Array.isArray(json.citations) && json.citations.some((c) => isHttpUrl(c)));
+    if (!hasCitation) throw new Error('OpenRouter grounding response contained no valid web search citation URL');
   }
   return `HTTP 200 JSON ok (${gateway})`;
 }
