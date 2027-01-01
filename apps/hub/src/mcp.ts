@@ -373,8 +373,8 @@ const MCP_TOOLS = [
         includeDecisionMemory: { type: 'boolean', description: 'Opt-in deterministic recall of prior accepted decisions in this workspace/project attached as read-only decision-memory.txt evidence.' },
         attachments: {
           type: 'array',
-          maxItems: 50,
-          description: 'Optional multimodal evidence attachments (up to 50 files per council, max 8 MB/file, images <=4 MB, 32 MB council total; single MCP request <=18 MB): JPEG/PNG/WebP photos (EXIF stripped), PDFs (page-marked text + scanned-PDF vision fallback), HTML/SVG/MD/TXT/CSS/JSON. Optional tier ("required"|"supporting") and sourceRef.',
+          maxItems: 200,
+          description: 'Optional multimodal evidence attachments (up to 200 files/council, max 50 MB/file, 250 MB council total; single MCP request <=72 MB): JPEG/PNG/WebP photos (EXIF stripped, up to 3200px), native PDFs (stored & delivered natively without Hub rasterization caps; subject to upstream provider limits), HTML/SVG/MD/TXT/CSS/JSON/CSV/YAML/code. Optional tier ("required"|"supporting") and sourceRef.',
           items: {
             type: 'object',
             properties: {
@@ -556,7 +556,7 @@ const MCP_TOOLS = [
   {
     name: 'council_evidence',
     title: 'Manage Council Evidence Library',
-    description: 'Inspect, incrementally upload (up to 50 files/council, auto-normalized photos), read paginated text extracts, remove (while briefed), or launch a staged council.',
+    description: 'Inspect, incrementally upload (up to 200 files/council, 50 MB/file, 250 MB total, native PDFs & sharp photos), read paginated text extracts (up to 64k chars/chunk), remove (while briefed), or launch a staged council.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -565,7 +565,7 @@ const MCP_TOOLS = [
         attachments: {
           type: 'array',
           maxItems: 20,
-          description: 'Attachments to add when action="add" (JPEG/PNG/WebP auto-resized <=1600px + EXIF stripped, PDF, HTML/SVG/MD/TXT/CSS/JSON).',
+          description: 'Attachments to add when action="add" (JPEG/PNG/WebP auto-normalized <=3200px + EXIF stripped, native PDF, HTML/SVG/MD/TXT/CSS/JSON/CSV/YAML/code).',
           items: {
             type: 'object',
             properties: {
@@ -859,6 +859,8 @@ export function mountMcpEndpoint(
       hostedProviders: Record<ModelVendor, boolean>;
       hostedProviderSources: Record<ModelVendor, HostedProviderSource>;
       xaiConfigured?: boolean;
+      xaiAutoEnabled?: boolean;
+      xaiModel?: string;
     };
     onCouncilMutated: (council: Council) => void;
     onHostedCloudTrigger?: (council: Council) => void;
@@ -1166,7 +1168,7 @@ export function mountMcpEndpoint(
           ...new Set(ollamaModels.map((m) => getOllamaModelFamily(m)).filter(isConcreteOllamaFamily)),
         ];
         const runnerCliCount = [clis.claude, clis.agy, clis.codex].filter(Boolean).length;
-        const hostedCount = Object.values(cap.hostedProviders).filter(Boolean).length;
+        const hostedCount = Object.values(cap.hostedProviders).filter(Boolean).length + (cap.xaiAutoEnabled ? 1 : 0);
         const runnerCliReady = cap.runner.online && runnerCliCount >= 2;
         const offlineOllamaReady = cap.runner.online && clis.ollama && distinctOllamaFamilies.length >= 2;
         const hostedCloudReady = hostedCount >= 2;
@@ -1218,6 +1220,7 @@ export function mountMcpEndpoint(
           hostedCloud: {
             providers: cap.hostedProviders,
             sources: cap.hostedProviderSources,
+            ...(cap.xaiConfigured ? { xaiConfigured: true, xaiAutoEnabled: Boolean(cap.xaiAutoEnabled), xaiModel: cap.xaiModel ?? 'grok-4' } : {}),
             availableCount: hostedCount,
             requiresOptIn: true,
             defaultBudgetCapUsd: DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD,
@@ -1973,6 +1976,8 @@ export function mountMcpEndpoint(
           runner: cap.runner,
           hostedProviders: cap.hostedProviders,
           xaiConfigured: cap.xaiConfigured,
+          xaiAutoEnabled: cap.xaiAutoEnabled,
+          xaiModel: cap.xaiModel,
           hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(targetWorkspace)),
         };
         if (startIdempKey) {

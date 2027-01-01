@@ -9,7 +9,7 @@ import {
   resolveValidModelIdForVendor,
   XAI_CEILING_FLOOR,
 } from '@councilit/shared';
-import { assessChairReadiness } from '../src/byoo.js';
+import { assessChairReadiness, resolveAutonomousPanelAndChair } from '../src/byoo.js';
 import { HostedCloudSeatRunner } from '../src/cloud-seats.js';
 import { MemoryCouncilStore } from '../src/store.js';
 
@@ -215,5 +215,32 @@ describe('Milestone 12.5d-2: Flagship Thorough Defaults, Open Model Catalog & Na
     expect(orRes.ranChair).toBe(true);
     expect(orUrls.some((u) => u.includes('openrouter.ai/api/v1/chat/completions'))).toBe(true);
     expect(orModels).toContain('x-ai/grok-4');
+
+    // Auto-panel wiring: xaiAutoEnabled (direct XAI_API_KEY) adds grok-cloud as 4th hosted proposer
+    const planWithGrok = resolveAutonomousPanelAndChair({
+      panel: 'hosted_cloud',
+      allowPaidCloudSeats: true,
+      capabilities: {
+        runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+        hostedProviders: { anthropic: true, openai: true, google: true },
+        xaiConfigured: true,
+        xaiAutoEnabled: true,
+        xaiModel: 'grok-4',
+        hasDevinWebhook: false,
+      },
+    });
+    expect(planWithGrok.seats.filter((s) => s.role === 'proposer').map((s) => s.vendor)).toEqual(['anthropic', 'openai', 'google', 'xai']);
+    const planWithoutDirectXai = resolveAutonomousPanelAndChair({
+      panel: 'hosted_cloud',
+      allowPaidCloudSeats: true,
+      capabilities: {
+        runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
+        hostedProviders: { anthropic: true, openai: true, google: true },
+        xaiConfigured: true,
+        xaiAutoEnabled: false,
+        hasDevinWebhook: false,
+      },
+    });
+    expect(planWithoutDirectXai.seats.filter((s) => s.role === 'proposer').map((s) => s.vendor)).toEqual(['anthropic', 'openai', 'google']);
   });
 });

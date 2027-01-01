@@ -148,13 +148,17 @@ function validateCouncilId(id: string | undefined): string {
   return v;
 }
 
-function buildSeats(paid: boolean, hosted?: { anthropic?: boolean; openai?: boolean; google?: boolean }): { chairSeatId: string; seats: SeatConfig[] } {
+function buildSeats(
+  paid: boolean,
+  hosted?: { anthropic?: boolean; openai?: boolean; google?: boolean; xaiAutoEnabled?: boolean },
+): { chairSeatId: string; seats: SeatConfig[] } {
   if (!paid) {
     const rows: Array<[string, string, string, SeatConfig['role']]> = [['claude-chair', 'Claude Code (Chair)', 'anthropic', 'chair'], ['claude-code', 'Claude Code', 'anthropic', 'proposer'], ['codex', 'Codex CLI', 'openai', 'proposer'], ['antigravity', 'Antigravity CLI', 'google', 'proposer']];
     return { chairSeatId: 'claude-chair', seats: rows.map(([seatId, displayName, vendor, role]) => ({ seatId, displayName, vendor, modelId: 'vendor-managed', wakeMode: 'push_runner', role, leaseSeconds: 600 })) };
   }
   const all: Array<[string, string, 'anthropic' | 'openai' | 'google']> = [['cloud-claude', 'Claude', 'anthropic'], ['cloud-openai', 'OpenAI', 'openai'], ['cloud-gemini', 'Gemini', 'google']];
-  const enabled = all.filter(([, , v]) => !hosted || hosted[v] !== false);
+  const enabled: Array<[string, string, string]> = all.filter(([, , v]) => !hosted || hosted[v] !== false);
+  if (hosted?.xaiAutoEnabled) enabled.push(['cloud-grok', 'Grok (xAI)', 'xai']);
   if (enabled.length === 0) throw new Error('No hosted cloud API providers are configured on this Hub.');
   return {
     chairSeatId: 'hub-chair',
@@ -253,11 +257,14 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       const allowPaidCloudSeats = Boolean(v.paid);
       const budgetCapUsd = v.budget !== undefined ? Number(v.budget) : (allowPaidCloudSeats ? 10 : 0);
       if (!Number.isFinite(budgetCapUsd) || budgetCapUsd < 0 || (allowPaidCloudSeats && budgetCapUsd > 20)) { err('Invalid --budget (must be 0..20 for hosted cloud seats).'); return 1; }
-      let hostedProviders: { anthropic?: boolean; openai?: boolean; google?: boolean } | undefined;
+      let hostedProviders: { anthropic?: boolean; openai?: boolean; google?: boolean; xaiAutoEnabled?: boolean } | undefined;
       if (allowPaidCloudSeats) {
         const capRes = await apiRequest(fetchImpl, `${hubUrl}/api/capabilities?workspace=${encodeURIComponent(workspaceId)}`, token);
         if (capRes.ok && capRes.json?.hostedProviders && typeof capRes.json.hostedProviders === 'object') {
-          hostedProviders = capRes.json.hostedProviders as { anthropic?: boolean; openai?: boolean; google?: boolean };
+          hostedProviders = {
+            ...(capRes.json.hostedProviders as { anthropic?: boolean; openai?: boolean; google?: boolean }),
+            ...(capRes.json.xaiAutoEnabled === true ? { xaiAutoEnabled: true } : {}),
+          };
         }
       }
       const loaded = Array.isArray(v.attach) && v.attach.length > 0 ? await loadCliAttachments(v.attach.map(String)) : null;

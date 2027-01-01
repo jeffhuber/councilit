@@ -8,6 +8,9 @@ export interface CapabilitiesInfo {
   hostedProviders: { anthropic: boolean; openai: boolean; google: boolean };
   hostedProviderSources?: Record<'anthropic' | 'openai' | 'google', HostedProviderSource>;
   effectiveHostedModels?: { anthropic: string; openai: string; google: string };
+  xaiConfigured?: boolean;
+  xaiAutoEnabled?: boolean;
+  xaiModel?: string;
   maxHostedBudgetCapUsd?: number;
   runnerStatus?: {
     online: boolean;
@@ -120,6 +123,8 @@ export const STARTER_TEMPLATES: StarterTemplate[] = [
 export interface BuildSeatsOptions {
   hostedProviders?: CapabilitiesInfo['hostedProviders'];
   effectiveHostedModels?: CapabilitiesInfo['effectiveHostedModels'];
+  xaiAutoEnabled?: boolean;
+  xaiModel?: string;
   runnerChairChoice?: RunnerChairChoice;
   ollamaModels?: string[];
   ollamaChairModel?: string;
@@ -153,6 +158,9 @@ export function buildSeats(
     }
     if (!hostedProviders || hostedProviders.google) {
       seats.push({ seatId: 'cloud-gemini', displayName: 'Gemini', vendor: 'google', modelId: models.google, wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 300 });
+    }
+    if (options.xaiAutoEnabled) {
+      seats.push({ seatId: 'cloud-grok', displayName: 'Grok (xAI)', vendor: 'xai', modelId: options.xaiModel || 'grok-4', wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 300 });
     }
     return { chairSeatId: 'hub-chair', allowPaidCloudSeats: true, budgetCapUsd: 10, seats };
   }

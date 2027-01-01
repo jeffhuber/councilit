@@ -163,7 +163,7 @@ export function NewCouncilComposer({
   onCreate,
 }: Props) {
   const hostedCount = capabilities
-    ? Number(capabilities.hostedProviders.anthropic) + Number(capabilities.hostedProviders.openai) + Number(capabilities.hostedProviders.google)
+    ? Number(capabilities.hostedProviders.anthropic) + Number(capabilities.hostedProviders.openai) + Number(capabilities.hostedProviders.google) + Number(Boolean(capabilities.xaiAutoEnabled))
     : 0;
   const hostedAvailable = hostedCount > 0;
   const gatewayNote = getHostedGatewayNote(capabilities?.hostedProviderSources);
@@ -349,7 +349,7 @@ export function NewCouncilComposer({
     }
     const totalBytes = prev.reduce((s, a) => s + a.sizeBytes, 0) + items.reduce((s, a) => s + a.sizeBytes, 0);
     if (totalBytes > MAX_COUNCIL_ATTACHMENTS_BYTES) {
-      return 'Total attachments cannot exceed the 32 MB council limit.';
+      return `Total attachments cannot exceed the ${Math.round(MAX_COUNCIL_ATTACHMENTS_BYTES / (1024 * 1024))} MB council limit.`;
     }
     const next = [...prev, ...items];
     attachmentsRef.current = next;
@@ -405,7 +405,7 @@ export function NewCouncilComposer({
       for (const vf of videoFiles) {
         const videoMime = inferVideoMime(vf);
         if (!videoMime) throw new Error(`Unsupported video format '${vf.name}'. Use MP4, WebM, or MOV.`);
-        if (vf.size > MAX_VIDEO_UPLOAD_BYTES) throw new Error(`'${vf.name}' exceeds the 25 MB video upload limit.`);
+        if (vf.size > MAX_VIDEO_UPLOAD_BYTES) throw new Error(`'${vf.name}' exceeds the ${Math.round(MAX_VIDEO_UPLOAD_BYTES / (1024 * 1024))} MB video upload limit.`);
         const maxFrames = Math.min(4, MAX_ATTACHMENTS_PER_COUNCIL - 1 - attachmentsRef.current.length);
         if (maxFrames < 1) throw new Error(`Not enough attachment slots left for video keyframes (need at least 2 of ${MAX_ATTACHMENTS_PER_COUNCIL}).`);
         extractingVideoRef.current = true;
@@ -563,6 +563,8 @@ export function NewCouncilComposer({
       const cfg = buildSeats(effectivePreset, {
         hostedProviders: capabilities?.hostedProviders,
         effectiveHostedModels: capabilities?.effectiveHostedModels,
+        xaiAutoEnabled: capabilities?.xaiAutoEnabled,
+        xaiModel: capabilities?.xaiModel,
         runnerChairChoice,
         ollamaModels: effectiveOllamaModels,
         ollamaChairModel: effectivePreset === 'offline_ollama' ? effectiveOfflineChairModel : effectiveRunnerOllamaChairModel,
@@ -781,7 +783,7 @@ export function NewCouncilComposer({
             </div>
             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
               {powerUserMode
-                ? `~60s · ${effectivePreset === 'hosted_cloud' ? '~$0.12' : effectivePreset === 'offline_ollama' ? '$0 local' : '$0'} · Adds R2 peer critique → Draft v2`
+                ? `~90s · ${effectivePreset === 'hosted_cloud' ? '~$0.40–$1.50 flagship' : effectivePreset === 'offline_ollama' ? '$0 local' : '$0'} · Adds R2 peer critique → Draft v2`
                 : 'Adds a second round where models challenge each other’s blind spots'}
             </div>
           </button>
