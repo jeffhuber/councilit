@@ -7,20 +7,11 @@ import { DEFAULT_RUNNER_CONFIG_DIR, getRunnerConfigPath, loadPairedRunnerConfig,
 export type RunnerDoctorStatus = 'pass' | 'warn' | 'fail';
 
 export interface RunnerDoctorCheck {
-  id: string;
-  label: string;
-  status: RunnerDoctorStatus;
-  summary: string;
-  detail?: string;
+  id: string; label: string; status: RunnerDoctorStatus; summary: string; detail?: string;
 }
 
 export interface RunnerDoctorReport {
-  ok: boolean;
-  exitCode: 0 | 1;
-  runnerVersion: string;
-  workspaceId: string;
-  hubHttpUrl: string;
-  checks: RunnerDoctorCheck[];
+  ok: boolean; exitCode: 0 | 1; runnerVersion: string; workspaceId: string; hubHttpUrl: string; checks: RunnerDoctorCheck[];
 }
 
 export interface RunnerDoctorDeps {
@@ -57,6 +48,14 @@ const toEnvSegment = (value: string): string => value.trim().replace(/[^a-zA-Z0-
 const deriveHubHttpFromWs = (wsUrl: string): string =>
   wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/ws\/runner\/?$/i, '');
 
+function deriveHubWsFromHttp(httpUrl: string): string {
+  try {
+    const u = new URL(httpUrl);
+    const proto = u.protocol === 'https:' ? 'wss:' : u.protocol === 'http:' ? 'ws:' : '';
+    return proto ? `${proto}//${u.host}${u.pathname.replace(/\/+$/, '')}/ws/runner` : '';
+  } catch { return ''; }
+}
+
 function resolveDoctorConfigPath(workspaceId: string | undefined, env: NodeJS.ProcessEnv, override?: string): string {
   if (override?.trim()) return override.trim();
   if (env.COUNCIL_RUNNER_CONFIG_FILE?.trim()) return env.COUNCIL_RUNNER_CONFIG_FILE.trim();
@@ -89,26 +88,20 @@ async function readBoundedText(res: Response, maxBytes: number): Promise<string>
 }
 
 function parseDoctorArgs(argv: string[]): { json: boolean; workspace?: string; hub?: string; config?: string } {
-  let json = false;
-  let workspace: string | undefined;
-  let hub: string | undefined;
-  let config: string | undefined;
+  let json = false, workspace: string | undefined, hub: string | undefined, config: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]!;
-    const readVal = (flag: string) => (arg === flag ? argv[++i] : arg.slice(flag.length + 1));
+    const arg = argv[i]!, readVal = (flag: string) => (arg === flag ? argv[++i] : arg.slice(flag.length + 1));
     if (arg === '--json') json = true;
     else if (arg === '--workspace' || arg.startsWith('--workspace=')) {
       const val = readVal('--workspace')?.trim().toLowerCase() ?? '';
       if (!val || !WORKSPACE_SLUG_RE.test(val)) throw new Error('--workspace requires a valid workspace slug.');
       workspace = val;
     } else if (arg === '--hub' || arg.startsWith('--hub=')) {
-      const val = readVal('--hub')?.trim() ?? '';
-      if (!val) throw new Error('--hub requires a URL.');
-      hub = val;
+      hub = readVal('--hub')?.trim() ?? '';
+      if (!hub) throw new Error('--hub requires a URL.');
     } else if (arg === '--config' || arg.startsWith('--config=')) {
-      const val = readVal('--config')?.trim() ?? '';
-      if (!val) throw new Error('--config requires a file path.');
-      config = val;
+      config = readVal('--config')?.trim() ?? '';
+      if (!config) throw new Error('--config requires a file path.');
     } else throw new Error(`Unknown option: ${arg}`);
   }
   return { json, workspace, hub, config };
@@ -118,26 +111,30 @@ async function checkHubHealth(
   parsedHubUrl: URL | null,
   sanitizedHubHttpUrl: string,
   rawHubWs: string,
-  hasHubFlagOverride: boolean,
   runnerVersion: string,
   fetchImpl: typeof fetch,
 ): Promise<RunnerDoctorCheck> {
   const make = (status: RunnerDoctorStatus, summary: string, detail?: string): RunnerDoctorCheck =>
     ({ id: 'hub_health', label: 'Hub reachability', status, summary, ...(detail ? { detail } : {}) });
-  let parsedWsUrl: URL | null = null;
-  try { parsedWsUrl = rawHubWs ? new URL(rawHubWs) : null; } catch { parsedWsUrl = null; }
-  if (!parsedWsUrl) return make('fail', 'Invalid Hub WebSocket URL (COUNCIL_HUB_WS_URL / paired hubWsUrl).');
-  if (parsedWsUrl.username || parsedWsUrl.password) return make('fail', 'Hub WebSocket URL must not contain embedded credentials.');
-  if (parsedWsUrl.protocol !== 'wss:' && !(parsedWsUrl.protocol === 'ws:' && isLoopbackHost(parsedWsUrl.hostname))) {
-    return make('fail', `Refusing insecure or non-WebSocket Hub WS URL '${parsedWsUrl.protocol}//${parsedWsUrl.host}' (use wss:// or loopback ws://).`);
-  }
   if (!parsedHubUrl) return make('fail', 'Invalid Hub HTTP URL.');
-  if (parsedHubUrl.username || parsedHubUrl.password) return make('fail', 'Hub HTTP URL must not contain embedded credentials.');
+  if (parsedHubUrl.username || parsedHubUrl.password || parsedHubUrl.search || parsedHubUrl.hash) {
+    return make('fail', 'Hub HTTP URL must not contain credentials, query strings, or fragments.');
+  }
   if (parsedHubUrl.protocol !== 'https:' && !(parsedHubUrl.protocol === 'http:' && isLoopbackHost(parsedHubUrl.hostname))) {
     return make('fail', `Refusing plaintext http:// Hub URL for non-loopback host '${parsedHubUrl.hostname}' (use https://).`);
   }
-  if (!hasHubFlagOverride && parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase()) {
-    return make('fail', `Hub WS host '${parsedWsUrl.host}' does not match Hub HTTP host '${parsedHubUrl.host}'.`);
+  let parsedWsUrl: URL | null = null;
+  try { parsedWsUrl = rawHubWs ? new URL(rawHubWs) : null; } catch { parsedWsUrl = null; }
+  if (!parsedWsUrl) return make('fail', 'Invalid Hub WebSocket URL (COUNCIL_HUB_WS_URL / paired hubWsUrl).');
+  if (parsedWsUrl.username || parsedWsUrl.password || parsedWsUrl.search || parsedWsUrl.hash) {
+    return make('fail', 'Hub WebSocket URL must not contain credentials, query strings, or fragments.');
+  }
+  const wsSecureOk = parsedWsUrl.protocol === 'wss:' ||
+    (parsedWsUrl.protocol === 'ws:' && parsedHubUrl.protocol === 'http:' && isLoopbackHost(parsedWsUrl.hostname));
+  if (!wsSecureOk) return make('fail', `Refusing insecure or non-WebSocket Hub WS URL '${parsedWsUrl.protocol}//${parsedWsUrl.host}' (use wss:// or loopback ws://).`);
+  const expectedWsPath = `${parsedHubUrl.pathname.replace(/\/+$/, '')}/ws/runner`;
+  if (parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase() || parsedWsUrl.pathname.replace(/\/+$/, '') !== expectedWsPath) {
+    return make('fail', `Invalid Hub WS endpoint '${parsedWsUrl.host}${parsedWsUrl.pathname}' (expected '${parsedHubUrl.host}${expectedWsPath}').`);
   }
   try {
     const res = await fetchImpl(`${sanitizedHubHttpUrl}/health`, {
@@ -212,21 +209,15 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   const insecureMode = fileMode !== null && (fileMode & 0o077) !== 0;
   const envSecretDefined = env.COUNCIL_RUNNER_SECRET !== undefined;
   const hasEnvSecret = Boolean(env.COUNCIL_RUNNER_SECRET?.trim());
-  const hasEmptyEnvSecret = envSecretDefined && !hasEnvSecret;
-  // Mirror apps/runner/src/index.ts: any defined COUNCIL_RUNNER_SECRET disables paired-config fallback.
   const activePaired = envSecretDefined ? null : pairedConfig;
   const workspaceId = requestedWorkspace || activePaired?.workspaceId?.trim().toLowerCase() || 'personal';
 
   const rawHubWs =
-    env.COUNCIL_HUB_WS_URL !== undefined
-      ? env.COUNCIL_HUB_WS_URL.trim()
-      : activePaired?.hubWsUrl ?? 'ws://localhost:8787/ws/runner';
+    env.COUNCIL_HUB_WS_URL !== undefined ? env.COUNCIL_HUB_WS_URL.trim()
+      : activePaired?.hubWsUrl ?? (args.hub ? deriveHubWsFromHttp(args.hub) : 'ws://localhost:8787/ws/runner');
   const rawHubHttp =
-    args.hub ||
-    (env.COUNCIL_HUB_HTTP_URL !== undefined
-      ? env.COUNCIL_HUB_HTTP_URL.trim()
-      : env.COUNCIL_HUB_WS_URL !== undefined
-        ? (env.COUNCIL_HUB_WS_URL.trim() ? deriveHubHttpFromWs(env.COUNCIL_HUB_WS_URL.trim()) : '')
+    args.hub || (env.COUNCIL_HUB_HTTP_URL !== undefined ? env.COUNCIL_HUB_HTTP_URL.trim()
+      : env.COUNCIL_HUB_WS_URL !== undefined ? (env.COUNCIL_HUB_WS_URL.trim() ? deriveHubHttpFromWs(env.COUNCIL_HUB_WS_URL.trim()) : '')
         : activePaired?.hubHttpUrl || (activePaired?.hubWsUrl ? deriveHubHttpFromWs(activePaired.hubWsUrl) : '') || 'http://localhost:8787');
 
   let parsedHubUrl: URL | null = null;
@@ -245,21 +236,17 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
     (args.hub && (!hubArgOrigin || hubArgOrigin !== pairedHttpOrigin))
   ));
 
-  if (hasEmptyEnvSecret) {
+  if (envSecretDefined && !hasEnvSecret) {
     add('credentials', 'Runner credentials', 'fail',
       'COUNCIL_RUNNER_SECRET is set in environment but empty/whitespace (runner will send an empty Bearer token).',
       'Unset COUNCIL_RUNNER_SECRET to use paired config, or set it to a non-empty secret.');
   } else if (!hasEnvSecret && !pairedConfig) {
     add('credentials', 'Runner credentials', 'fail',
-      configExists
-        ? `Paired config at ${configPath} is invalid or unreadable, and COUNCIL_RUNNER_SECRET is unset.`
-        : `No runner credentials found (COUNCIL_RUNNER_SECRET unset and ${configPath} not found).`,
+      configExists ? `Paired config at ${configPath} is invalid or unreadable, and COUNCIL_RUNNER_SECRET is unset.` : `No runner credentials found (COUNCIL_RUNNER_SECRET unset and ${configPath} not found).`,
       `Run 'councilit-runner pair <6-digit-code> --hub <url>' or set COUNCIL_RUNNER_SECRET.${insecureMode && octalMode ? ` Also fix insecure file mode (${octalMode}) with chmod 600.` : ''}`);
   } else if (wsMismatch || originMismatch) {
     add('credentials', 'Runner credentials', 'fail',
-      `Paired config (workspace=${pairedConfig!.workspaceId}, hubWsOrigin=${pairedWsOrigin ?? 'invalid'}) will be discarded/rejected for target ${
-        wsMismatch ? `workspace=${requestedWorkspace}` : `hub=${hubArgOrigin ?? envHttpOrigin ?? envWsOrigin ?? '<invalid-url>'}`
-      }.`,
+      `Paired config (workspace=${pairedConfig!.workspaceId}, hubWsOrigin=${pairedWsOrigin ?? 'invalid'}) will be discarded/rejected for target ${wsMismatch ? `workspace=${requestedWorkspace}` : `hub=${hubArgOrigin ?? envHttpOrigin ?? envWsOrigin ?? '<invalid-url>'}`}.`,
       `Unset conflicting COUNCIL_HUB_* overrides or re-pair for this target.${insecureMode && octalMode ? ` Also fix insecure file mode (${octalMode}) with chmod 600.` : ''}`);
   } else if (insecureMode && octalMode) {
     add('credentials', 'Runner credentials', 'warn',
@@ -272,16 +259,14 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   } else {
     const isDevDefaultRemote = env.COUNCIL_RUNNER_SECRET?.trim() === 'dev-runner-secret' && parsedHubUrl !== null && !isLoopbackHost(parsedHubUrl.hostname);
     add('credentials', 'Runner credentials', isDevDefaultRemote ? 'warn' : 'pass',
-      isDevDefaultRemote
-        ? `COUNCIL_RUNNER_SECRET uses default dev secret against non-loopback Hub (workspace=${workspaceId}).`
-        : `COUNCIL_RUNNER_SECRET configured via environment (workspace=${workspaceId}).`);
+      isDevDefaultRemote ? `COUNCIL_RUNNER_SECRET uses default dev secret against non-loopback Hub (workspace=${workspaceId}).` : `COUNCIL_RUNNER_SECRET configured via environment (workspace=${workspaceId}).`);
   }
 
   // 3. Hub WS validation + HTTP reachability & version drift
-  checks.push(await checkHubHealth(parsedHubUrl, sanitizedHubHttpUrl, rawHubWs, Boolean(args.hub), runnerVersion, fetchImpl));
+  checks.push(await checkHubHealth(parsedHubUrl, sanitizedHubHttpUrl, rawHubWs, runnerVersion, fetchImpl));
 
   // 4 & 5. Loopback Ollama validation + local CLI & Ollama probe
-  const rawOllamaHost = env.COUNCIL_OLLAMA_HOST?.trim() || 'http://127.0.0.1:11434';
+  const rawOllamaHost = env.COUNCIL_OLLAMA_HOST !== undefined ? env.COUNCIL_OLLAMA_HOST.trim() : 'http://127.0.0.1:11434';
   let ollamaOrigin: string | null = null;
   let ollamaHostError: string | null = null;
   try {
@@ -292,12 +277,18 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
     ollamaHostError = parsesAsUrl && err instanceof Error ? err.message : 'Invalid COUNCIL_OLLAMA_HOST URL format.';
   }
 
-  const probed = ollamaOrigin
-    ? await (deps?.probeCapabilities ?? probeLocalCapabilities)({
+  let probed: { claude: boolean; agy: boolean; codex: boolean; ollama: boolean; ollamaModels: string[] } | null = null;
+  let probeError: string | null = null;
+  if (ollamaOrigin) {
+    try {
+      probed = await (deps?.probeCapabilities ?? probeLocalCapabilities)({
         pathEnv: env.PATH ?? '', ollamaHost: ollamaOrigin,
         ...(deps?.fetchOllamaTags ? { fetchTagsImpl: deps.fetchOllamaTags } : {}),
-      })
-    : null;
+      });
+    } catch (err) {
+      probeError = err instanceof Error ? err.message : 'probe failed';
+    }
+  }
 
   const useExplicitExec = Boolean(deps?.isExecutable) || probed === null;
   const clis: Array<[string, boolean]> = [
@@ -318,8 +309,8 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
     add('local_clis', 'Local CLI binaries', 'warn', 'No local CLI binaries (claude, agy, codex) or reachable Ollama runtime found.', 'Install claude, agy, or codex on PATH or start local Ollama on 127.0.0.1:11434.');
   }
 
-  if (ollamaHostError) {
-    add('ollama', 'Loopback Ollama', 'fail', ollamaHostError);
+  if (ollamaHostError || probeError) {
+    add('ollama', 'Loopback Ollama', 'fail', ollamaHostError ?? `Ollama probe error: ${probeError}`);
   } else if (ollamaOk) {
     const families = [...new Set(ollamaModels.map((m) => m.split(':')[0]!).filter(Boolean))];
     add('ollama', 'Loopback Ollama', ollamaModels.length > 0 ? 'pass' : 'warn',
@@ -328,9 +319,8 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
         : `Reachable at ${ollamaOrigin}, but 0 local models are installed.`,
       families.length > 0 ? `families=${families.slice(0, 8).join(', ')}` : undefined);
   } else {
-    const explicitOllama = Boolean(env.COUNCIL_OLLAMA_HOST?.trim());
-    add('ollama', 'Loopback Ollama', explicitOllama ? 'warn' : 'pass',
-      explicitOllama ? `Loopback host valid (${ollamaOrigin}), but Ollama is not reachable.` : `Loopback host valid (${ollamaOrigin}); Ollama daemon not running (optional).`);
+    add('ollama', 'Loopback Ollama', 'warn',
+      `Loopback host valid (${ollamaOrigin}), but Ollama did not return a valid /api/tags response (daemon stopped or unhealthy; optional if using CLIs).`);
   }
 
   // 6. Non-personal workspace isolation check (matches buildChildEnv per-CLI fail-closed rules)

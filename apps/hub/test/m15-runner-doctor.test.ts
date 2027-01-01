@@ -95,12 +95,18 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     expect(rEmptySecret.exitCode).toBe(1);
     expect(rEmptySecret.checks.find((c) => c.id === 'credentials')?.status).toBe('fail');
 
-    // Invalid or plaintext non-loopback COUNCIL_HUB_WS_URL fails even when COUNCIL_HUB_HTTP_URL is valid
+    // Invalid, wrong-path, or plaintext non-loopback COUNCIL_HUB_WS_URL fails even when COUNCIL_HUB_HTTP_URL is valid
     const rBadWs = await runRunnerDoctor([], makeDeps({
-      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'ws://mcp.councilit.ai/ws/runner' },
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/wrong' },
     }).deps);
     expect(rBadWs.exitCode).toBe(1);
     expect(rBadWs.checks.find((c) => c.id === 'hub_health')?.status).toBe('fail');
+
+    // Empty COUNCIL_OLLAMA_HOST fails closed; unreachable/malformed Ollama warns instead of false pass
+    const rEmptyOllama = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: '' }, isExecutable: () => true }).deps);
+    expect(rEmptyOllama.checks.find((c) => c.id === 'ollama')?.status).toBe('fail');
+    const rUnhealthyOllama = await runRunnerDoctor([], makeDeps({ probeCapabilities: async () => ({ claude: true, agy: false, codex: false, ollama: false, ollamaModels: [] }) }).deps);
+    expect(rUnhealthyOllama.checks.find((c) => c.id === 'ollama')?.status).toBe('warn');
   });
 
   it('fails when COUNCIL_OLLAMA_HOST is non-loopback without probing it', async () => {
