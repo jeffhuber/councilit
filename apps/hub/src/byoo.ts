@@ -7,6 +7,7 @@ import {
   HOSTED_DEFAULT_XAI_MODEL,
   isConcreteOllamaFamily,
   isContributionVendorVerified,
+  isParticipantSeat,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
   ProtocolError,
@@ -651,7 +652,7 @@ export function buildCouncilCompletionContract(params: {
   const targetCritiques = latestCritiqueDraftHash
     ? revCritiques.filter((a) => a.draftHash === latestCritiqueDraftHash)
     : [];
-  const nonChairSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  const nonChairSeats = council.seats.filter((s) => isParticipantSeat(council, s));
   const requiredCriticSeats = critiqueRequired
     ? nonChairSeats
     : nonChairSeats.filter((s) => targetCritiques.some((a) => a.seatId === s.seatId));
@@ -814,7 +815,7 @@ export function buildCouncilCompletionContract(params: {
         .filter((a) => a.phase === 'round1_blind' && a.briefRevision === council.briefRevision)
         .map((a) => a.seatId),
     );
-    const proposerSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId && (r1AssignedSet.size === 0 || r1AssignedSet.has(s.seatId)));
+    const proposerSeats = council.seats.filter((s) => isParticipantSeat(council, s) && (r1AssignedSet.size === 0 || r1AssignedSet.has(s.seatId)));
     const seatsStatus: ProposerSeatStatus[] = proposerSeats.map((seat) => {
       const proposal = council.contributions.find(
         (c) => c.seatId === seat.seatId && c.kind === 'proposal' && !c.stale && c.provenance !== 'relayed_by_orchestrator' && c.briefRevision === council.briefRevision,

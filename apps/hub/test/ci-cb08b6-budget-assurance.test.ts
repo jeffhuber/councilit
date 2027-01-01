@@ -5,6 +5,7 @@ import {
   createCouncil,
   getAssuranceSummary,
   proposeDraft,
+  recoverChairAssignment,
   submitContribution,
 } from '@councilit/shared';
 import { buildCouncilCompletionContract, type WorkspaceRuntimeCapabilities } from '../src/byoo.js';
@@ -150,6 +151,60 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
       includeChairDiagnostics: true,
     });
     expect(belowContract.quorumMet).toBe(false);
+  });
+
+  it('excludes former Chairs retained for draft history from requiredCritics and assurance checks (including legacy role=proposer)', () => {
+    const c = makeFourVendorThoroughCouncil();
+    const chairAsgn = c.assignments.find((a) => a.seatId === 'hub-chair' && a.status === 'active')!;
+    const v1 = proposeDraft(c, {
+      chairSeatId: 'hub-chair', assignmentId: chairAsgn.id, expectedBriefRevision: 1,
+      markdown: '## Draft v1', whatCouldChange: 'Bids.', versionNote: 'v1', openCritiqueRound: true, chairVendorVerified: true,
+    });
+    for (const sid of ['claude-cloud', 'openai-cloud', 'gemini-cloud', 'grok-cloud']) {
+      const a = c.assignments.find((x) => x.seatId === sid && x.phase === 'critiquing')!;
+      submitContribution(c, {
+        seatId: sid, assignmentId: a.id, expectedBriefRevision: 1, expectedDraftHash: v1.draftHash,
+        kind: sid === 'openai-cloud' ? 'critique' : 'sign_off',
+        summary: `${sid} review`, body: 'Details.',
+        ...(sid === 'openai-cloud' ? { findings: [{ severity: 'P1', summary: 'Drainage', evidence: 'Photo', proposedFix: 'Add check', citedUrls: [] }] } : {}),
+        vendorVerified: true,
+      });
+    }
+    expect(c.status).toBe('revising');
+    // Reassign Chair to claude-chair (preserving hub-chair for Draft v1 attribution)
+    const rec = recoverChairAssignment(c, {
+      action: 'reassign_chair',
+      expectedBriefRevision: 1,
+      newChairSeat: { seatId: 'claude-chair', displayName: 'Claude Code (Chair)', vendor: 'anthropic', vendorVerified: true, modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 900 },
+    });
+    expect(c.seats.find((s) => s.seatId === 'hub-chair')?.role).toBe('chair');
+    proposeDraft(c, {
+      chairSeatId: 'claude-chair', assignmentId: rec.assignmentId, expectedBriefRevision: 1, expectedDraftHash: v1.draftHash,
+      markdown: '## Draft v2', whatCouldChange: 'Bids.', versionNote: 'v2',
+      dispositions: [{ findingId: c.findings[0].id, decision: 'accepted', reason: 'Added drainage check.' }],
+      openCritiqueRound: false, chairVendorVerified: true,
+    });
+    expect(c.status).toBe('ready_to_accept');
+    const afterReassign = buildCouncilCompletionContract({ council: c, warRoomBaseUrl: 'https://councilit.ai', capabilities: HOSTED_CAPS, includeChairDiagnostics: true });
+    expect(afterReassign.critiqueVerification.requiredCount).toBe(4);
+    expect(afterReassign.critiqueVerification.missingCritics).toEqual([]);
+    expect(afterReassign.critiqueVerification.allParticipatingVendorsCritiqued).toBe(true);
+    expect(afterReassign.assuranceLevel).toBe('verified_council');
+
+    // Legacy persisted councils where former Chair had role='proposer' also stay clean
+    const legacy = structuredClone(c);
+    legacy.seats.find((s) => s.seatId === 'hub-chair')!.role = 'proposer';
+    const afterLegacy = buildCouncilCompletionContract({ council: legacy, warRoomBaseUrl: 'https://councilit.ai', capabilities: HOSTED_CAPS, includeChairDiagnostics: true });
+    expect(afterLegacy.critiqueVerification.requiredCount).toBe(4);
+    expect(afterLegacy.critiqueVerification.missingCritics).toEqual([]);
+    expect(afterLegacy.assuranceLevel).toBe('verified_council');
+
+    // A non-current seat merely labeled role='chair' with no chair-only history must NOT bypass critique
+    const spoofed = structuredClone(c);
+    spoofed.seats.push({ seatId: 'extra-chair-labeled', displayName: 'Extra', vendor: 'openai', vendorVerified: true, modelId: 'gpt-4.1', wakeMode: 'manual', role: 'chair', leaseSeconds: 600 });
+    const afterSpoof = buildCouncilCompletionContract({ council: spoofed, warRoomBaseUrl: 'https://councilit.ai', capabilities: HOSTED_CAPS, includeChairDiagnostics: true });
+    expect(afterSpoof.critiqueVerification.missingCritics).toEqual(['extra-chair-labeled']);
+    expect(afterSpoof.assuranceLevel).toBe('advisory_insufficient_quorum');
   });
 
   it('diagnoses BUDGET_EXCEEDED with exact shortfall over ASSIGNMENT_EXPIRED and hides spend details from non-owners', () => {
