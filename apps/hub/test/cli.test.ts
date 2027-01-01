@@ -137,7 +137,7 @@ describe('CLI Front-Door (councilit)', () => {
 
     const badExt = await execCli(['start', 'Review this binary.', '--attach', badExtPath]);
     expect(badExt.code).toBe(1);
-    expect(badExt.stderr).toContain('Unsupported --attach file extension');
+    expect(badExt.stderr).toContain('Unsupported file extension');
 
     const secretBlocked = await execCli(['start', 'Review this attached config file.', '--attach', secretPath]);
     expect(secretBlocked.code).toBe(2);
@@ -163,5 +163,24 @@ describe('CLI Front-Door (councilit)', () => {
     expect(parsed.status).toBe('ready_to_accept');
     expect(parsed.warRoomUrl).toContain(parsed.councilId);
     expect(parsed.executiveMarkdown).toContain('Ship PR 42.');
+  });
+
+  it('supports start --defer and attach <councilId> <dir> --launch with folder walking', async () => {
+    await startLocalHub();
+    tempDir = await mkdtemp(path.join(tmpdir(), 'councilit-cli-folder-'));
+    await writeFile(path.join(tempDir, 'spec.md'), '# Gate spec\nIP65 rating.\n', 'utf8');
+    await writeFile(path.join(tempDir, 'bid.txt'), 'Quote: $7,200\n', 'utf8');
+    await writeFile(path.join(tempDir, '.DS_Store'), 'junk', 'utf8');
+    await writeFile(path.join(tempDir, 'ignore.exe'), 'MZ', 'utf8');
+
+    const started = await execCli(['start', 'Choose front gate operator from folder.', '--title', 'Gate Folder', '--defer', '--json']);
+    expect(started.code).toBe(0);
+    const { councilId, status } = JSON.parse(started.stdout) as { councilId: string; status: string };
+    expect(status).toBe('briefed');
+
+    const attached = await execCli(['attach', councilId, tempDir, '--tier', 'required', '--launch', '--json']);
+    expect(attached.code).toBe(0);
+    const res = JSON.parse(attached.stdout) as { addedCount: number; skippedCount: number; status: string };
+    expect(res).toMatchObject({ addedCount: 2, skippedCount: 2, status: 'round1_blind' });
   });
 });
