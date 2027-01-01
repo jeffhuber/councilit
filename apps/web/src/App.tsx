@@ -1367,7 +1367,7 @@ function StudioApp() {
                   isAdmin={user.isAdmin}
                   diagnostics={activeDiagnostics}
                   councilDelta={activeCouncilDelta}
-                  canSwitchToHubChair={Boolean(capabilities?.hostedProviders && (capabilities.hostedProviders.anthropic || capabilities.hostedProviders.openai || capabilities.hostedProviders.google))}
+                  canSwitchToHubChair={Boolean((capabilities?.hostedProviders && (capabilities.hostedProviders.anthropic || capabilities.hostedProviders.openai || capabilities.hostedProviders.google)) || capabilities?.xaiAutoEnabled)}
                   subTab={subTab}
                   selectedDraftIdx={selectedDraftIdx}
                   onSelectDraftIdx={setSelectedDraftIdx}

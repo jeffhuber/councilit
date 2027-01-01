@@ -75,7 +75,7 @@ export interface StarterTemplate {
 export const STARTER_TEMPLATES: StarterTemplate[] = [
   {
     label: 'UI / UX Design & Prototype',
-    subtitle: 'Drop screenshots or HTML mockups — get 3 live prototypes + Blind Vote',
+    subtitle: 'Drop screenshots or HTML mockups — get independent live prototypes + Blind Vote',
     category: 'ui_design',
     title: 'Redesign onboarding & capture guidance',
     problem: 'Review the attached screenshots, candidate photos, and HTML mockup. Improve the copy clarity, visual hierarchy, and interactive animation, and produce a polished standalone HTML prototype.',
@@ -145,8 +145,17 @@ export function buildSeats(
       anthropic: effectiveHostedModels?.anthropic || 'vendor-managed',
       openai: effectiveHostedModels?.openai || 'vendor-managed',
       google: effectiveHostedModels?.google || 'vendor-managed',
+      xai: options.xaiModel || 'grok-4',
     };
-    const chairVendor = hostedProviders?.anthropic ? 'anthropic' : hostedProviders?.openai ? 'openai' : 'google';
+    const chairVendor = hostedProviders?.anthropic
+      ? 'anthropic'
+      : hostedProviders?.openai
+        ? 'openai'
+        : hostedProviders?.google
+          ? 'google'
+          : options.xaiAutoEnabled
+            ? 'xai'
+            : 'anthropic';
     const seats: SeatConfig[] = [
       { seatId: 'hub-chair', displayName: 'Hub Chair', vendor: chairVendor, modelId: models[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 300 },
     ];

@@ -214,9 +214,10 @@ export function buildChairSeatForSelector(params: {
 
   if (requestedChair === 'hub-chair') {
     if (!params.allowPaidCloudSeats) throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'chair="hub-chair" requires explicit allowPaidCloudSeats=true.');
-    const chairVendor = firstHostedVendor(hostedProviders);
+    const chairVendor: HostedSeatVendor | null = firstHostedVendor(hostedProviders) ?? (params.capabilities.xaiAutoEnabled || params.capabilities.xaiConfigured ? 'xai' : null);
     if (!chairVendor) throw new ProtocolError('PROVIDER_UNAVAILABLE', 'No hosted cloud provider configured for hub-chair.');
-    return { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 };
+    const chairModelId = chairVendor === 'xai' ? (params.capabilities.xaiModel || HOSTED_DEFAULT_XAI_MODEL) : HOSTED_DEFAULT_MODELS[chairVendor];
+    return { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: chairModelId, wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 };
   }
   if (requestedChair === 'runner_cli') {
     if (!runner.online || cliSeats.length === 0) throw new ProtocolError('RUNNER_OFFLINE', 'chair="runner_cli" requires an online runner with a subscription CLI.');

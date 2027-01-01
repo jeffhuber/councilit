@@ -376,8 +376,9 @@ export function NewCouncilComposer({
       setErrorMsg('No supported files found (PDF, JPG, PNG, WebP, HTML, SVG, MD, CSS, JSON, TXT).');
       return;
     }
-    const videoFiles = incoming.filter((f) => inferVideoMime(f) !== null || f.type.startsWith('video/'));
-    const regularFiles = incoming.filter((f) => inferVideoMime(f) === null && !f.type.startsWith('video/'));
+    const isVideoCandidate = (f: File) => inferVideoMime(f) !== null || (f.type.startsWith('video/') && inferMime(f) === null);
+    const videoFiles = incoming.filter(isVideoCandidate);
+    const regularFiles = incoming.filter((f) => !isVideoCandidate(f));
     setPreparingFiles((c) => c + 1);
     try {
       if (regularFiles.length > 0) {
@@ -678,7 +679,7 @@ export function NewCouncilComposer({
             ref={fileInputRef}
             type="file"
             multiple
-            accept="application/pdf,.pdf,image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.html,.htm,.svg,.md,.txt,.css,.json"
+            accept="application/pdf,.pdf,image/jpeg,image/png,image/webp,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.html,.htm,.svg,.md,.markdown,.txt,.css,.json,.csv,.tsv,.xml,.yaml,.yml,.rtf,.ts,.tsx,.js,.jsx,.py,.go,.rs,.sql,.sh,.toml,.log"
             style={{ display: 'none' }}
             onChange={(e) => { void handleFiles(e.target.files); e.target.value = ''; }}
           />
@@ -720,7 +721,7 @@ export function NewCouncilComposer({
             </div>
             {category === 'ui_design' && (
               <span className="pill pill-accent" style={{ fontSize: 11 }}>
-                UI / UX Design Mode{preset !== 'hosted_cloud' && hostedAvailable ? ' · Select Hosted Cloud for auto prototypes' : ''}
+                UI / UX Design Mode{preset !== 'hosted_cloud' && hostedAvailable ? ' · Select Fast Cloud API for auto prototypes' : ''}
               </span>
             )}
           </div>
@@ -768,7 +769,7 @@ export function NewCouncilComposer({
             <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
               {powerUserMode
                 ? `~30s · ${effectivePreset === 'hosted_cloud' ? '~$0.04' : effectivePreset === 'offline_ollama' ? '$0 local' : '$0'} · Blind Round 1 → Draft v1`
-                : '3 independent perspectives combined into one clear recommendation'}
+                : `${hostedCount > 0 ? `${hostedCount} independent` : 'Independent'} perspectives combined into one clear recommendation`}
             </div>
           </button>
 
@@ -805,7 +806,9 @@ export function NewCouncilComposer({
                 }}
               >
                 <option value="hosted_cloud" disabled={!hostedAvailable}>
-                  {hostedAvailable ? `Fast Cloud API (${hostedCount} Vendors · $10 cap)` : 'Fast Cloud API (unconfigured)'}
+                  {hostedAvailable
+                    ? `Fast Cloud API (${hostedCount} Vendors · $${(() => { const c = quota?.perCouncilCapUsd ?? 10; return Number.isInteger(c) ? c : c.toFixed(2); })()} cap)`
+                    : 'Fast Cloud API (unconfigured)'}
                 </option>
                 <option value="local_runner">Local Runner CLIs (Subscriptions · $0)</option>
                 <option value="offline_ollama">

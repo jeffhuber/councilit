@@ -77,7 +77,7 @@ export function mountRunnerRoutes(app: Express, { auth, store, publicBaseUrl, re
     const code = typeof body.code === 'string' ? body.code.trim() : '';
     if (!/^\d{6}$/.test(code)) { res.status(400).json({ error: 'invalid_code' }); return; }
     if (body.label !== undefined && typeof body.label !== 'string') { res.status(400).json({ error: 'invalid_label' }); return; }
-    const label = (typeof body.label === 'string' ? body.label.trim().slice(0, 80) : '') || 'Mac Runner';
+    const label = (typeof body.label === 'string' ? body.label.trim().slice(0, 80) : '') || 'Local Runner';
     const consumed = await store.consumeRunnerPairingCode(hashToken(code));
     if (!consumed) { res.status(401).json({ error: 'invalid_or_expired_code' }); return; }
     const rawToken = `ci_runner_${randomBytes(24).toString('base64url')}`;

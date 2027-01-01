@@ -22,6 +22,9 @@ interface SettingsData {
   workspaceId: WorkspaceId; canManage: boolean;
   hostedProviders?: Record<ModelVendor, boolean>; providers?: Record<ModelVendor, boolean>;
   hostedProviderSources?: Record<ModelVendor, HostedProviderSource>;
+  xaiConfigured?: boolean;
+  xaiAutoEnabled?: boolean;
+  xaiModel?: string;
   defaultModels: Record<ModelVendor, string>; effectiveModels?: Record<ModelVendor, string>;
   workspaceModels?: { anthropicModel?: string | null; openaiModel?: string | null; geminiModel?: string | null; anthropic?: string | null; openai?: string | null; google?: string | null } | null;
   modelCatalog: ModelCatalogEntry[];
@@ -238,6 +241,15 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
               </div>
             );
           })}
+          <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={ROW}>
+              <strong style={{ fontSize: 13.5 }}>xAI (Grok)</strong>
+              <span className={`pill ${data.xaiAutoEnabled ? 'pill-ok' : data.xaiConfigured ? 'pill-accent' : 'pill-warn'}`}>
+                {data.xaiAutoEnabled ? 'Direct API' : data.xaiConfigured ? 'Gateway (opt-in)' : 'Optional Key'}
+              </span>
+            </div>
+            <div style={{ ...MONO, color: 'var(--muted)' }}>{data.xaiModel || 'grok-4'}</div>
+          </div>
         </div>
         {smokeErr && <div style={{ fontSize: 12.5, color: 'var(--warn)' }}>{smokeErr}</div>}
         {smokeResults && (
