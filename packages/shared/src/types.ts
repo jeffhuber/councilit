@@ -625,7 +625,6 @@ export interface Council {
     draftVersion: number;
     draftHash: string;
     acceptedAt: string;
-    acceptedFromStatus?: CouncilStatus;
     scopeNote: 'text_only_no_external_action';
   };
   outcomeRetro?: OutcomeRetro;

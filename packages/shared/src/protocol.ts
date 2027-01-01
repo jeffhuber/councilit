@@ -2365,7 +2365,6 @@ export function acceptDraft(
     );
   }
 
-  const acceptedFromStatus = council.status === 'accepted' ? council.accepted?.acceptedFromStatus : council.status;
   council.status = 'accepted';
   council.statusCursor = council.nextCursor++;
   council.accepted = {
@@ -2374,7 +2373,6 @@ export function acceptDraft(
     draftVersion: latestDraft.version,
     draftHash: latestDraft.draftHash,
     acceptedAt: ts,
-    ...(acceptedFromStatus !== undefined ? { acceptedFromStatus } : {}),
     scopeNote: 'text_only_no_external_action',
   };
   council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);

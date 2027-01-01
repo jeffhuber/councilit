@@ -93,7 +93,6 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     });
     expect(contractBefore.assuranceLevel).toBe('advisory_insufficient_quorum');
     expect(contractBefore.draftReady).toBe(false);
-    expect(contractBefore.protocolComplete).toBe(false);
 
     // Publish Draft v1 opening critique round -> still NOT verified_council while critiquing!
     const chairAsgn = c.assignments.find((a) => a.seatId === 'hub-chair' && a.status === 'active')!;
@@ -110,18 +109,10 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     expect(c.status).toBe('critiquing');
     expect(getAssuranceSummary(c).assuranceLevel).toBe('advisory_insufficient_quorum');
     expect(getAssuranceSummary(c).draftReady).toBe(true);
-    // Force-accepting a draft from critiquing or needs_evidence must NOT report protocolComplete or verified_council
+    // Force-accepting a draft from critiquing must NOT label assuranceLevel as verified_council
     const forceAccepted = structuredClone(c);
     acceptDraft(forceAccepted, 'owner', forceAccepted.drafts[0].draftHash);
-    expect(forceAccepted.accepted?.acceptedFromStatus).toBe('critiquing');
     expect(getAssuranceSummary(forceAccepted).assuranceLevel).toBe('advisory_insufficient_quorum');
-    const forceContract = buildCouncilCompletionContract({
-      council: forceAccepted,
-      warRoomBaseUrl: 'https://councilit.ai',
-      capabilities: HOSTED_CAPS,
-      includeChairDiagnostics: false,
-    });
-    expect(forceContract.protocolComplete).toBe(false);
 
     // All 4 critics sign off -> transitions to ready_to_accept -> now verified_council & protocolComplete!
     const draftHash = c.drafts[0].draftHash;
@@ -147,9 +138,9 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     });
     expect(contractDone.assuranceLevel).toBe('verified_council');
     expect(contractDone.draftReady).toBe(true);
-    expect(contractDone.protocolComplete).toBe(true);
+    expect(contractDone.quorumMet).toBe(true);
 
-    // Below-quorum Round 1 (e.g. only 3 of 4 proposers) must NOT certify quorumMet or protocolComplete
+    // Below-quorum Round 1 (e.g. only 3 of 4 proposers) must NOT certify quorumMet
     const belowQuorum = structuredClone(c);
     belowQuorum.contributions = belowQuorum.contributions.filter((x) => !(x.seatId === 'grok-cloud' && x.kind === 'proposal'));
     const belowContract = buildCouncilCompletionContract({
@@ -159,7 +150,6 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
       includeChairDiagnostics: true,
     });
     expect(belowContract.quorumMet).toBe(false);
-    expect(belowContract.protocolComplete).toBe(false);
   });
 
   it('diagnoses BUDGET_EXCEEDED with exact shortfall over ASSIGNMENT_EXPIRED and hides spend details from non-owners', () => {

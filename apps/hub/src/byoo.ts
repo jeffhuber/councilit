@@ -594,7 +594,6 @@ export interface CouncilCompletionContract {
   budgetShortfall?: BudgetShortfallDiagnostics;
   assuranceLevel: AssuranceLevel;
   draftReady: boolean;
-  protocolComplete: boolean;
   verifiedVendorCount: number;
   unverifiedContributionCount: number;
   relayedContributionCount: number;
@@ -895,28 +894,6 @@ export function buildCouncilCompletionContract(params: {
   const quorumMet =
     assurance.verifiedVendorCount >= Math.max(2, council.quorumCount) &&
     verifiedRound1ProposerSeats.size >= council.quorumCount;
-  const acceptedCleanly =
-    council.status === 'ready_to_accept' ||
-    (council.status === 'accepted' &&
-      council.accepted?.draftHash === latestDraft?.draftHash &&
-      (council.accepted?.acceptedFromStatus === undefined || council.accepted.acceptedFromStatus === 'ready_to_accept'));
-  const hasPendingCurrentAssignments = council.assignments.some(
-    (a) => a.briefRevision === council.briefRevision && a.status === 'active',
-  );
-  const gateBlockedByHint =
-    latestDraft?.gateOutcomeHint === 'needs_evidence' || latestDraft?.gateOutcomeHint === 'needs_preference';
-  const protocolComplete =
-    !hasSealedRound &&
-    assurance.draftReady &&
-    quorumMet &&
-    acceptedCleanly &&
-    !hasPendingCurrentAssignments &&
-    !gateBlockedByHint &&
-    openOwnerQuestionsCount === 0 &&
-    assurance.assuranceLevel !== 'advisory_insufficient_quorum' &&
-    openBlockingFindingsCount === 0 &&
-    (critiqueVerification.requiredCount === 0 || missingCritics.length === 0) &&
-    (!critiqueRequired || critiqueVerification.allParticipatingVendorsCritiqued);
   return {
     councilId: council.id,
     briefRevision: council.briefRevision,
@@ -928,7 +905,6 @@ export function buildCouncilCompletionContract(params: {
     ...(includeChairDiagnostics && diag.budgetShortfall ? { budgetShortfall: diag.budgetShortfall } : {}),
     assuranceLevel: assurance.assuranceLevel,
     draftReady: assurance.draftReady,
-    protocolComplete,
     verifiedVendorCount: assurance.verifiedVendorCount,
     unverifiedContributionCount: assurance.unverifiedContributionCount,
     relayedContributionCount: assurance.relayedContributionCount,
