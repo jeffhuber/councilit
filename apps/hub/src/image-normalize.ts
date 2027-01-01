@@ -23,10 +23,74 @@ function isAnimatedImage(buf: Buffer, mimeType: VisionImageMime): boolean {
   return false;
 }
 
+function readVisionImageDimensions(buf: Buffer, mimeType: VisionImageMime): { width: number; height: number } | null {
+  if (mimeType === 'image/png' && buf.length >= 24 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (mimeType === 'image/jpeg' && buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 3 < buf.length) {
+      if (buf[i] !== 0xff) break;
+      while (i < buf.length && buf[i] === 0xff) i += 1;
+      if (i >= buf.length) break;
+      const marker = buf[i]!;
+      i += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (i + 1 >= buf.length) break;
+      const segLen = buf.readUInt16BE(i);
+      if (segLen < 2 || i + segLen > buf.length) break;
+      const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7) {
+        return { height: buf.readUInt16BE(i + 3), width: buf.readUInt16BE(i + 5) };
+      }
+      i += segLen;
+    }
+  }
+  if (mimeType === 'image/webp' && buf.length >= 30 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const chunk = buf.toString('ascii', 12, 16);
+    if (chunk === 'VP8X' && buf.length >= 30) {
+      return {
+        width: 1 + (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16)),
+        height: 1 + (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16)),
+      };
+    }
+    if (chunk === 'VP8L' && buf.length >= 25 && buf[20] === 0x2f) {
+      const b0 = buf[21]!, b1 = buf[22]!, b2 = buf[23]!, b3 = buf[24]!;
+      return {
+        width: 1 + (((b1 & 0x3f) << 8) | b0),
+        height: 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6)),
+      };
+    }
+    if (chunk === 'VP8 ' && buf.length >= 30 && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return {
+        width: buf.readUInt16LE(26) & 0x3fff,
+        height: buf.readUInt16LE(28) & 0x3fff,
+      };
+    }
+  }
+  return null;
+}
+
+export async function fitVisionImageMaxDim(
+  buf: Buffer,
+  mimeType: VisionImageMime,
+  maxDimPx: number,
+): Promise<{ buffer: Buffer; mimeType: VisionImageMime; resized: boolean; fitsWithinMaxDim: boolean }> {
+  const dims = readVisionImageDimensions(buf, mimeType);
+  if (dims && dims.width <= maxDimPx && dims.height <= maxDimPx) {
+    return { buffer: buf, mimeType, resized: false, fitsWithinMaxDim: true };
+  }
+  const res = await normalizeVisionImage(buf, mimeType, { maxDimPx, thresholdBytes: 0, forceAcceptSmallerDim: true });
+  const postDims = readVisionImageDimensions(res.buffer, res.mimeType);
+  const fitsWithinMaxDim = Boolean(postDims && postDims.width <= maxDimPx && postDims.height <= maxDimPx);
+  return { buffer: res.buffer, mimeType: res.mimeType, resized: res.normalized, fitsWithinMaxDim };
+}
+
 export async function normalizeVisionImage(
   buf: Buffer,
   mimeType: VisionImageMime,
-  opts?: { maxDimPx?: number; thresholdBytes?: number },
+  opts?: { maxDimPx?: number; thresholdBytes?: number; forceAcceptSmallerDim?: boolean },
 ): Promise<{ buffer: Buffer; mimeType: VisionImageMime; normalized: boolean }> {
   const threshold = opts?.thresholdBytes ?? IMAGE_NORMALIZE_THRESHOLD_BYTES;
   const maxDim = opts?.maxDimPx ?? IMAGE_NORMALIZE_MAX_DIM_PX;
@@ -66,7 +130,7 @@ export async function normalizeVisionImage(
     const st = lstatSync(outputPath);
     if (!st.isFile() || st.size === 0 || st.size > MAX_NORMALIZED_ATTACHMENT_BYTES) return { buffer: buf, mimeType, normalized: false };
     const { buffer: stripped } = stripJpegExif(readFileSync(outputPath));
-    if (stripped.length <= MAX_NORMALIZED_ATTACHMENT_BYTES && (stripped.length < buf.length || buf.length > MAX_NORMALIZED_ATTACHMENT_BYTES)) {
+    if (stripped.length <= MAX_NORMALIZED_ATTACHMENT_BYTES && (opts?.forceAcceptSmallerDim || stripped.length < buf.length || buf.length > MAX_NORMALIZED_ATTACHMENT_BYTES)) {
       return { buffer: stripped, mimeType: 'image/jpeg', normalized: true };
     }
     return { buffer: buf, mimeType, normalized: false };

@@ -47,7 +47,10 @@ export async function callAnthropicProvider(
   let usedSearch = ctx.useWebSearch;
   let res = await postAnthropic(usedSearch);
   if (usedSearch && res.status === 400) {
-    await res.body?.cancel().catch(() => undefined);
+    const firstErr = await readProviderErrorDetail(res);
+    if (/image dimensions exceed|max allowed size for many-image/i.test(firstErr)) {
+      throw new Error(`Anthropic HTTP 400${firstErr}`);
+    }
     usedSearch = false;
     res = await postAnthropic(false);
   }
