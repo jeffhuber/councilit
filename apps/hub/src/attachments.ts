@@ -13,6 +13,7 @@ import {
   TEXT_ATTACHMENT_MIMES, VISION_IMAGE_MIMES,
   type AllowedAttachmentMime, type CouncilAttachment, type DataClass, type EvidenceStatus, type EvidenceTier, type VisionImageMime, type WorkspaceId,
 } from '@councilit/shared';
+import { normalizeVisionImage } from './image-normalize.js';
 
 export interface StoredAttachmentFile {
   id: string;
@@ -648,14 +649,12 @@ export async function prepareAttachmentUpload(params: {
   }
 
   if (isVisionImageMime(mimeType)) {
-    if (params.imageNormalizeImpl) {
-      const normRes = await params.imageNormalizeImpl(dataBytes, mimeType);
-      if (normRes.normalized) {
-        dataBytes = normRes.buffer;
-        mimeType = normRes.mimeType;
-        normalized = true;
-        exifStripped = true;
-      }
+    const normRes = await (params.imageNormalizeImpl ?? normalizeVisionImage)(dataBytes, mimeType);
+    if (normRes.normalized) {
+      dataBytes = normRes.buffer;
+      mimeType = normRes.mimeType;
+      normalized = true;
+      exifStripped = true;
     }
     if (dataBytes.length > MAX_NORMALIZED_ATTACHMENT_BYTES) {
       throw new ProtocolError(

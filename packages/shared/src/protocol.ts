@@ -282,20 +282,22 @@ export function createCouncil(rawInput: CreateCouncilInput, now?: Date): Council
   });
 
   let initialCursor = 1;
-  const assignments: Assignment[] = proposerSeats.map((seat) => ({
-    id: nextId('asgn'),
-    councilId: id,
-    seatId: seat.seatId,
-    round: 1,
-    phase: 'round1_blind',
-    briefRevision: 1,
-    draftHash: null,
-    attemptId: nextId('att'),
-    status: 'active',
-    leaseExpiresAt: new Date((now ?? new Date()).getTime() + seat.leaseSeconds * 1000).toISOString(),
-    createdAt: ts,
-    cursor: initialCursor++,
-  }));
+  const assignments: Assignment[] = input.deferStart
+    ? []
+    : proposerSeats.map((seat) => ({
+        id: nextId('asgn'),
+        councilId: id,
+        seatId: seat.seatId,
+        round: 1,
+        phase: 'round1_blind',
+        briefRevision: 1,
+        draftHash: null,
+        attemptId: nextId('att'),
+        status: 'active',
+        leaseExpiresAt: new Date((now ?? new Date()).getTime() + seat.leaseSeconds * 1000).toISOString(),
+        createdAt: ts,
+        cursor: initialCursor++,
+      }));
 
   const seatMetrics: Record<string, SeatRunMetrics> = {};
   for (const seat of input.seats) {
@@ -332,7 +334,7 @@ export function createCouncil(rawInput: CreateCouncilInput, now?: Date): Council
     dataClass: input.dataClass,
     mode: input.mode,
     deliberationDepth: input.deliberationDepth,
-    status: 'round1_blind',
+    status: input.deferStart ? 'briefed' : 'round1_blind',
     paused: false,
     archived: false,
     archivedAt: null,
@@ -375,6 +377,47 @@ export function createCouncil(rawInput: CreateCouncilInput, now?: Date): Council
   };
 
   return council;
+}
+
+export function launchBriefedCouncil(council: Council, now?: Date): Assignment[] {
+  if (council.status !== 'briefed') {
+    throw new ProtocolError('NOT_BRIEFED', `Council ${council.id} is '${council.status}', not 'briefed'.`);
+  }
+  const ts = monotonicUpdatedAt(council.updatedAt, now);
+  const tsMs = Date.parse(ts);
+  const nonChairSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  const proposerSeats = nonChairSeats.length > 0 ? nonChairSeats : council.seats;
+  const created: Assignment[] = proposerSeats.map((seat) => ({
+    id: nextId('asgn'),
+    councilId: council.id,
+    seatId: seat.seatId,
+    round: 1,
+    phase: 'round1_blind',
+    briefRevision: council.briefRevision,
+    draftHash: null,
+    attemptId: nextId('att'),
+    status: 'active',
+    leaseExpiresAt: new Date(tsMs + seat.leaseSeconds * 1000).toISOString(),
+    createdAt: ts,
+    cursor: council.nextCursor++,
+  }));
+  council.assignments.push(...created);
+  for (const a of created) {
+    council.handoffTrace.push({
+      id: nextId('trc'),
+      councilId: council.id,
+      seatId: a.seatId,
+      round: 1,
+      stage: 'posted',
+      detail: 'Round 1 blind brief launched',
+      createdAt: ts,
+    });
+  }
+  council.status = 'round1_blind';
+  council.round = 1;
+  council.statusCursor = council.nextCursor++;
+  council.updatedAt = ts;
+  return created;
 }
 
 export interface SubmitContributionInput {
@@ -714,6 +757,9 @@ export function submitContribution(
         })());
   if (council.status === 'accepted' || council.status === 'killed') {
     throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.status === 'briefed') {
+    throw new ProtocolError('COUNCIL_NOT_LAUNCHED', `Council ${council.id} is still in briefed state and has not launched Round 1 yet.`);
   }
   if (council.paused) {
     throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
@@ -1312,6 +1358,9 @@ export function proposeDraft(council: Council, input: ProposeDraftInput, now?: D
   if (council.status === 'accepted' || council.status === 'killed') {
     throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
   }
+  if (council.status === 'briefed') {
+    throw new ProtocolError('COUNCIL_NOT_LAUNCHED', `Council ${council.id} is still in briefed state and has not launched Round 1 yet.`);
+  }
   if (council.paused) {
     throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
   }
@@ -1644,6 +1693,12 @@ export function steerCouncil(
     cursor,
   });
 
+  if (council.status === 'briefed') {
+    council.statusCursor = council.nextCursor++;
+    council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
+    return { briefRevision: council.briefRevision, revokedAssignments };
+  }
+
   const hasPriorSynthesis = council.assignments.some((a) => a.phase === 'synthesizing');
   const isUnfinishedBlindRound =
     council.status === 'round1_blind' ||
@@ -1752,6 +1807,9 @@ export function recoverChairAssignment(
   const ts = nowIso(now);
   if (council.status === 'accepted' || council.status === 'killed') {
     throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.status === 'briefed') {
+    throw new ProtocolError('COUNCIL_NOT_LAUNCHED', `Council ${council.id} is still in briefed state and has not launched Round 1 yet.`);
   }
   if (council.paused) {
     throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
@@ -1928,6 +1986,9 @@ export function recordOrchestratorHandoff(
   const ts = nowIso(now);
   if (council.status === 'accepted' || council.status === 'killed') {
     throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.status === 'briefed') {
+    throw new ProtocolError('COUNCIL_NOT_LAUNCHED', `Council ${council.id} is still in briefed state and has not launched Round 1 yet.`);
   }
   if (council.paused) {
     throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);

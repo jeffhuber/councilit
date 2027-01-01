@@ -578,6 +578,7 @@ export const CreateCouncilInputSchema = z
     budgetCapUsd: z.number().finite().nonnegative().optional(),
     allowPaidCloudSeats: z.boolean().default(false),
     enableWebGrounding: z.boolean().default(false),
+    deferStart: z.boolean().default(false),
     constraints: z.array(z.string()).default([]),
     evaluationCriteria: z.array(z.string()).default([]),
     chairSeatId: z.string().trim().min(1),
