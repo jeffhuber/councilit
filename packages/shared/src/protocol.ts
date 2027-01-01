@@ -294,7 +294,7 @@ export function createCouncil(rawInput: CreateCouncilInput, now?: Date): Council
         draftHash: null,
         attemptId: nextId('att'),
         status: 'active',
-        leaseExpiresAt: new Date((now ?? new Date()).getTime() + seat.leaseSeconds * 1000).toISOString(),
+        leaseExpiresAt: new Date((now ?? new Date()).getTime() + seatLeaseMs(input.deliberationDepth, seat.leaseSeconds)).toISOString(),
         createdAt: ts,
         cursor: initialCursor++,
       }));
@@ -397,7 +397,7 @@ export function launchBriefedCouncil(council: Council, now?: Date): Assignment[]
     draftHash: null,
     attemptId: nextId('att'),
     status: 'active',
-    leaseExpiresAt: new Date(tsMs + seat.leaseSeconds * 1000).toISOString(),
+    leaseExpiresAt: new Date(tsMs + seatLeaseMs(council.deliberationDepth, seat.leaseSeconds)).toISOString(),
     createdAt: ts,
     cursor: council.nextCursor++,
   }));
@@ -577,9 +577,14 @@ export function isAssignmentCurrentlyActive(
   return !Number.isFinite(expiresMs) || expiresMs > nowMs;
 }
 
+function seatLeaseMs(deliberationDepth: Council['deliberationDepth'], leaseSeconds: number): number {
+  const effective = deliberationDepth === 'thorough' ? Math.max(leaseSeconds, 600) : leaseSeconds;
+  return effective * 1000;
+}
+
 function chairLeaseMs(council: Council): number {
   const chairSeat = council.seats.find((s) => s.seatId === council.chairSeatId);
-  return (chairSeat?.leaseSeconds ?? 900) * 1000;
+  return seatLeaseMs(council.deliberationDepth, chairSeat?.leaseSeconds ?? 900);
 }
 
 function revokeActiveChairRevisingLeasesForDraft(council: Council, draftHash: string): void {
@@ -1615,7 +1620,7 @@ export function proposeDraft(council: Council, input: ProposeDraftInput, now?: D
         draftHash,
         attemptId: nextId('att'),
         status: 'active',
-        leaseExpiresAt: new Date((now ?? new Date()).getTime() + critic.leaseSeconds * 1000).toISOString(),
+        leaseExpiresAt: new Date((now ?? new Date()).getTime() + seatLeaseMs(council.deliberationDepth, critic.leaseSeconds)).toISOString(),
         createdAt: ts,
         cursor: council.nextCursor++,
       });
@@ -1748,7 +1753,7 @@ export function steerCouncil(
         draftHash: null,
         attemptId: nextId('att'),
         status: 'active',
-        leaseExpiresAt: new Date((now ?? new Date()).getTime() + seat.leaseSeconds * 1000).toISOString(),
+        leaseExpiresAt: new Date((now ?? new Date()).getTime() + seatLeaseMs(council.deliberationDepth, seat.leaseSeconds)).toISOString(),
         createdAt: ts,
         cursor: council.nextCursor++,
       });

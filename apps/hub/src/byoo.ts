@@ -36,6 +36,7 @@ export type BlockerCode =
 export interface WorkspaceRuntimeCapabilities {
   runner: RunnerStatus;
   hostedProviders: Record<ModelVendor, boolean>;
+  xaiConfigured?: boolean;
   hasDevinWebhook: boolean;
 }
 
@@ -154,8 +155,8 @@ export function resolveAutonomousPanelAndChair(params: {
       google: { seatId: 'gemini-cloud', name: 'Gemini (Cloud)' },
     };
     seats = [
-      { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 300 },
-      ...configuredHosted.map((v) => ({ seatId: meta[v].seatId, displayName: meta[v].name, vendor: v, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[v], wakeMode: 'byok_api' as const, role: 'proposer' as const, leaseSeconds: 300 })),
+      { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 },
+      ...configuredHosted.map((v) => ({ seatId: meta[v].seatId, displayName: meta[v].name, vendor: v, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[v], wakeMode: 'byok_api' as const, role: 'proposer' as const, leaseSeconds: 600 })),
     ];
     chairSeatId = 'hub-chair';
   } else {
@@ -206,7 +207,7 @@ export function buildChairSeatForSelector(params: {
     if (!params.allowPaidCloudSeats) throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'chair="hub-chair" requires explicit allowPaidCloudSeats=true.');
     const chairVendor = firstHostedVendor(hostedProviders);
     if (!chairVendor) throw new ProtocolError('PROVIDER_UNAVAILABLE', 'No hosted cloud provider configured for hub-chair.');
-    return { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 300 };
+    return { seatId: 'hub-chair', displayName: 'Built-in Hub Chair', vendor: chairVendor, vendorVerified: true, modelId: HOSTED_DEFAULT_MODELS[chairVendor], wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 };
   }
   if (requestedChair === 'runner_cli') {
     if (!runner.online || cliSeats.length === 0) throw new ProtocolError('RUNNER_OFFLINE', 'chair="runner_cli" requires an online runner with a subscription CLI.');
@@ -246,7 +247,12 @@ export function assessChairReadiness(params: {
     if (!allowPaidCloudSeats) {
       return { seatId: chairSeat.seatId, wakeMode: chairSeat.wakeMode, ready: false, blockerCode: 'PROVIDER_UNAVAILABLE', detail: `Chair '${chairSeat.seatId}' uses hosted cloud APIs but allowPaidCloudSeats is false.`, remediation: 'Enable allowPaidCloudSeats=true or switch to a runner/manual Chair.' };
     }
-    if (!capabilities.hostedProviders[chairSeat.vendor as ModelVendor]) {
+    const normChairVendor = chairSeat.vendor.trim().toLowerCase();
+    const vendorReady =
+      normChairVendor === 'xai' || normChairVendor === 'x-ai' || normChairVendor === 'grok'
+        ? Boolean(capabilities.xaiConfigured)
+        : Boolean(capabilities.hostedProviders[normChairVendor as ModelVendor]);
+    if (!vendorReady) {
       return { seatId: chairSeat.seatId, wakeMode: chairSeat.wakeMode, ready: false, blockerCode: 'PROVIDER_UNAVAILABLE', detail: `Hosted provider '${chairSeat.vendor}' is not configured on this Hub.`, remediation: 'Configure a provider or gateway key on the Hub, or switch Chair.' };
     }
     return { seatId: chairSeat.seatId, wakeMode: chairSeat.wakeMode, ready: true, blockerCode: 'NONE', detail: 'Built-in hosted cloud Chair is ready.' };

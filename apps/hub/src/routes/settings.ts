@@ -1,5 +1,5 @@
 import type { Express, Request, Response } from 'express';
-import { getModelCatalogEntry, MODEL_CATALOG, WorkspaceIdSchema, type ModelVendor, type WorkspaceId } from '@councilit/shared';
+import { MODEL_CATALOG, resolveValidModelIdForVendor, WorkspaceIdSchema, type ModelVendor, type WorkspaceId } from '@councilit/shared';
 import type { HubAuthService, WarRoomUser } from '../auth.js';
 import type { HostedCloudSeatRunner } from '../cloud-seats.js';
 import type { CouncilStore } from '../store.js';
@@ -24,11 +24,11 @@ function validateOptionalVendorModel(raw: unknown, vendor: ModelVendor): { ok: t
   if (typeof raw !== 'string') return { ok: false, error: `${vendor} model must be a string or null` };
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
-  const entry = getModelCatalogEntry(trimmed);
-  if (!entry || entry.vendor !== vendor) {
+  const resolved = resolveValidModelIdForVendor(trimmed, vendor);
+  if (!resolved) {
     return { ok: false, error: `Unknown or non-${vendor} model '${trimmed}'` };
   }
-  return { ok: true, value: entry.id };
+  return { ok: true, value: resolved };
 }
 
 export function mountSettingsRoutes(app: Express, deps: SettingsRouteDeps): void {

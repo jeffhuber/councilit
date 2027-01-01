@@ -857,6 +857,7 @@ export function mountMcpEndpoint(
       runner: RunnerStatus;
       hostedProviders: Record<ModelVendor, boolean>;
       hostedProviderSources: Record<ModelVendor, HostedProviderSource>;
+      xaiConfigured?: boolean;
     };
     onCouncilMutated: (council: Council) => void;
     onHostedCloudTrigger?: (council: Council) => void;
@@ -1246,7 +1247,7 @@ export function mountMcpEndpoint(
             };
             capCache.set(wsId, cap);
           }
-          return { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(wsId)) };
+          return { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(wsId)) };
         };
         const accessible = all.filter((c) => {
           if (!includeArchived && c.archived) return false;
@@ -1380,7 +1381,7 @@ export function mountMcpEndpoint(
         const completion = buildCouncilCompletionContract({
           council: councilSnap,
           warRoomBaseUrl: warRoomOrigin,
-          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(councilSnap.workspaceId)) },
+          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(councilSnap.workspaceId)) },
           chairTokenStatus,
           includeChairDiagnostics: authCtx.isOwner,
         });
@@ -1970,6 +1971,7 @@ export function mountMcpEndpoint(
         const runtimeCaps = {
           runner: cap.runner,
           hostedProviders: cap.hostedProviders,
+          xaiConfigured: cap.xaiConfigured,
           hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(targetWorkspace)),
         };
         if (startIdempKey) {
@@ -2513,7 +2515,7 @@ export function mountMcpEndpoint(
             hostedProviders: { anthropic: false, openai: false, google: false },
             hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
           };
-          const runtimeCaps = { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(council.workspaceId)) };
+          const runtimeCaps = { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(council.workspaceId)) };
           let newChairSeat: CreateCouncilInput['seats'][number] | undefined;
           const allowPaid = Boolean(council.allowPaidCloudSeats) || args.allow_paid_cloud_seats === true;
           if (action === 'reassign_chair') {
@@ -2648,7 +2650,7 @@ export function mountMcpEndpoint(
         const chairReadiness = assessChairReadiness({
           chairSeat: chairSeatObj,
           allowPaidCloudSeats: Boolean(outcome.council.allowPaidCloudSeats),
-          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(outcome.council.workspaceId)) },
+          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(outcome.council.workspaceId)) },
           tokenStatus: chairTokenStatus,
         });
         const wakes =

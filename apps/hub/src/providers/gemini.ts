@@ -9,8 +9,8 @@ export async function callGeminiProvider(
   const docs = ctx.documents ?? [];
   const sendGemini = (withSearch: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
-    // Bound thorough thinking tokens so reasoning never starves structured JSON output or escapes spend ceilings.
-    const thinkingCfg = { thinkingConfig: { thinkingBudget: ctx.thorough ? 1536 : 0 } };
+    // Bound thorough thinking tokens so reasoning gets real depth without starving structured JSON or escaping spend ceilings.
+    const thinkingCfg = { thinkingConfig: { thinkingBudget: ctx.thorough ? 4096 : 0 } };
     const generationConfig = withSearch
       ? { maxOutputTokens: ctx.maxOutputTokens, ...thinkingCfg }
       : { maxOutputTokens: ctx.maxOutputTokens, responseMimeType: 'application/json', responseSchema: ctx.responseSchema, ...thinkingCfg };
