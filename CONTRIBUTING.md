@@ -33,7 +33,7 @@ npm run dev:web              # Vite dev server
 
 Hosted cloud model pricing, capability flags, and defaults live centrally in `packages/shared/src/models.ts`:
 
-1. Add a frozen `ModelCatalogEntry` to `MODEL_CATALOG` with `id`, `vendor` (`anthropic` | `openai` | `google`), `inUsd`/`outUsd` per 1M tokens, `supportsVision`, `supportsWebGrounding`, and optional `isReasoning`.
+1. Add a frozen `ModelCatalogEntry` to `MODEL_CATALOG` with `id`, `vendor` (`anthropic` | `openai` | `google`), `inUsd`/`outUsd` per 1M tokens, `supportsVision`, `supportsWebGrounding`, and optional `isReasoning` (for xAI / Grok models, add pricing entries to `XAI_MODEL_RATES` in `packages/shared/src/models.ts`).
 2. If the model needs gateway slug mapping (e.g., Vercel AI Gateway or OpenRouter), update `resolveGatewayModelSlug()` in `packages/shared/src/models.ts` (consumed by `apps/hub/src/providers/gateway.ts`).
 3. Add or update unit coverage in `packages/shared/test/models.test.ts` and `apps/hub/test/gateway-providers.test.ts`.
 
