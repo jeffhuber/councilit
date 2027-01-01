@@ -6,6 +6,9 @@ import { basename, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { MAX_HOSTED_CLOUD_BUDGET_CAP_USD, type AllowedAttachmentMime, type Council, type DeliberationDepth, type EvidenceSourceRef, type EvidenceTier, type ProblemCategory, type SeatConfig, type WorkspaceId } from '@councilit/shared';
+import { resolveHubUrl, runDoctorCommand, type DoctorDeps } from './cli-doctor.js';
+
+export { resolveHubUrl };
 
 export interface CliDeps {
   env?: Record<string, string | undefined>;
@@ -15,6 +18,7 @@ export interface CliDeps {
   sleep?: (ms: number) => Promise<void>;
   pollIntervalMs?: number;
   waitTimeoutMs?: number;
+  doctorDeps?: Partial<DoctorDeps>;
 }
 
 const DEFAULT_HUB_URL = 'https://councilit.ai';
@@ -40,7 +44,8 @@ const HELP = `Usage: councilit <command> [options]
   attach <councilId> <file-or-dir>... [--git-root <dir>] [--tier required|supporting] [--launch] [--json]
   status <councilId> [--json]  |  steer <councilId> "<message>"  |  accept <councilId> --hash <draftHash>
   export <councilId> [--format md|pdf|html] [--mode executive|dossier] [--out <path>]
-Options: --hub <url> (COUNCIL_HUB_URL)  --token <tok> (COUNCIL_API_TOKEN|COUNCIL_OWNER_KEY)  --allow-insecure-http  -h,--help`;
+  doctor [--workspace personal] [--smoke] [--json]
+Options: --hub <url> (COUNCIL_HUB_URL)  --token <tok> (COUNCIL_API_TOKEN|COUNCIL_TOKEN|COUNCIL_OWNER_KEY)  --allow-insecure-http  -h,--help`;
 
 interface CliAttachmentPayload {
   filename: string;
@@ -130,18 +135,6 @@ async function loadCliAttachments(
   return { items, skipped };
 }
 
-export function resolveHubUrl(raw: string, allowInsecureHttp: boolean): string {
-  let p: URL;
-  try { p = new URL(raw.trim()); } catch { throw new Error(`Invalid hub URL: "${raw}"`); }
-  if (p.username || p.password || p.search || p.hash) throw new Error('Hub URL must not contain credentials, query, or hash.');
-  if (p.protocol !== 'https:' && p.protocol !== 'http:') throw new Error(`Unsupported hub URL scheme "${p.protocol}".`);
-  const h = p.hostname.toLowerCase();
-  if (p.protocol === 'http:' && h !== 'localhost' && h !== '127.0.0.1' && h !== '::1' && h !== '[::1]' && !allowInsecureHttp) {
-    throw new Error(`Refusing insecure http:// hub URL "${p.origin}" for non-loopback host. Use https:// or pass --allow-insecure-http.`);
-  }
-  return p.toString().replace(/\/+$/, '');
-}
-
 function validateCouncilId(id: string | undefined): string {
   const v = (id ?? '').trim();
   if (!v || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(v) || v.includes('..')) throw new Error('A valid <councilId> is required.');
@@ -220,7 +213,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         defer: { type: 'boolean', default: false }, launch: { type: 'boolean', default: false },
         'git-root': { type: 'string' }, tier: { type: 'string' },
         web: { type: 'boolean', default: false }, paid: { type: 'boolean', default: false }, budget: { type: 'string' },
-        wait: { type: 'boolean', default: false }, json: { type: 'boolean', default: false }, hash: { type: 'string' },
+        wait: { type: 'boolean', default: false }, json: { type: 'boolean', default: false }, smoke: { type: 'boolean', default: false }, hash: { type: 'string' },
         format: { type: 'string', default: 'md' }, mode: { type: 'string', default: 'executive' }, out: { type: 'string' },
       },
     });
@@ -234,7 +227,25 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   let hubUrl: string;
   try { hubUrl = resolveHubUrl(explicitHub || DEFAULT_HUB_URL, Boolean(v['allow-insecure-http'])); }
   catch (e) { err(e instanceof Error ? e.message : 'Invalid hub URL.'); return 1; }
-  const explicitToken = String(v.token ?? env.COUNCIL_API_TOKEN ?? '').trim();
+  if (cmd === 'doctor') {
+    if (rest.length > 0) { err('Usage: councilit doctor [--workspace personal] [--smoke] [--json]'); return 1; }
+    const workspaceId = String(v.workspace ?? 'personal').trim().toLowerCase();
+    if (!WORKSPACE_RE.test(workspaceId)) { err(`Invalid --workspace "${workspaceId}".`); return 1; }
+    const { code } = await runDoctorCommand(
+      {
+        hubUrl,
+        explicitHub: Boolean(explicitHub),
+        allowInsecureHttp: Boolean(v['allow-insecure-http']),
+        token: typeof v.token === 'string' ? v.token : undefined,
+        workspaceId,
+        smoke: Boolean(v.smoke),
+        json: Boolean(v.json),
+      },
+      { env, fetchImpl, stdout: out, ...deps.doctorDeps },
+    );
+    return code;
+  }
+  const explicitToken = (typeof v.token === 'string' ? v.token.trim() : '') || env.COUNCIL_API_TOKEN?.trim() || env.COUNCIL_TOKEN?.trim() || '';
   const ownerFallback = (env.COUNCIL_OWNER_KEY ?? '').trim();
   if (!explicitToken && ownerFallback && !explicitHub) {
     err(`Refusing to send COUNCIL_OWNER_KEY to default public hub (${DEFAULT_HUB_URL}). Set COUNCIL_API_TOKEN or explicitly pass --hub / COUNCIL_HUB_URL.`);
