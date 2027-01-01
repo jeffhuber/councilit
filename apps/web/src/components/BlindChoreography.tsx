@@ -20,8 +20,19 @@ interface ChoreographyProps {
   onUnseal: () => Promise<void>;
 }
 
+export function isParticipantSeatLocal(council: Council, seatId: string): boolean {
+  if (seatId === council.chairSeatId) return false;
+  const hadChairWork =
+    council.drafts.some((d) => d.chairSeatId === seatId) ||
+    council.assignments.some((a) => a.seatId === seatId && (a.phase === 'synthesizing' || a.phase === 'revising'));
+  const hadParticipantWork = council.assignments.some(
+    (a) => a.seatId === seatId && (a.phase === 'round1_blind' || a.phase === 'critiquing'),
+  );
+  return !(hadChairWork && !hadParticipantWork);
+}
+
 export function BlindChoreography({ council, onUnseal }: ChoreographyProps) {
-  const proposers = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  const proposers = council.seats.filter((s) => isParticipantSeatLocal(council, s.seatId));
   const displaySeats = proposers.length > 0 ? proposers : council.seats;
   const sealedContribs = council.contributions.filter(
     (c) => c.kind === 'proposal' && !c.stale && c.briefRevision === council.briefRevision,

@@ -36,7 +36,7 @@ import {
 export { resolveModelRate };
 import { getPdfPageCount, isVisionImageMime, type StoredAttachmentFile } from './attachments.js';
 import { buildVisionContactSheet, fitVisionImageMaxDim } from './image-normalize.js';
-import { callAnthropicProvider } from './providers/anthropic.js';
+import { callAnthropicProvider, stripAnthropicCiteTags } from './providers/anthropic.js';
 import { callGatewayProvider } from './providers/gateway.js';
 import { callGeminiProvider } from './providers/gemini.js';
 import { buildOpenAiResponseFormat, callOpenAiProvider } from './providers/openai.js';
@@ -506,7 +506,7 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   try {
     const direct = JSON.parse(trimmed) as unknown;
     if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return direct as Record<string, unknown>;
+      return stripAnthropicCiteTags(direct as Record<string, unknown>);
     }
   } catch {
     // Fall through to fence/brace extraction
@@ -519,7 +519,7 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
+      ? stripAnthropicCiteTags(parsed as Record<string, unknown>)
       : null;
   } catch {
     return null;
@@ -695,9 +695,10 @@ export class HostedCloudSeatRunner {
       anthropicApiKey: this.anthropicKey,
       openaiApiKey: this.openaiKey,
       geminiApiKey: this.geminiKey,
+      xaiApiKey: this.xaiKey,
       aiGatewayApiKey: this.aiGatewayKey,
       openRouterApiKey: this.openRouterKey,
-      models,
+      models: { ...models, xai: this.xaiModel },
       grounding,
       fetchImpl: this.fetchImpl,
       timeoutMs: Math.min(this.timeoutMs, 25_000),

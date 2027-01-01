@@ -1,9 +1,9 @@
-import { HOSTED_DEFAULT_MODELS, getModelCatalogEntry, type ModelVendor } from '../packages/shared/src/models.js';
+import { HOSTED_DEFAULT_MODELS, HOSTED_DEFAULT_XAI_MODEL, getModelCatalogEntry, type HostedSeatVendor } from '../packages/shared/src/models.js';
 
 const PROBE_TIMEOUT_MS = 25_000;
 
 interface SmokeResult {
-  provider: ModelVendor;
+  provider: HostedSeatVendor;
   mode: 'json' | 'grounding';
   model: string;
   ok: boolean;
@@ -37,7 +37,7 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
 }
 
 function isValidProbeJson(obj: Record<string, unknown> | null): boolean {
-  if (!obj) return false;
+  if (!obj || obj.ok === false) return false;
   if (obj.ok === true) return true;
   return typeof obj.summary === 'string' && obj.summary.trim().length > 0 && typeof obj.body === 'string' && obj.body.trim().length > 0;
 }
@@ -141,10 +141,34 @@ async function probeGoogle(apiKey: string, model: string, grounding: boolean, se
   return 'HTTP 200 JSON ok';
 }
 
-async function runProbe(provider: ModelVendor, apiKey: string, model: string, grounding: boolean, secrets: string[]): Promise<SmokeResult> {
+async function probeXai(apiKey: string, model: string, grounding: boolean, secrets: string[]): Promise<string> {
+  if (grounding) throw new Error('Live web grounding is not supported via direct xAI chat/completions');
+  const bareModel = model.replace(/^(?:x-ai|xai)\//i, '');
+  const json = (await postJson(
+    'https://api.x.ai/v1/chat/completions',
+    { Authorization: `Bearer ${apiKey}` },
+    {
+      model: bareModel,
+      max_tokens: 128,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' },
+        { role: 'user', content: 'Return ONLY JSON: {"ok":true,"summary":"ok"}.' },
+      ],
+    },
+    secrets,
+  )) as { choices?: Array<{ message?: { content?: string } }> };
+  const parsed = parseJsonObject(json.choices?.[0]?.message?.content ?? '');
+  if (!parsed || parsed.ok !== true || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
+    throw new Error('Invalid structured JSON output');
+  }
+  return 'HTTP 200 JSON ok';
+}
+
+async function runProbe(provider: HostedSeatVendor, apiKey: string, model: string, grounding: boolean, secrets: string[]): Promise<SmokeResult> {
   const started = Date.now();
   try {
-    const fn = provider === 'anthropic' ? probeAnthropic : provider === 'openai' ? probeOpenAI : probeGoogle;
+    const fn = provider === 'anthropic' ? probeAnthropic : provider === 'openai' ? probeOpenAI : provider === 'google' ? probeGoogle : probeXai;
     const detail = await fn(apiKey, model, grounding, secrets);
     return { provider, mode: grounding ? 'grounding' : 'json', model, ok: true, latencyMs: Date.now() - started, detail };
   } catch (err) {
@@ -155,14 +179,15 @@ async function runProbe(provider: ModelVendor, apiKey: string, model: string, gr
 
 async function main(): Promise<void> {
   const testGrounding = process.argv.slice(2).includes('--grounding');
-  const allConfigs: Array<{ provider: ModelVendor; apiKey: string; model: string }> = [
+  const allConfigs: Array<{ provider: HostedSeatVendor; apiKey: string; model: string }> = [
     { provider: 'anthropic', apiKey: (process.env.ANTHROPIC_API_KEY ?? '').trim(), model: (process.env.HOSTED_ANTHROPIC_MODEL ?? '').trim() || HOSTED_DEFAULT_MODELS.anthropic },
     { provider: 'openai', apiKey: (process.env.OPENAI_API_KEY ?? '').trim(), model: (process.env.HOSTED_OPENAI_MODEL ?? '').trim() || HOSTED_DEFAULT_MODELS.openai },
     { provider: 'google', apiKey: (process.env.GEMINI_API_KEY ?? '').trim(), model: (process.env.HOSTED_GEMINI_MODEL ?? '').trim() || HOSTED_DEFAULT_MODELS.google },
+    { provider: 'xai', apiKey: (process.env.XAI_API_KEY ?? '').trim(), model: (process.env.HOSTED_XAI_MODEL ?? '').trim() || HOSTED_DEFAULT_XAI_MODEL },
   ];
   const configs = allConfigs.filter((c) => c.apiKey.length > 0);
   if (configs.length === 0) {
-    console.error('No cloud provider API keys configured. Set at least one of ANTHROPIC_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY.');
+    console.error('No cloud provider API keys configured. Set at least one of ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or XAI_API_KEY.');
     process.exit(1);
   }
   const secrets = configs.map((c) => c.apiKey);

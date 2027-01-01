@@ -559,21 +559,29 @@ function StudioApp() {
     if (res.ok && workspaceRef.current === reqWorkspace) await loadData();
   };
 
-  const handleRecoverChair = async (action: 'retry_assignment' | 'reassign_chair', chair?: string) => {
+  const handleRecoverChair = async (action: 'retry_assignment' | 'reassign_chair' | 'open_critique', chair?: string, budgetCapUsd?: number) => {
     if (!activeCouncil) return;
     const needsPaidOptIn = action === 'reassign_chair' && chair === 'hub-chair' && (!activeCouncil.allowPaidCloudSeats || activeCouncil.budgetCapUsd <= 0);
     const body: Record<string, unknown> = { action, expectedBriefRevision: activeCouncil.briefRevision, ...(chair ? { chair } : {}) };
     if (needsPaidOptIn) {
-      const cap = activeCouncil.budgetCapUsd > 0 ? activeCouncil.budgetCapUsd : 10;
+      const cap = budgetCapUsd ?? (activeCouncil.budgetCapUsd > 0 ? activeCouncil.budgetCapUsd : 10);
       if (!window.confirm(`Enable paid Built-in Hub Chair with a $${cap.toFixed(2)} spend cap to resume this council?`)) return;
       body.allowPaidCloudSeats = true;
       body.budgetCapUsd = cap;
+    } else if (budgetCapUsd !== undefined && budgetCapUsd > activeCouncil.budgetCapUsd) {
+      if (!window.confirm(`Raise council spend cap from $${activeCouncil.budgetCapUsd.toFixed(2)} to $${budgetCapUsd.toFixed(2)} and retry?`)) return;
+      body.budgetCapUsd = budgetCapUsd;
     }
     const res = await fetch(`/api/councils/${encodeURIComponent(activeCouncil.id)}/recover`, {
       method: 'POST', headers: authHeaders, credentials: 'include', body: JSON.stringify(body),
     });
-    if (res.ok) { setNotice('Chair assignment recovered without restarting Round 1.'); await loadData(); }
-    else { const err = (await res.json().catch(() => ({}))) as { error?: string }; setNotice(err.error || 'Chair recovery failed.'); }
+    if (res.ok) {
+      setNotice(action === 'open_critique' ? 'Opened Round-2 peer critique on current draft.' : 'Chair assignment recovered without restarting Round 1.');
+      await loadData();
+    } else {
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      setNotice(err.error || 'Recovery action failed.');
+    }
   };
 
   const handleToggleArchive = async (councilId: string, archived: boolean) => {
