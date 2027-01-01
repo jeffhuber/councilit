@@ -29,7 +29,7 @@ describe('Milestone 5b PR 3: Email-to-Council Intake & PDF Readout Replies', () 
       ? (sent.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>), new Response('{"id":"re_1"}', { status: 200 })) : new Response('not found', { status: 404 });
     const hub = createHubApp({
       ownerAdminKey: 'owner-k', publicBaseUrl: 'https://councilit.ai',
-      googleAuth: { userWorkspaces: { 'jeff@example.com': ['personal', 'family', 'triatomic'], 'angel@example.com': ['angel', 'family'] } },
+      googleAuth: { userWorkspaces: { 'jeff@example.com': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true }, 'angel@example.com': ['angel', 'family'] } },
       emailIntake: { webhookSecret: WEBHOOK_SECRET, resendApiKey: 're_test', fetchImpl: mockFetch },
     });
     const baseUrl = await listen(hub);
@@ -93,7 +93,7 @@ describe('Milestone 5b PR 3: Email-to-Council Intake & PDF Readout Replies', () 
     };
     const hub = createHubApp({
       store: new MemoryCouncilStore(), ownerAdminKey: 'owner-k', publicBaseUrl: 'https://councilit.ai',
-      googleAuth: { userWorkspaces: { 'jeff@example.com': ['personal', 'family', 'triatomic'] } },
+      googleAuth: { userWorkspaces: { 'jeff@example.com': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true } } },
       cloudProviders: { anthropicApiKey: 'a-key', openaiApiKey: 'o-key', geminiApiKey: 'g-key', fetchImpl: mockFetch },
       pdfExtractImpl: async () => 'Itinerary budget: $1,800 max for 2 nights.',
       emailIntake: { webhookSecret: WEBHOOK_SECRET, resendApiKey: 're_test', allowPaidCloud: true, fetchImpl: mockFetch },

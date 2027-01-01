@@ -13,7 +13,7 @@ describe('M11.2a — Per-User Quotas & Global $50/day Hub Spend Circuit Breaker'
       ownerAdminKey: 'owner-secret-q', publicBaseUrl: 'http://127.0.0.1:0', cloudProviders: { dailySpendCapUsd: 50.0 },
       googleAuth: {
         sessionSecret: 'quota-sess-sec',
-        userWorkspaces: { 'owner@example.com': ['personal'], 'beta@example.com': { workspaces: ['u_beta01'], finalizeWorkspaces: ['u_beta01'] } },
+        userWorkspaces: { 'owner@example.com': { workspaces: ['personal'], isAdmin: true }, 'beta@example.com': { workspaces: ['u_beta01'], finalizeWorkspaces: ['u_beta01'] } },
       },
     });
     await hub.store.ensureWorkspaces(['u_beta01']);

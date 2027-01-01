@@ -31,7 +31,7 @@ describe('Admin Access Control & Multiplayer Human Rooms', () => {
       ownerAdminKey: 'owner-secret', publicBaseUrl: 'http://localhost',
       googleAuth: {
         clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch,
-        userWorkspaces: { 'jeff@example.com': ['personal', 'family', 'triatomic'], 'angel@example.com': ['angel', 'family'] },
+        userWorkspaces: { 'jeff@example.com': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true }, 'angel@example.com': ['angel', 'family'] },
         onSessionRevoked: (id) => revokedIds.push(id),
       },
     });

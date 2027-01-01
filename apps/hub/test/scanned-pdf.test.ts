@@ -187,7 +187,7 @@ describe('Milestone 7: Scanned-PDF pdftoppm Vision Fallback', () => {
         : new Response('not found', { status: 404 });
     const hub = createHubApp({
       ownerAdminKey: 'owner-k', publicBaseUrl: 'https://councilit.ai',
-      googleAuth: { userWorkspaces: { 'jeff@example.com': ['personal'] } },
+      googleAuth: { userWorkspaces: { 'jeff@example.com': { workspaces: ['personal'], isAdmin: true } } },
       ...(hasPoppler ? {} : { pdfExtractImpl: async () => '', pdfRenderPagesImpl: async () => [buildJpeg(false)] }),
       emailIntake: { webhookSecret: WEBHOOK_SECRET, resendApiKey: 're_test', fetchImpl: mockFetch },
     });

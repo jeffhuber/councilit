@@ -20,7 +20,7 @@ describe('M11.1 — Safe Empty Workspace Cleanup', () => {
       googleAuth: {
         sessionSecret: 'm11-session-secret',
         userWorkspaces: {
-          'owner@example.com': ['personal'],
+          'owner@example.com': { workspaces: ['personal'], isAdmin: true },
           'seeded@example.com': ['seeded_ws'],
         },
       },
