@@ -876,13 +876,27 @@ export function buildCouncilCompletionContract(params: {
                     : `Wait for active '${council.status}' phase to complete.`;
   const origin = warRoomBaseUrl.replace(/\/+$/, '');
   const quorumMet = assurance.verifiedVendorCount >= Math.max(2, council.quorumCount);
+  const acceptedCleanly =
+    council.status === 'ready_to_accept' ||
+    (council.status === 'accepted' &&
+      council.accepted?.draftHash === latestDraft?.draftHash &&
+      (council.accepted?.acceptedFromStatus === undefined || council.accepted.acceptedFromStatus === 'ready_to_accept'));
+  const hasPendingCurrentAssignments = council.assignments.some(
+    (a) => a.briefRevision === council.briefRevision && a.status === 'active',
+  );
+  const gateBlockedByHint =
+    latestDraft?.gateOutcomeHint === 'needs_evidence' || latestDraft?.gateOutcomeHint === 'needs_preference';
   const protocolComplete =
     !hasSealedRound &&
     assurance.draftReady &&
     quorumMet &&
+    acceptedCleanly &&
+    !hasPendingCurrentAssignments &&
+    !gateBlockedByHint &&
+    openOwnerQuestionsCount === 0 &&
     assurance.assuranceLevel !== 'advisory_insufficient_quorum' &&
-    (council.status === 'ready_to_accept' || council.status === 'accepted') &&
     openBlockingFindingsCount === 0 &&
+    (critiqueVerification.requiredCount === 0 || critiqueVerification.missingCritics.length === 0) &&
     (!critiqueRequired || critiqueVerification.allParticipatingVendorsCritiqued);
   return {
     councilId: council.id,

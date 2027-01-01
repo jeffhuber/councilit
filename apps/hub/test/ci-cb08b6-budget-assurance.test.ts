@@ -1,6 +1,7 @@
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  acceptDraft,
   createCouncil,
   getAssuranceSummary,
   proposeDraft,
@@ -109,10 +110,18 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     expect(c.status).toBe('critiquing');
     expect(getAssuranceSummary(c).assuranceLevel).toBe('advisory_insufficient_quorum');
     expect(getAssuranceSummary(c).draftReady).toBe(true);
-    // Even if force-accepted early before critiques complete, a thorough council must NOT be labeled verified_council!
-    const earlyAccepted = structuredClone(c);
-    earlyAccepted.status = 'accepted';
-    expect(getAssuranceSummary(earlyAccepted).assuranceLevel).toBe('advisory_insufficient_quorum');
+    // Force-accepting a draft from critiquing or needs_evidence must NOT report protocolComplete or verified_council
+    const forceAccepted = structuredClone(c);
+    acceptDraft(forceAccepted, 'owner', forceAccepted.drafts[0].draftHash);
+    expect(forceAccepted.accepted?.acceptedFromStatus).toBe('critiquing');
+    expect(getAssuranceSummary(forceAccepted).assuranceLevel).toBe('advisory_insufficient_quorum');
+    const forceContract = buildCouncilCompletionContract({
+      council: forceAccepted,
+      warRoomBaseUrl: 'https://councilit.ai',
+      capabilities: HOSTED_CAPS,
+      includeChairDiagnostics: true,
+    });
+    expect(forceContract.protocolComplete).toBe(false);
 
     // All 4 critics sign off -> transitions to ready_to_accept -> now verified_council & protocolComplete!
     const draftHash = c.drafts[0].draftHash;
