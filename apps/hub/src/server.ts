@@ -427,6 +427,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       runner: runnerBroker.getStatus!(ws),
       hostedProviders: cloudSeats.getConfiguredProviders(),
       hostedProviderSources: cloudSeats.getProviderSources(),
+      xaiConfigured: cloudSeats.isVendorConfigured('xai'),
     }),
     onCouncilMutated: emitCouncilUpdate,
     onHostedCloudTrigger: triggerHostedCloudAsync,
@@ -1049,6 +1050,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       capabilities: {
         runner: runnerBroker.getStatus!(council.workspaceId),
         hostedProviders: cloudSeats.getConfiguredProviders(),
+        xaiConfigured: cloudSeats.isVendorConfigured('xai'),
         hasDevinWebhook: Boolean(wakes.resolveDevinWebhook(council.workspaceId)),
       },
       chairTokenStatus,
@@ -1074,6 +1076,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         const runtimeCaps = {
           runner: runnerBroker.getStatus!(council.workspaceId),
           hostedProviders: cloudSeats.getConfiguredProviders(),
+          xaiConfigured: cloudSeats.isVendorConfigured('xai'),
           hasDevinWebhook: Boolean(wakes.resolveDevinWebhook(council.workspaceId)),
         };
         let newChairSeat;

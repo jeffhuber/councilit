@@ -1,23 +1,25 @@
-import { estimateTokenCostUsd, resolveGatewayModelSlug, type GatewayKind, type ModelVendor } from '@councilit/shared';
+import { estimateTokenCostUsd, resolveGatewayModelSlug, type GatewayKind, type HostedSeatVendor } from '@councilit/shared';
 import { buildOpenAiResponseFormat, type StructuredOutputMode } from './openai.js';
 import { readProviderErrorDetail, type LlmCallResult, type ProviderCallContext } from './types.js';
 
 export const VERCEL_AI_GATEWAY_URL = 'https://ai-gateway.vercel.sh/v1/chat/completions';
 export const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions';
+export const XAI_API_URL = 'https://api.x.ai/v1/chat/completions';
 const OPENROUTER_WEB_SEARCH_FEE_USD = 0.02;
 
 export async function callGatewayProvider(
-  gateway: GatewayKind,
-  vendor: ModelVendor,
+  gateway: GatewayKind | 'xai_direct',
+  vendor: HostedSeatVendor,
   ctx: ProviderCallContext,
   mode: StructuredOutputMode,
   isDesign: boolean,
 ): Promise<LlmCallResult> {
   const isOpenRouter = gateway === 'openrouter';
-  if (!ctx.apiKey) throw new Error(`${isOpenRouter ? 'OPENROUTER_API_KEY' : 'AI_GATEWAY_API_KEY'} not configured`);
-  const url = isOpenRouter ? OPENROUTER_URL : VERCEL_AI_GATEWAY_URL;
-  const label = isOpenRouter ? 'OpenRouter' : 'Vercel AI Gateway';
-  const gatewayModel = resolveGatewayModelSlug(ctx.modelId, gateway, vendor);
+  const isXaiDirect = gateway === 'xai_direct';
+  if (!ctx.apiKey) throw new Error(`${isXaiDirect ? 'XAI_API_KEY' : isOpenRouter ? 'OPENROUTER_API_KEY' : 'AI_GATEWAY_API_KEY'} not configured`);
+  const url = isXaiDirect ? XAI_API_URL : isOpenRouter ? OPENROUTER_URL : VERCEL_AI_GATEWAY_URL;
+  const label = isXaiDirect ? 'xAI' : isOpenRouter ? 'OpenRouter' : 'Vercel AI Gateway';
+  const gatewayModel = isXaiDirect ? ctx.modelId.replace(/^(?:x-ai|xai)\//i, '') : resolveGatewayModelSlug(ctx.modelId, gateway, vendor);
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${ctx.apiKey}`,
@@ -72,7 +74,14 @@ export async function callGatewayProvider(
   }
   const json = (await res.json()) as {
     choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> } }>;
-    usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number };
+    usage?: {
+      prompt_tokens?: number;
+      completion_tokens?: number;
+      total_tokens?: number;
+      completion_tokens_details?: { reasoning_tokens?: number };
+      cost?: number;
+      cost_in_usd_ticks?: number;
+    };
   };
   const rawContent = json.choices?.[0]?.message?.content;
   const text = typeof rawContent === 'string'
@@ -82,11 +91,33 @@ export async function callGatewayProvider(
     typeof json.usage?.prompt_tokens === 'number' && Number.isFinite(json.usage.prompt_tokens) && json.usage.prompt_tokens >= 0 &&
     typeof json.usage?.completion_tokens === 'number' && Number.isFinite(json.usage.completion_tokens) && json.usage.completion_tokens >= 0;
   const inputTokens = hasTokens ? json.usage!.prompt_tokens! : ctx.fallbackInputTokens;
-  const outputTokens = hasTokens ? json.usage!.completion_tokens! : ctx.maxOutputTokens;
+  const rawCompletionTokens = hasTokens ? json.usage!.completion_tokens! : ctx.maxOutputTokens;
+  const reasoningTokens =
+    hasTokens &&
+    typeof json.usage?.completion_tokens_details?.reasoning_tokens === 'number' &&
+    Number.isFinite(json.usage.completion_tokens_details.reasoning_tokens) &&
+    json.usage.completion_tokens_details.reasoning_tokens > 0
+      ? json.usage.completion_tokens_details.reasoning_tokens
+      : 0;
+  const totalTokens = json.usage?.total_tokens;
+  const outputTokens =
+    hasTokens &&
+    reasoningTokens > 0 &&
+    typeof totalTokens === 'number' &&
+    Number.isFinite(totalTokens) &&
+    totalTokens >= inputTokens + rawCompletionTokens + reasoningTokens
+      ? rawCompletionTokens + reasoningTokens
+      : rawCompletionTokens;
   const searchFeeUsd = usedSearch ? OPENROUTER_WEB_SEARCH_FEE_USD : 0;
-  const reportedCost = json.usage?.cost;
+  const reportedTicks = isXaiDirect ? json.usage?.cost_in_usd_ticks : undefined;
+  const reportedCost =
+    typeof json.usage?.cost === 'number' && Number.isFinite(json.usage.cost) && json.usage.cost >= 0
+      ? json.usage.cost
+      : typeof reportedTicks === 'number' && Number.isFinite(reportedTicks) && reportedTicks >= 0
+        ? reportedTicks / 1e10
+        : undefined;
   const promptUsed = usedSearch ? ctx.userPrompt : ctx.useWebSearch ? ctx.stripWebGroundingNote(ctx.userPrompt) : ctx.userPrompt;
-  const costUsd = typeof reportedCost === 'number' && Number.isFinite(reportedCost) && reportedCost >= 0
+  const costUsd = reportedCost !== undefined
     ? reportedCost
     : hasTokens ? estimateTokenCostUsd(ctx.modelId, inputTokens, outputTokens) + searchFeeUsd : ctx.estimateFallbackCostUsd(promptUsed, usedSearch);
   return { text, modelId: ctx.modelId, inputTokens, outputTokens, costUsd };

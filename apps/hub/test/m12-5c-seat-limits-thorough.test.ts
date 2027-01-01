@@ -43,7 +43,7 @@ describe('Milestone 12.5c: Seat-Declared Limitations & Unthrottled Thorough Reas
       fetchImpl: makeFetch('openai', { status: 'completed', output_text: '{"summary":"s","body":"b"}', output: [], usage: { input_tokens: 50, output_tokens: 50 } }),
       responseFormat: buildOpenAiResponseFormat('proposer', false),
     });
-    expect(captured.openai!.reasoning).toEqual({ effort: 'low' });
+    expect(captured.openai!.reasoning).toEqual({ effort: 'medium' });
     expect(captured.openai!.max_tool_calls).toBe(8);
 
     const geminiRes = await callGeminiProvider({
@@ -55,7 +55,7 @@ describe('Milestone 12.5c: Seat-Declared Limitations & Unthrottled Thorough Reas
       }),
       responseSchema: { type: 'OBJECT', properties: {} },
     });
-    expect((captured.gemini!.generationConfig as Record<string, unknown>).thinkingConfig).toEqual({ thinkingBudget: 1536 });
+    expect((captured.gemini!.generationConfig as Record<string, unknown>).thinkingConfig).toEqual({ thinkingBudget: 4096 });
     expect(geminiRes.outputTokens).toBe(450);
 
     await callGatewayProvider('openrouter', 'openai', {

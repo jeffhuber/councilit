@@ -24,7 +24,7 @@ describe('Hosted Thorough Mode, Round-3 Cliff & Issue #14 Security Hardening', (
       if (url.includes('api.anthropic.com')) {
         const reqJson = JSON.parse(bodyStr) as { max_tokens?: number; messages?: Array<{ content?: string }> };
         if (bodyStr.includes('emit_chair_draft')) {
-          expect(reqJson.max_tokens).toBe(6400);
+          expect(reqJson.max_tokens).toBe(16384);
           chairCallCount += 1;
           const usrJson = JSON.parse(reqJson.messages?.[0]?.content ?? '{}') as { openBlockingFindings?: Array<{ id: string }> };
           const dispositions = (usrJson.openBlockingFindings ?? []).map((f) => ({
@@ -60,7 +60,7 @@ describe('Hosted Thorough Mode, Round-3 Cliff & Issue #14 Security Hardening', (
       if (url.includes('api.openai.com')) {
         const isCritic = bodyStr.includes('adversarial Round-2 peer critic');
         const reqBody = JSON.parse(bodyStr) as { max_completion_tokens?: number };
-        expect(reqBody.max_completion_tokens).toBe(4096);
+        expect(reqBody.max_completion_tokens).toBe(8192);
         const payload = isCritic
           ? {
               summary: 'OpenAI R2 critique: missing battery lifespan check.',
@@ -76,7 +76,7 @@ describe('Hosted Thorough Mode, Round-3 Cliff & Issue #14 Security Hardening', (
       }
       const isCritic = bodyStr.includes('adversarial Round-2 peer critic');
       const reqBody = JSON.parse(bodyStr) as { generationConfig?: { maxOutputTokens?: number; responseSchema?: { required?: string[] } } };
-      expect(reqBody.generationConfig?.maxOutputTokens).toBe(4096);
+      expect(reqBody.generationConfig?.maxOutputTokens).toBe(8192);
       expect(reqBody.generationConfig?.responseSchema?.required).toEqual(
         isCritic ? ['summary', 'body', 'signOff', 'findings'] : ['summary', 'body'],
       );
@@ -222,7 +222,7 @@ describe('Hosted Thorough Mode, Round-3 Cliff & Issue #14 Security Hardening', (
       if (url.includes('api.openai.com')) {
         const isCritic = bodyStr.includes('adversarial Round-2 peer critic');
         const reqBody = JSON.parse(bodyStr) as { max_completion_tokens?: number };
-        expect(reqBody.max_completion_tokens).toBe(4096);
+        expect(reqBody.max_completion_tokens).toBe(8192);
         const payload = isCritic
           ? {
               summary: 'P1 gap found',

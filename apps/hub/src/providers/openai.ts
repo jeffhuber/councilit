@@ -69,7 +69,7 @@ export async function callOpenAiProvider(
 ): Promise<LlmCallResult> {
   if (!ctx.apiKey) throw new Error('OPENAI_API_KEY not configured');
   const isReasoningModel = /^(o\d|gpt-5)/i.test(ctx.modelId);
-  const reasoningEffort = ctx.thorough ? (ctx.maxOutputTokens >= 6000 ? 'medium' : 'low') : 'minimal';
+  const reasoningEffort = ctx.thorough ? (ctx.maxOutputTokens >= 12000 ? 'high' : 'medium') : 'low';
   const maxSearchCalls = ctx.thorough ? 8 : 3;
   const docs = ctx.documents ?? [];
   const hasMedia = ctx.images.length > 0 || docs.length > 0;
