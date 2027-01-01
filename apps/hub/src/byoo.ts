@@ -4,7 +4,6 @@ import {
   HOSTED_DEFAULT_MODELS,
   isConcreteOllamaFamily,
   isContributionVendorVerified,
-  isSeatVendorVerified,
   normalizeVendor,
   ProtocolError,
   type AssuranceLevel,
@@ -451,10 +450,13 @@ export function buildCouncilCompletionContract(params: {
   });
   const completedSet = new Set(completedCritics);
   const missingCritics = requiredCritics.filter((seatId) => !completedSet.has(seatId));
-  const requiredVerifiedVendors = new Set(
-    requiredCriticSeats
-      .filter((s) => isSeatVendorVerified(council, s) && normalizeVendor(s.vendor) !== 'custom')
-      .map((s) => normalizeVendor(s.vendor)),
+  const verifiedCompletedCritics = completedCritics.filter((seatId) =>
+    directCritiques.some(
+      (c) =>
+        c.seatId === seatId &&
+        isContributionVendorVerified(council, c) &&
+        normalizeVendor(c.vendor) !== 'custom',
+    ),
   );
   const verifiedCriticVendors = Array.from(
     new Set(
@@ -463,10 +465,6 @@ export function buildCouncilCompletionContract(params: {
         .map((c) => normalizeVendor(c.vendor)),
     ),
   );
-  const verifiedVendorSet = new Set(verifiedCriticVendors);
-  const allVerifiedPresent =
-    requiredVerifiedVendors.size > 0 &&
-    Array.from(requiredVerifiedVendors).every((v) => verifiedVendorSet.has(v));
   const exposeCriticIdentities = includeChairDiagnostics && !hasSealedRound;
   const critiqueVerification: CritiqueVerificationSummary = {
     required: critiqueRequired,
@@ -476,7 +474,10 @@ export function buildCouncilCompletionContract(params: {
     completedCritics: exposeCriticIdentities ? completedCritics : [],
     missingCritics: exposeCriticIdentities ? missingCritics : [],
     verifiedCriticVendors: exposeCriticIdentities ? verifiedCriticVendors : [],
-    allParticipatingVendorsCritiqued: requiredCritics.length > 0 && missingCritics.length === 0 && allVerifiedPresent,
+    allParticipatingVendorsCritiqued:
+      requiredCritics.length > 0 &&
+      missingCritics.length === 0 &&
+      verifiedCompletedCritics.length === requiredCritics.length,
     resolvedBlockingFindings,
     openBlockingFindings: openBlockingFindingsCount,
   };

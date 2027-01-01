@@ -1945,7 +1945,7 @@ export function mountMcpEndpoint(
                 chairReadiness: assessChairReadiness({ chairSeat: exChairSeat, allowPaidCloudSeats: Boolean(wsExisting.allowPaidCloudSeats), capabilities: runtimeCaps, tokenStatus: exTokenStatus }),
                 enableWebGrounding: Boolean(wsExisting.enableWebGrounding),
                 attachmentsCount: wsExisting.attachments?.length ?? 0,
-                decisionMemoryAttached: Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
+                decisionMemoryAttached: raw.includeDecisionMemory === true && Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
                 wakes: [],
               },
             };

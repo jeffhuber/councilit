@@ -34,22 +34,25 @@ describe('MCP Multimodal Attachments & Critique Verification', () => {
   afterAll(async () => { await hub.close(); });
 
   it('ingests photo/PDF attachments with fail-closed PII scanning on MCP council_start and verifies vendor critique coverage without leaking peer identities', async () => {
-    // Reject PII inside attachment text unless exact acknowledgment_hash is supplied
-    const piiCall = await rpc('tools/call', {
-      name: 'council_start',
-      arguments: {
-        title: 'Gate Quote Check',
-        problem: 'Evaluate contractor quote attachment.',
-        panel: 'manual',
-        attachments: [{
-          filename: 'notes.txt',
-          mimeType: 'text/plain',
-          contentBase64: Buffer.from('API key sk-proj-abc123456789012345678901234567890', 'utf8').toString('base64'),
-        }],
-      },
-    });
+    // Reject PII inside attachment text unless exact acknowledgment_hash is supplied (boolean acknowledge_sensitive_data alone must not bypass)
+    const piiArgs = {
+      title: 'Gate Quote Check',
+      problem: 'Evaluate contractor quote attachment.',
+      panel: 'manual',
+      attachments: [{
+        filename: 'notes.txt',
+        mimeType: 'text/plain',
+        contentBase64: Buffer.from('API key sk-proj-abc123456789012345678901234567890', 'utf8').toString('base64'),
+      }],
+    };
+    const piiCall = await rpc('tools/call', { name: 'council_start', arguments: { ...piiArgs, acknowledge_sensitive_data: true } });
     expect(piiCall.error?.data?.code).toBe('SENSITIVE_DATA_DETECTED');
     expect(piiCall.error?.data?.acknowledgmentHash).toMatch(/^sha256:/);
+    const piiOverride = await rpc('tools/call', {
+      name: 'council_start',
+      arguments: { ...piiArgs, id: 'CI-MCP-PII-ACK', acknowledgment_hash: piiCall.error!.data!.acknowledgmentHash },
+    });
+    expect(piiOverride.error).toBeUndefined();
 
     // Accept PNG photo + PDF spec cleanly
     const start = await rpc('tools/call', {
@@ -159,6 +162,39 @@ describe('MCP Multimodal Attachments & Critique Verification', () => {
       allParticipatingVendorsCritiqued: true,
       resolvedBlockingFindings: 1,
       openBlockingFindings: 0,
+    });
+
+    // Unverified critic seats must NOT produce allParticipatingVendorsCritiqued=true even when completed
+    await rpc('tools/call', {
+      name: 'council_start',
+      arguments: {
+        id: 'CI-MCP-UNVERIFIED-CRITIC',
+        title: 'Unverified Critic Guard',
+        problem: 'Ensure unverified critics do not attest full vendor coverage.',
+        deliberationDepth: 'thorough',
+        seats: [
+          { seatId: 'hub-chair', displayName: 'Chair', vendor: 'anthropic', vendorVerified: true, modelId: 'claude-sonnet-4-6', wakeMode: 'manual', role: 'chair' },
+          { seatId: 'seat-v', displayName: 'Claude', vendor: 'anthropic', vendorVerified: true, modelId: 'claude-sonnet-4-6', wakeMode: 'manual', role: 'proposer' },
+          { seatId: 'seat-u', displayName: 'Unverified Custom', vendor: 'custom', vendorVerified: false, modelId: 'custom-bot', wakeMode: 'manual', role: 'proposer' },
+        ],
+        chairSeatId: 'hub-chair',
+      },
+    });
+    const unv = (await hub.store.getCouncil('CI-MCP-UNVERIFIED-CRITIC'))!;
+    submitContribution(unv, { seatId: 'seat-v', expectedBriefRevision: 1, kind: 'proposal', summary: 'A', body: 'A' });
+    submitContribution(unv, { seatId: 'seat-u', expectedBriefRevision: 1, kind: 'proposal', summary: 'B', body: 'B' });
+    if (unv.status === 'round1_blind') closeBlindRound(unv);
+    const uv1 = proposeDraft(unv, { chairSeatId: 'hub-chair', expectedBriefRevision: 1, markdown: '# v1', whatCouldChange: 'x', versionNote: 'v1', openCritiqueRound: true });
+    submitContribution(unv, { seatId: 'seat-v', expectedBriefRevision: 1, expectedDraftHash: uv1.draftHash, kind: 'sign_off', summary: 'ok', body: 'ok', signOff: true });
+    submitContribution(unv, { seatId: 'seat-u', expectedBriefRevision: 1, expectedDraftHash: uv1.draftHash, kind: 'sign_off', summary: 'ok', body: 'ok', signOff: true });
+    await hub.store.saveCouncil(unv);
+    const readUnv = JSON.parse((await rpc('tools/call', { name: 'council_read', arguments: { council_id: 'CI-MCP-UNVERIFIED-CRITIC' } })).result!.content![0].text) as {
+      completion: { critiqueVerification: { completedCount: number; missingCritics: string[]; allParticipatingVendorsCritiqued: boolean } };
+    };
+    expect(readUnv.completion.critiqueVerification).toMatchObject({
+      completedCount: 2,
+      missingCritics: [],
+      allParticipatingVendorsCritiqued: false,
     });
   });
 });
