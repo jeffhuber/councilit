@@ -3,6 +3,8 @@ import {
   getOllamaModelFamily,
   HOSTED_DEFAULT_MODELS,
   isConcreteOllamaFamily,
+  isContributionVendorVerified,
+  isSeatVendorVerified,
   normalizeVendor,
   ProtocolError,
   type AssuranceLevel,
@@ -347,6 +349,19 @@ export interface DecisionReference {
   scope: 'text_only_no_external_action';
 }
 
+export interface CritiqueVerificationSummary {
+  required: boolean;
+  requiredCount: number;
+  completedCount: number;
+  requiredCritics: string[];
+  completedCritics: string[];
+  missingCritics: string[];
+  verifiedCriticVendors: string[];
+  allParticipatingVendorsCritiqued: boolean;
+  resolvedBlockingFindings: number;
+  openBlockingFindings: number;
+}
+
 export interface CouncilCompletionContract {
   councilId: string;
   briefRevision: number;
@@ -364,6 +379,7 @@ export interface CouncilCompletionContract {
   openBlockingFindingsCount: number;
   openOwnerQuestionsCount: number;
   handoffCount: number;
+  critiqueVerification: CritiqueVerificationSummary;
   terminal: boolean;
   recommendedNextAction: string;
   warRoomUrl: string;
@@ -396,9 +412,74 @@ export function buildCouncilCompletionContract(params: {
     ? diagnoseCouncilBlocker({ council, capabilities, chairTokenStatus })
     : { blockerCode: 'NONE', detail: `Council is ${council.status}.` };
   const hasSealedRound = council.status === 'round1_blind' || council.contributions.some((c) => c.sealed && !c.stale);
-  const openBlockingFindingsCount = hasSealedRound
-    ? 0
-    : council.findings.filter((f) => f.status === 'open' && (f.severity === 'P0' || f.severity === 'P1')).length;
+  const blockingFindings = hasSealedRound
+    ? []
+    : council.findings.filter((f) => f.severity === 'P0' || f.severity === 'P1');
+  const openBlockingFindingsCount = blockingFindings.filter((f) => f.status === 'open').length;
+  const resolvedBlockingFindings = blockingFindings.filter((f) => f.status === 'accepted' || f.status === 'rejected').length;
+  const critiqueRequired = council.deliberationDepth === 'thorough';
+  const revCritiques = hasSealedRound
+    ? []
+    : council.assignments.filter((a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision);
+  const latestCritiqueDraftHash = revCritiques.at(-1)?.draftHash ?? null;
+  const targetCritiques = latestCritiqueDraftHash
+    ? revCritiques.filter((a) => a.draftHash === latestCritiqueDraftHash)
+    : [];
+  const nonChairSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  const requiredCriticSeats = critiqueRequired
+    ? nonChairSeats
+    : nonChairSeats.filter((s) => targetCritiques.some((a) => a.seatId === s.seatId));
+  const requiredCritics = requiredCriticSeats.map((s) => s.seatId);
+  const directCritiques =
+    hasSealedRound || !latestCritiqueDraftHash
+      ? []
+      : council.contributions.filter(
+          (c) =>
+            (c.kind === 'critique' || c.kind === 'sign_off') &&
+            !c.stale &&
+            !c.sealed &&
+            c.provenance !== 'relayed_by_orchestrator' &&
+            c.briefRevision === council.briefRevision &&
+            c.draftHash === latestCritiqueDraftHash,
+        );
+  const completedCritics = requiredCritics.filter((seatId) => {
+    const seatAsgns = targetCritiques.filter((a) => a.seatId === seatId);
+    const lastCompletedIdx = seatAsgns.map((a) => a.status).lastIndexOf('completed');
+    if (lastCompletedIdx < 0) return false;
+    if (seatAsgns.slice(lastCompletedIdx + 1).some((a) => a.status !== 'completed')) return false;
+    return directCritiques.some((c) => c.seatId === seatId);
+  });
+  const completedSet = new Set(completedCritics);
+  const missingCritics = requiredCritics.filter((seatId) => !completedSet.has(seatId));
+  const requiredVerifiedVendors = new Set(
+    requiredCriticSeats
+      .filter((s) => isSeatVendorVerified(council, s) && normalizeVendor(s.vendor) !== 'custom')
+      .map((s) => normalizeVendor(s.vendor)),
+  );
+  const verifiedCriticVendors = Array.from(
+    new Set(
+      directCritiques
+        .filter((c) => completedSet.has(c.seatId) && isContributionVendorVerified(council, c) && normalizeVendor(c.vendor) !== 'custom')
+        .map((c) => normalizeVendor(c.vendor)),
+    ),
+  );
+  const verifiedVendorSet = new Set(verifiedCriticVendors);
+  const allVerifiedPresent =
+    requiredVerifiedVendors.size > 0 &&
+    Array.from(requiredVerifiedVendors).every((v) => verifiedVendorSet.has(v));
+  const exposeCriticIdentities = includeChairDiagnostics && !hasSealedRound;
+  const critiqueVerification: CritiqueVerificationSummary = {
+    required: critiqueRequired,
+    requiredCount: requiredCritics.length,
+    completedCount: completedCritics.length,
+    requiredCritics: exposeCriticIdentities ? requiredCritics : [],
+    completedCritics: exposeCriticIdentities ? completedCritics : [],
+    missingCritics: exposeCriticIdentities ? missingCritics : [],
+    verifiedCriticVendors: exposeCriticIdentities ? verifiedCriticVendors : [],
+    allParticipatingVendorsCritiqued: requiredCritics.length > 0 && missingCritics.length === 0 && allVerifiedPresent,
+    resolvedBlockingFindings,
+    openBlockingFindings: openBlockingFindingsCount,
+  };
   const openOwnerQuestionsCount = council.ownerQueue.filter((q) => q.status === 'open').length;
   const terminal = council.status === 'accepted' || council.status === 'killed';
   const recommendedNextAction =
@@ -435,6 +516,7 @@ export function buildCouncilCompletionContract(params: {
     openBlockingFindingsCount,
     openOwnerQuestionsCount,
     handoffCount: council.handoffs?.length ?? 0,
+    critiqueVerification,
     terminal,
     recommendedNextAction,
     warRoomUrl: `${origin}/?council=${encodeURIComponent(council.id)}`,
