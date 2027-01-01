@@ -71,3 +71,10 @@ Treat all of the following as attacker-controlled until validated:
   and Protocol Keeper enforcement.
 - **Owner-confirmed PII overrides** with an explicit `acknowledgmentHash` on
   their own council.
+- **Visual / non-text layers inside user-uploaded images and authenticated PDFs:**
+  Extracted text from PDFs (including truncated PDFs) is scanned fail-closed by
+  `@councilit/shared/pii`; visual pixels, embedded images, vector drawings, and
+  non-text PDF objects uploaded by an authenticated workspace member follow the
+  same native multimodal trust model as uploaded images (no OCR or binary PDF
+  structure parsing). Unauthenticated `email-intake` PDFs remain
+  extracted-text-only (no raw binary PDF forwarding).
