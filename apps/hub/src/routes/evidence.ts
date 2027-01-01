@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import express, { type Express, type Request, type Response } from 'express';
 import {
   buildEvidenceManifest,
   MAX_ATTACHMENTS_PER_COUNCIL,
+  MAX_COUNCIL_ATTACHMENTS_BYTES,
   ProtocolError,
   scanSensitiveData,
   sha256,
@@ -221,6 +223,148 @@ export async function removeEvidenceFromCouncil(params: {
     if (saved) return { council, removedIds: [...toRemove], manifest: buildEvidenceManifest(council) };
   }
   throw new ProtocolError('CONFLICT', 'Concurrent update while removing evidence; retry.');
+}
+
+const DATA_CLASS_RANK: Record<Council['dataClass'], number> = {
+  public: 0,
+  personal_nonsensitive: 1,
+  confidential: 2,
+};
+
+export async function cloneUnrestrictedEvidenceFromParent(params: {
+  store: CouncilStore;
+  parentCouncilId: string;
+  targetCouncilId: string;
+  workspaceId: Council['workspaceId'];
+  targetDataClass: Council['dataClass'];
+  existingCount?: number;
+  existingTotalBytes?: number;
+}): Promise<{
+  parent: Council;
+  attachments: CouncilAttachment[];
+  files: StoredAttachmentFile[];
+  totalBytes: number;
+}> {
+  const parent = await params.store.getCouncil(params.parentCouncilId);
+  if (!parent) {
+    throw new ProtocolError('PARENT_NOT_FOUND', `Parent council '${params.parentCouncilId}' was not found.`);
+  }
+  if (parent.workspaceId !== params.workspaceId) {
+    throw new ProtocolError('FORBIDDEN_WORKSPACE', `Parent council '${params.parentCouncilId}' belongs to another workspace.`);
+  }
+  if (DATA_CLASS_RANK[params.targetDataClass] < DATA_CLASS_RANK[parent.dataClass]) {
+    throw new ProtocolError(
+      'DATA_CLASS_MISMATCH',
+      `Follow-up council inheriting a '${parent.dataClass}' parent council cannot downgrade dataClass to '${params.targetDataClass}'.`,
+    );
+  }
+  // Security boundary: only inherit unrestricted evidence so seat-restricted files from the parent never leak to different seats.
+  const unrestricted = (parent.attachments ?? []).filter((a) => !a.restrictedSeats);
+  for (const meta of unrestricted) {
+    if (DATA_CLASS_RANK[params.targetDataClass] < DATA_CLASS_RANK[meta.dataClass]) {
+      throw new ProtocolError(
+        'DATA_CLASS_MISMATCH',
+        `Inherited attachment '${meta.filename}' (${meta.dataClass}) cannot be copied into a '${params.targetDataClass}' follow-up council.`,
+      );
+    }
+  }
+  const parentFiles = unrestricted.length > 0 ? await params.store.listAttachmentFiles(parent.id) : [];
+  const fileById = new Map(parentFiles.map((f) => [f.id, f]));
+  const idMap = new Map<string, string>();
+  for (const meta of unrestricted) {
+    const src = fileById.get(meta.id);
+    if (!src || src.workspaceId !== params.workspaceId) {
+      throw new ProtocolError(
+        'PARENT_EVIDENCE_UNAVAILABLE',
+        `Parent evidence file '${meta.filename}' (${meta.id}) is unavailable for inheritance.`,
+      );
+    }
+    idMap.set(meta.id, `att_${randomUUID().slice(0, 10)}`);
+  }
+
+  const nowIso = new Date().toISOString();
+  const attachments: CouncilAttachment[] = [];
+  const files: StoredAttachmentFile[] = [];
+  let totalBytes = params.existingTotalBytes ?? 0;
+
+  for (const meta of unrestricted) {
+    const src = fileById.get(meta.id)!;
+    const newId = idMap.get(meta.id)!;
+    const remappedPages = (meta.pageImagePaths ?? []).map((pid) => idMap.get(pid)).filter((pid): pid is string => Boolean(pid));
+    totalBytes += src.sizeBytes;
+    attachments.push({
+      ...structuredClone(meta),
+      id: newId,
+      councilId: params.targetCouncilId,
+      dataClass: params.targetDataClass,
+      restrictedSeats: null,
+      piiScreened: meta.piiScreened,
+      pageImagePaths: remappedPages,
+      createdAt: nowIso,
+    });
+    files.push({
+      ...src,
+      id: newId,
+      councilId: params.targetCouncilId,
+      workspaceId: params.workspaceId,
+      createdAt: nowIso,
+    });
+  }
+
+  // Only carry forward an explicitly owner-accepted decision, and always as an untrusted attachment (never authoritative owner prompt).
+  const acceptedDraft = parent.accepted
+    ? parent.drafts.find((d) => d.draftHash === parent.accepted?.draftHash)
+    : undefined;
+  if (acceptedDraft?.markdown) {
+    const summaryText = [
+      `# Prior Accepted Decision (${parent.id}: ${parent.title})`,
+      `Accepted Draft v${acceptedDraft.version} (${acceptedDraft.draftHash})`,
+      '',
+      acceptedDraft.markdown,
+    ].join('\n');
+    const summaryBytes = Buffer.from(summaryText, 'utf8');
+    const summaryId = `att_${randomUUID().slice(0, 10)}`;
+    totalBytes += summaryBytes.length;
+    attachments.push({
+      id: summaryId,
+      councilId: params.targetCouncilId,
+      filename: `prior-decision-${parent.id}.md`,
+      mimeType: 'text/markdown',
+      sizeBytes: summaryBytes.length,
+      sha256: `sha256:${sha256(summaryBytes.toString('utf8'))}`,
+      dataClass: params.targetDataClass,
+      restrictedSeats: null,
+      piiScreened: true,
+      pageImagePaths: [],
+      exifStripped: false,
+      tier: 'required',
+      evidenceStatus: 'ready',
+      sourceRef: { type: 'upload', path: `council:${parent.id}/draft-v${acceptedDraft.version}` },
+      createdAt: nowIso,
+    });
+    files.push({
+      id: summaryId,
+      councilId: params.targetCouncilId,
+      workspaceId: params.workspaceId,
+      filename: `prior-decision-${parent.id}.md`,
+      mimeType: 'text/markdown',
+      sizeBytes: summaryBytes.length,
+      sha256: `sha256:${sha256(summaryBytes.toString('utf8'))}`,
+      dataBytes: summaryBytes,
+      extractedText: summaryText,
+      exifStripped: false,
+      createdAt: nowIso,
+    });
+  }
+
+  const totalCount = (params.existingCount ?? 0) + attachments.length;
+  if (totalCount > MAX_ATTACHMENTS_PER_COUNCIL) {
+    throw new ProtocolError('TOO_MANY_ATTACHMENTS', `Inherited + new attachments exceed the ${MAX_ATTACHMENTS_PER_COUNCIL}-file cap.`);
+  }
+  if (totalBytes > MAX_COUNCIL_ATTACHMENTS_BYTES) {
+    throw new ProtocolError('ATTACHMENTS_TOO_LARGE', `Inherited + new attachments exceed the ${Math.round(MAX_COUNCIL_ATTACHMENTS_BYTES / (1024 * 1024))} MB council cap.`);
+  }
+  return { parent, attachments, files, totalBytes };
 }
 
 export interface EvidenceRouteDeps {

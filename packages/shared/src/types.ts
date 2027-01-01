@@ -528,6 +528,7 @@ export interface Council {
   id: string;
   workspaceId: WorkspaceId;
   projectId?: string | null;
+  parentCouncilId?: string | null;
   title: string;
   problem: string;
   category: ProblemCategory;
@@ -608,6 +609,7 @@ export const CreateCouncilInputSchema = z
     id: z.string().trim().min(1).regex(/^[^:]+$/, 'council id must not contain ":"').optional(),
     workspaceId: WorkspaceIdSchema.default('personal'),
     projectId: z.string().trim().min(1).max(64).nullable().optional(),
+    parentCouncilId: z.string().trim().min(1).max(64).nullable().optional(),
     title: z.string().min(2),
     problem: z.string().min(5),
     category: ProblemCategorySchema.default('general'),

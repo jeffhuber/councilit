@@ -328,6 +328,7 @@ export function createCouncil(rawInput: CreateCouncilInput, now?: Date): Council
     id,
     workspaceId: input.workspaceId,
     projectId: input.projectId ?? null,
+    ...(input.parentCouncilId ? { parentCouncilId: input.parentCouncilId } : {}),
     title: input.title,
     problem: input.problem,
     category: input.category,

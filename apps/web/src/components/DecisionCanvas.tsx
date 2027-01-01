@@ -34,6 +34,7 @@ interface CanvasProps {
   onBlindVote: (seatId: string) => Promise<void>;
   onVerifyCrux: () => Promise<void>;
   onRecordRetro: (rating: OutcomeRetroRating, notes: string) => Promise<void>;
+  onFollowUp?: (question: string) => Promise<boolean>;
   onRecoverChair?: (action: 'retry_assignment' | 'reassign_chair', chair?: string) => Promise<void>;
 }
 
@@ -43,15 +44,18 @@ const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
   reversed: 'Reversed',
 };
 
-export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, canSwitchToHubChair, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onRecoverChair }: CanvasProps) {
+export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, canSwitchToHubChair, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onFollowUp, onRecoverChair }: CanvasProps) {
   const [verifyingCrux, setVerifyingCrux] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [retroRating, setRetroRating] = useState<OutcomeRetroRating | null>(council.outcomeRetro?.rating ?? null);
   const [retroNotes, setRetroNotes] = useState(council.outcomeRetro?.notes ?? '');
   const [savingRetro, setSavingRetro] = useState(false);
+  const [followUpText, setFollowUpText] = useState('');
+  const [sendingFollowUp, setSendingFollowUp] = useState(false);
   useEffect(() => {
     setRetroRating(council.outcomeRetro?.rating ?? null);
     setRetroNotes(council.outcomeRetro?.notes ?? '');
+    setFollowUpText('');
   }, [council.id, council.outcomeRetro?.rating, council.outcomeRetro?.notes]);
   const imageUris = useCouncilImageBindings(council, ownerKey);
   const latestIdx = council.drafts.length - 1;
@@ -309,6 +313,42 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                       }}
                     >
                       {savingRetro ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {council.status === 'accepted' && onFollowUp && (
+                <div className="card-subtle no-print" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ink-secondary)' }}>
+                    Ask a Follow-Up Question (inherits accepted decision &amp; {(council.attachments ?? []).filter((a) => !a.restrictedSeats).length} attached file(s)
+                    {council.allowPaidCloudSeats ? ` · authorizes paid seats up to $${council.budgetCapUsd.toFixed(2)}` : ''})
+                  </span>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                    <input
+                      className="input"
+                      style={{ flex: '1 1 260px', minWidth: 200, padding: '6px 10px', fontSize: 13 }}
+                      value={followUpText}
+                      onChange={(e) => setFollowUpText(e.target.value)}
+                      placeholder="e.g. Compare vendor warranties for the top 2 options..."
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={followUpText.trim().length < 5 || sendingFollowUp}
+                      onClick={async () => {
+                        const q = followUpText.trim();
+                        if (q.length < 5) return;
+                        setSendingFollowUp(true);
+                        try {
+                          const ok = await onFollowUp(q);
+                          if (ok) setFollowUpText('');
+                        } finally {
+                          setSendingFollowUp(false);
+                        }
+                      }}
+                    >
+                      {sendingFollowUp ? 'Starting...' : 'Ask Follow-Up'}
                     </button>
                   </div>
                 </div>

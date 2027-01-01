@@ -42,7 +42,7 @@ import {
   type WorkspaceId,
 } from '@councilit/shared';
 import { isTruncatedPdfText, isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
-import { addEvidenceBatchToCouncil, removeEvidenceFromCouncil } from './routes/evidence.js';
+import { addEvidenceBatchToCouncil, cloneUnrestrictedEvidenceFromParent, removeEvidenceFromCouncil } from './routes/evidence.js';
 import type { AuthContext, HubAuthService } from './auth.js';
 import {
   assessChairReadiness,
@@ -413,6 +413,7 @@ const MCP_TOOLS = [
         chairSeatId: { type: 'string', description: 'Chair seat ID (used when providing explicit seats[] or overriding Chair).' },
         idempotency_key: { type: 'string', description: 'Optional idempotency key (<= 120 chars) so retries return the existing council without duplicate dispatch.' },
         orchestrator: { type: 'string', description: 'Optional advisory label of the initiating orchestrator (e.g. t3-code, claude-duet, grok-bot).' },
+        parent_council_id: { type: 'string', description: 'Optional prior council ID in the same workspace to inherit its decision summary and unrestricted Evidence Library files without re-uploading.' },
         seats: {
           type: 'array',
           description: 'Optional custom seat configurations.',
@@ -2131,21 +2132,38 @@ export function mountMcpEndpoint(
             memoryContextText = memoryContext;
           }
         }
-        council.attachments = preparedAttachments.map((item) => item.meta);
-        council.evidenceRevision = preparedAttachments.length > 0 ? 1 : 0;
-        const attachmentFiles: StoredAttachmentFile[] = preparedAttachments.map((item) => item.file);
+        const parentCouncilId = typeof raw.parent_council_id === 'string' && raw.parent_council_id.trim() ? raw.parent_council_id.trim() : undefined;
+        let inheritedItems: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> = [];
+        if (parentCouncilId) {
+          const inherited = await cloneUnrestrictedEvidenceFromParent({
+            store: deps.store,
+            parentCouncilId,
+            targetCouncilId: council.id,
+            workspaceId: council.workspaceId,
+            targetDataClass: council.dataClass,
+            existingCount: preparedAttachments.length,
+            existingTotalBytes: totalAttachmentBytes,
+          });
+          totalAttachmentBytes = inherited.totalBytes;
+          council.parentCouncilId = inherited.parent.id;
+          inheritedItems = inherited.attachments.map((meta, idx) => ({ meta, file: inherited.files[idx]! }));
+        }
+        const allAttachments = [...inheritedItems, ...preparedAttachments];
+        council.attachments = allAttachments.map((item) => item.meta);
+        council.evidenceRevision = council.attachments.length > 0 ? 1 : 0;
+        const attachmentFiles: StoredAttachmentFile[] = allAttachments.map((item) => item.file);
         const scanTargets: Array<{ field: string; text: string }> = [
           { field: 'Title', text: council.title },
           { field: 'Problem', text: council.problem },
           { field: 'Constraints', text: council.constraints.join('\n') },
           { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
-          ...preparedAttachments.map((item) => ({ field: 'Attachment Filename', text: item.file.filename })),
-          ...preparedAttachments.flatMap((item, idx) => {
+          ...allAttachments.map((item) => ({ field: 'Attachment Filename', text: item.file.filename })),
+          ...allAttachments.flatMap((item, idx) => {
             const ref = item.meta.sourceRef;
             const parts = [ref?.repo, ref?.path, ref?.url].filter((s): s is string => Boolean(s));
             return parts.length > 0 ? [{ field: `Attachment #${idx + 1} Source`, text: parts.join(' ') }] : [];
           }),
-          ...preparedAttachments
+          ...allAttachments
             .map((item, idx) => {
               const rawText =
                 !isVisionImageMime(item.file.mimeType) && item.file.mimeType !== 'application/pdf'
@@ -2160,8 +2178,8 @@ export function mountMcpEndpoint(
         const matches = scanTargets.flatMap((t) =>
           scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
         );
-        for (let idx = 0; idx < preparedAttachments.length; idx += 1) {
-          const f = preparedAttachments[idx]!.file;
+        for (let idx = 0; idx < allAttachments.length; idx += 1) {
+          const f = allAttachments[idx]!.file;
           if (f.mimeType === 'application/pdf' && isTruncatedPdfText(f.extractedText)) {
             matches.push(`Truncated PDF (Unscanned Tail) in Attachment #${idx + 1}`);
           }

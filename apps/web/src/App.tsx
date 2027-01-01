@@ -813,6 +813,58 @@ function StudioApp() {
     }
   };
 
+  const handleFollowUp = async (question: string): Promise<boolean> => {
+    if (!activeCouncil) return false;
+    const payload: Record<string, unknown> = {
+      question,
+      allowPaidCloudSeats: Boolean(activeCouncil.allowPaidCloudSeats),
+      ...(activeCouncil.allowPaidCloudSeats ? { budgetCapUsd: activeCouncil.budgetCapUsd } : {}),
+    };
+    const sendFollowUp = (bodyObj: Record<string, unknown>) =>
+      fetch(`/api/councils/${encodeURIComponent(activeCouncil.id)}/follow-up`, {
+        method: 'POST',
+        headers: authHeaders,
+        credentials: 'include',
+        body: JSON.stringify(bodyObj),
+      });
+    try {
+      let res = await sendFollowUp(payload);
+      let body = (await res.json().catch(() => ({}))) as {
+        council?: Council;
+        inheritedAttachmentCount?: number;
+        error?: string;
+        message?: string;
+        acknowledgmentHash?: string;
+        matches?: Array<{ field: string; label: string; preview: string }>;
+      };
+      if (res.status === 422 && body.error === 'sensitive_data_detected' && body.acknowledgmentHash) {
+        const preview = (body.matches ?? []).slice(0, 3).map((m) => `${m.label} in ${m.field}`).join(', ');
+        if (window.confirm(`Sensitive data detected (${preview || 'check brief/evidence'}). Send follow-up anyway?`)) {
+          res = await sendFollowUp({ ...payload, acknowledgmentHash: body.acknowledgmentHash });
+          body = (await res.json().catch(() => ({}))) as typeof body;
+        } else {
+          setNotice('Follow-up cancelled so you can edit or redact sensitive content.');
+          return false;
+        }
+      }
+      if (!res.ok || !body.council) {
+        setNotice(body.message || body.error || `Follow-up failed (${res.status}).`);
+        return false;
+      }
+      const created = body.council;
+      setCouncils((prev) => [created, ...prev.filter((c) => c.id !== created.id)]);
+      setSelectedId(created.id);
+      setActiveView('council');
+      setSelectedDraftIdx(null);
+      setSubTab('canvas');
+      setNotice(`Started follow-up council ${created.id} (inherited ${body.inheritedAttachmentCount ?? 0} file(s)).`);
+      return true;
+    } catch {
+      setNotice('Follow-up failed (network error). Please retry.');
+      return false;
+    }
+  };
+
   const handleDownloadExport = async (format: 'md' | 'pdf', mode: 'executive' | 'dossier') => {
     if (!activeCouncil) return;
     setExportOpen(false);
@@ -1287,6 +1339,7 @@ function StudioApp() {
                   onBlindVote={handleBlindVote}
                   onVerifyCrux={handleVerifyCrux}
                   onRecordRetro={handleRecordRetro}
+                  onFollowUp={handleFollowUp}
                   onRecoverChair={handleRecoverChair}
                 />
               )}
