@@ -42,7 +42,7 @@ export async function callGatewayProvider(
         model: gatewayModel,
         max_tokens: ctx.maxOutputTokens,
         response_format: jsonObjectFallback ? { type: 'json_object' } : schemaFormat,
-        ...(withSearch ? { plugins: [{ id: 'web', max_results: 3 }] } : {}),
+        ...(withSearch ? { plugins: [{ id: 'web', max_results: ctx.thorough ? 8 : 3 }] } : {}),
         messages: [{ role: 'system', content: systemText }, { role: 'user', content: userContent }],
       }),
     });

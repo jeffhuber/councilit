@@ -8,9 +8,11 @@ export async function callGeminiProvider(
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${ctx.modelId}:generateContent?key=${encodeURIComponent(ctx.apiKey)}`;
   const sendGemini = (withSearch: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
+    // Bound thorough thinking tokens so reasoning never starves structured JSON output or escapes spend ceilings.
+    const thinkingCfg = { thinkingConfig: { thinkingBudget: ctx.thorough ? 1536 : 0 } };
     const generationConfig = withSearch
-      ? { maxOutputTokens: ctx.maxOutputTokens, thinkingConfig: { thinkingBudget: 0 } }
-      : { maxOutputTokens: ctx.maxOutputTokens, responseMimeType: 'application/json', responseSchema: ctx.responseSchema, thinkingConfig: { thinkingBudget: 0 } };
+      ? { maxOutputTokens: ctx.maxOutputTokens, ...thinkingCfg }
+      : { maxOutputTokens: ctx.maxOutputTokens, responseMimeType: 'application/json', responseSchema: ctx.responseSchema, ...thinkingCfg };
     return ctx.fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -33,10 +35,16 @@ export async function callGeminiProvider(
   if (!res.ok) throw new Error(`Gemini HTTP ${res.status}${await readProviderErrorDetail(res)}`);
   const json = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
   };
   const inputTokens = json.usageMetadata?.promptTokenCount ?? ctx.fallbackInputTokens;
-  const outputTokens = json.usageMetadata?.candidatesTokenCount ?? ctx.maxOutputTokens;
+  const thoughtsTokens =
+    typeof json.usageMetadata?.thoughtsTokenCount === 'number' &&
+    Number.isFinite(json.usageMetadata.thoughtsTokenCount) &&
+    json.usageMetadata.thoughtsTokenCount > 0
+      ? json.usageMetadata.thoughtsTokenCount
+      : 0;
+  const outputTokens = (json.usageMetadata?.candidatesTokenCount ?? ctx.maxOutputTokens) + thoughtsTokens;
   const searchFeeUsd = usedSearch ? WEB_SEARCH_FEES_USD.googlePerCall : 0;
   return {
     text: (json.candidates?.[0]?.content?.parts ?? []).map((p) => p.text ?? '').join('\n').trim(),

@@ -87,7 +87,7 @@ describe('Hosted Vision Grounding & UI Design Prototype Artifacts', () => {
           }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
         if (raw.includes('emit_critique')) {
-          expect(body.max_tokens).toBe(2400);
+          expect(body.max_tokens).toBe(4096);
           return new Response(JSON.stringify({
             content: [{ type: 'tool_use', input: { summary: 'Claude R2 sign-off', body: 'Clean.', signOff: true, findings: [] } }],
             usage: { input_tokens: 1100, output_tokens: 180 },

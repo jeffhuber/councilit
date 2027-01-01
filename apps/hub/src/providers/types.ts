@@ -25,6 +25,7 @@ export interface ProviderCallContext {
   fallbackInputTokens: number;
   images: VisionImagePart[];
   useWebSearch: boolean;
+  thorough?: boolean;
   signal: AbortSignal;
   fetchImpl: typeof fetch;
   stripWebGroundingNote: (prompt: string) => string;

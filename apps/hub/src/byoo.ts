@@ -13,6 +13,7 @@ import {
   type CreateCouncilInput,
   type ModelVendor,
   type SeatConfig,
+  type SeatLimitation,
 } from '@councilit/shared';
 import type { ChairTokenReadiness } from './store.js';
 import type { RunnerStatus } from './wakes.js';
@@ -381,6 +382,7 @@ export interface EvidenceVerificationSummary {
   requiredEvidenceDeliveredToAll: boolean;
   missingRequiredEvidence: string[];
   coverageBySeat: Record<string, SeatEvidenceCoverage>;
+  seatLimitations: Record<string, SeatLimitation[]>;
 }
 
 export interface CouncilCompletionContract {
@@ -563,6 +565,22 @@ export function buildCouncilCompletionContract(params: {
   const visibleFailed = includeChairDiagnostics
     ? fullManifest.failedFiles
     : fullManifest.failedFiles.filter((id) => unrestrictedIds.has(id));
+  const visibleSeatLimitations: Record<string, SeatLimitation[]> = {};
+  if (exposeCriticIdentities && council.seatLimitations) {
+    for (const [sid, list] of Object.entries(council.seatLimitations)) {
+      if (!Array.isArray(list) || list.length === 0) continue;
+      const current = list.filter(
+        (lim) =>
+          (lim.briefRevision === undefined || lim.briefRevision === council.briefRevision) &&
+          (lim.manifestRevision === undefined || lim.manifestRevision === fullManifest.evidenceRevision),
+      );
+      if (current.length === 0) continue;
+      visibleSeatLimitations[sid] = current.map((lim) => ({
+        ...lim,
+        attachmentIds: lim.attachmentIds.filter((id) => includeChairDiagnostics || unrestrictedIds.has(id)),
+      }));
+    }
+  }
   const evidenceVerification: EvidenceVerificationSummary = {
     manifestRevision: fullManifest.evidenceRevision,
     totalFiles: visibleItems.length,
@@ -572,6 +590,7 @@ export function buildCouncilCompletionContract(params: {
     requiredEvidenceDeliveredToAll: fullManifest.requiredFiles === 0 || (allSeats.length > 0 && !hasAnyMissingRequired),
     missingRequiredEvidence: Array.from(missingRequiredSet),
     coverageBySeat: exposeCriticIdentities ? coverageBySeat : {},
+    seatLimitations: visibleSeatLimitations,
   };
   const openOwnerQuestionsCount = council.ownerQueue.filter((q) => q.status === 'open').length;
   const terminal = council.status === 'accepted' || council.status === 'killed';

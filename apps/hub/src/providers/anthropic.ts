@@ -11,13 +11,14 @@ export async function callAnthropicProvider(
   ctx: ProviderCallContext & { tool: AnthropicToolSpec },
 ): Promise<LlmCallResult> {
   if (!ctx.apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
+  const maxSearchUses = ctx.thorough ? 8 : 3;
   const postAnthropic = (withSearch: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
     const body = {
       model: ctx.modelId,
       max_tokens: ctx.maxOutputTokens,
       system: ctx.systemPrompt,
-      tools: withSearch ? [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }, ctx.tool] : [ctx.tool],
+      tools: withSearch ? [{ type: 'web_search_20250305', name: 'web_search', max_uses: maxSearchUses }, ctx.tool] : [ctx.tool],
       tool_choice: withSearch ? { type: 'auto' } : { type: 'tool', name: ctx.tool.name },
       messages: [{
         role: 'user',
@@ -47,8 +48,8 @@ export async function callAnthropicProvider(
   };
   const inputTokens = json.usage?.input_tokens ?? ctx.fallbackInputTokens;
   const outputTokens = json.usage?.output_tokens ?? ctx.maxOutputTokens;
-  const searchReqs = usedSearch ? Math.max(0, json.usage?.server_tool_use?.web_search_requests ?? 3) : 0;
-  const searchFeeUsd = usedSearch ? Math.min(3, searchReqs) * WEB_SEARCH_FEES_USD.anthropicPerRequest : 0;
+  const searchReqs = usedSearch ? Math.max(0, json.usage?.server_tool_use?.web_search_requests ?? maxSearchUses) : 0;
+  const searchFeeUsd = usedSearch ? Math.min(maxSearchUses, searchReqs) * WEB_SEARCH_FEES_USD.anthropicPerRequest : 0;
   const toolBlock = (json.content ?? []).find(
     (b) => b.type === 'tool_use' && (!b.name || b.name === ctx.tool.name) && b.input && typeof b.input === 'object',
   );
