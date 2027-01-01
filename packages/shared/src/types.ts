@@ -298,10 +298,10 @@ export interface HandoffTraceEntry {
   createdAt: string;
 }
 
-export const MAX_ATTACHMENTS_PER_COUNCIL = 50;
-export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024; // 8 MB raw upload per file (auto-normalized <= 4 MB stored)
-export const MAX_NORMALIZED_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB stored per file after normalization
-export const MAX_COUNCIL_ATTACHMENTS_BYTES = 32 * 1024 * 1024; // 32 MB stored total per council
+export const MAX_ATTACHMENTS_PER_COUNCIL = 200;
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024; // 50 MB raw upload per file
+export const MAX_NORMALIZED_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB stored per image (stays under Anthropic's 5 MB image limit)
+export const MAX_COUNCIL_ATTACHMENTS_BYTES = 250 * 1024 * 1024; // 250 MB stored total per council
 
 export const EvidenceTierSchema = z.enum(['required', 'supporting']);
 export type EvidenceTier = z.infer<typeof EvidenceTierSchema>;
@@ -331,6 +331,13 @@ export const TEXT_ATTACHMENT_MIMES = [
   'text/plain',
   'text/markdown',
   'text/css',
+  'text/csv',
+  'text/tab-separated-values',
+  'text/xml',
+  'application/xml',
+  'text/yaml',
+  'application/x-yaml',
+  'application/rtf',
   'application/json',
   'image/svg+xml',
 ] as const;
@@ -339,7 +346,11 @@ export type TextAttachmentMime = (typeof TEXT_ATTACHMENT_MIMES)[number];
 export const PDF_ATTACHMENT_MIMES = ['application/pdf'] as const;
 export type PdfAttachmentMime = (typeof PDF_ATTACHMENT_MIMES)[number];
 
-export const ALLOWED_ATTACHMENT_MIMES = [...VISION_IMAGE_MIMES, ...TEXT_ATTACHMENT_MIMES, ...PDF_ATTACHMENT_MIMES] as const;
+export const ALLOWED_ATTACHMENT_MIMES = [
+  ...VISION_IMAGE_MIMES,
+  ...TEXT_ATTACHMENT_MIMES,
+  ...PDF_ATTACHMENT_MIMES,
+] as const;
 export type AllowedAttachmentMime = (typeof ALLOWED_ATTACHMENT_MIMES)[number];
 
 export const AttachmentUploadInputSchema = z
