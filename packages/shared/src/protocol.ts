@@ -123,6 +123,7 @@ export function isContributionVendorVerified(council: Council, c: Contribution):
 
 export interface AssuranceSummary {
   assuranceLevel: AssuranceLevel;
+  draftReady: boolean;
   verifiedVendorCount: number;
   unverifiedContributionCount: number;
   relayedContributionCount: number;
@@ -170,8 +171,32 @@ export function getAssuranceSummary(council: Council): AssuranceSummary {
         c.createdAt <= latestDraft!.createdAt,
     );
 
+  // Never report verified_council / hybrid_council before a current-revision draft exists,
+  // or on a thorough council whose required critiques / open P0-P1 findings have not been completed (even if force-accepted).
+  const thoroughCritiqueComplete = (() => {
+    if (council.deliberationDepth !== 'thorough') return true;
+    if (!hasCurrentDraft) return false;
+    if (council.findings.some((f) => f.status === 'open' && (f.severity === 'P0' || f.severity === 'P1'))) return false;
+    const revCritAsgns = council.assignments.filter((a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision);
+    const critDraftHash = revCritAsgns.at(-1)?.draftHash ?? null;
+    if (!critDraftHash) return false;
+    const nonChairSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+    if (nonChairSeats.length === 0) return false;
+    const critContribs = council.contributions.filter(
+      (c) =>
+        (c.kind === 'critique' || c.kind === 'sign_off') &&
+        !c.stale &&
+        !c.sealed &&
+        c.provenance !== 'relayed_by_orchestrator' &&
+        c.briefRevision === council.briefRevision &&
+        c.draftHash === critDraftHash,
+    );
+    return nonChairSeats.every((s) => critContribs.some((c) => c.seatId === s.seatId));
+  })();
+  const protocolReadyForVerified = hasCurrentDraft && thoroughCritiqueComplete;
+
   const assuranceLevel: AssuranceLevel =
-    verifiedVendorCount >= 2
+    protocolReadyForVerified && verifiedVendorCount >= 2
       ? unverifiedContributionCount > 0
         ? 'hybrid_council'
         : 'verified_council'
@@ -179,7 +204,7 @@ export function getAssuranceSummary(council: Council): AssuranceSummary {
         ? 'externally_deliberated_chair_reviewed'
         : 'advisory_insufficient_quorum';
 
-  return { assuranceLevel, verifiedVendorCount, unverifiedContributionCount, relayedContributionCount };
+  return { assuranceLevel, draftReady: hasCurrentDraft, verifiedVendorCount, unverifiedContributionCount, relayedContributionCount };
 }
 
 export function computeAssuranceLevel(council: Council): AssuranceLevel {

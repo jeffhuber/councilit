@@ -7,6 +7,7 @@ import {
   HOSTED_DEFAULT_XAI_MODEL,
   isConcreteOllamaFamily,
   isContributionVendorVerified,
+  MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
   ProtocolError,
   resolveAttachmentTier,
@@ -35,7 +36,19 @@ export type BlockerCode =
   | 'WAKE_UNACKNOWLEDGED'
   | 'RUNNER_OFFLINE'
   | 'PROVIDER_UNAVAILABLE'
-  | 'PROPOSER_QUORUM_FAILED';
+  | 'PROPOSER_QUORUM_FAILED'
+  | 'BUDGET_EXCEEDED';
+
+export interface BudgetShortfallDiagnostics {
+  seatId: string;
+  spentUsd: number;
+  requiredReservationUsd: number;
+  budgetCapUsd: number;
+  remainingHeadroomUsd: number;
+  shortfallUsd: number;
+  recommendedBudgetCapUsd: number;
+  exceedsHardMaxCap: boolean;
+}
 
 export interface WorkspaceRuntimeCapabilities {
   runner: RunnerStatus;
@@ -300,6 +313,69 @@ export interface CouncilBlockerDiagnosis {
   blockerCode: BlockerCode;
   detail: string;
   remediation?: string;
+  budgetShortfall?: BudgetShortfallDiagnostics;
+}
+
+const BUDGET_EXCEEDED_TRACE_RE =
+  /budget cap exceeded \(\$([0-9]+(?:\.[0-9]+)?) spent \+ \$([0-9]+(?:\.[0-9]+)?) est > \$([0-9]+(?:\.[0-9]+)?) cap\)/i;
+
+function roundUsd6(n: number): number {
+  return Math.round(n * 1_000_000) / 1_000_000;
+}
+
+function detectSeatBudgetShortfall(
+  council: Council,
+  seatId: string,
+  sinceIso?: string,
+): BudgetShortfallDiagnostics | null {
+  const spentUsd = roundUsd6(getCouncilSpentUsd(council));
+  const budgetCapUsd = Math.min(council.budgetCapUsd ?? 0, MAX_HOSTED_CLOUD_BUDGET_CAP_USD);
+  const outstandingReservedUsd = computeOutstandingReservedUsd(council);
+  const remainingHeadroomUsd = Math.max(0, roundUsd6(budgetCapUsd - spentUsd - outstandingReservedUsd));
+  const trace = council.handoffTrace
+    .filter(
+      (t) =>
+        t.seatId === seatId &&
+        t.stage === 'skipped' &&
+        (!sinceIso || t.createdAt >= sinceIso) &&
+        BUDGET_EXCEEDED_TRACE_RE.test(t.detail),
+    )
+    .at(-1);
+  if (!trace) return null;
+  const match = BUDGET_EXCEEDED_TRACE_RE.exec(trace.detail);
+  if (!match) return null;
+  const traceSpentUsd = Number.parseFloat(match[1]!);
+  // Trace est already includes any reservations active at claim time; do not add outstandingReservedUsd a second time.
+  const requiredReservationUsd = roundUsd6(Number.parseFloat(match[2]!));
+  const traceCapUsd = Number.parseFloat(match[3]!);
+  if (!Number.isFinite(requiredReservationUsd) || requiredReservationUsd <= 0) return null;
+  const availableBeforeTraceEst = Math.max(0, roundUsd6(budgetCapUsd - spentUsd));
+  const rawShortfallUsd = roundUsd6(requiredReservationUsd - availableBeforeTraceEst);
+  // Account for 4-decimal rounding in trace logs when cap has not been raised above the failed cap.
+  const stillBlockedAfterRounding =
+    Number.isFinite(traceCapUsd) &&
+    Number.isFinite(traceSpentUsd) &&
+    budgetCapUsd <= traceCapUsd + 1e-9 &&
+    spentUsd + 0.0001 >= traceSpentUsd &&
+    rawShortfallUsd > -0.0002;
+  if (rawShortfallUsd <= 1e-9 && !stillBlockedAfterRounding) return null;
+  const shortfallUsd = Math.max(0.0001, rawShortfallUsd);
+  const neededCap = spentUsd + requiredReservationUsd;
+  const exceedsHardMaxCap = neededCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD + 1e-9;
+  const recommendedBudgetCapUsd = Math.min(
+    MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
+    Math.ceil(Math.max(neededCap, budgetCapUsd + shortfallUsd) * 100) / 100,
+  );
+  return {
+    seatId,
+    spentUsd,
+    requiredReservationUsd,
+    budgetCapUsd,
+    remainingHeadroomUsd,
+    shortfallUsd,
+    recommendedBudgetCapUsd,
+    exceedsHardMaxCap,
+  };
 }
 
 export function diagnoseCouncilBlocker(params: {
@@ -327,6 +403,20 @@ export function diagnoseCouncilBlocker(params: {
   const latestChairAsgn = council.assignments
     .filter((a) => a.seatId === council.chairSeatId && a.briefRevision === council.briefRevision && (a.phase === 'synthesizing' || a.phase === 'revising'))
     .at(-1);
+  if (latestChairAsgn && (latestChairAsgn.status === 'active' || latestChairAsgn.status === 'timed_out')) {
+    const shortfall = detectSeatBudgetShortfall(council, council.chairSeatId, latestChairAsgn.createdAt);
+    if (shortfall) {
+      const remediation = shortfall.exceedsHardMaxCap
+        ? `Chair reservation ($${shortfall.requiredReservationUsd.toFixed(2)}) plus current spend ($${shortfall.spentUsd.toFixed(2)}) exceeds the $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)} hard cap. Switch Chair via council_recover(action="reassign_chair", chair="runner_cli") without restarting Round 1.`
+        : `Raise council budget cap by at least $${shortfall.shortfallUsd.toFixed(2)} via council_recover(action="retry_assignment", budget_cap_usd=${shortfall.recommendedBudgetCapUsd.toFixed(2)}, expected_brief_revision=${council.briefRevision}), or switch Chair via council_recover(action="reassign_chair").`;
+      return {
+        blockerCode: 'BUDGET_EXCEEDED',
+        detail: `Chair '${council.chairSeatId}' blocked by budget admission: requires $${shortfall.requiredReservationUsd.toFixed(4)} worst-case reservation, but only $${shortfall.remainingHeadroomUsd.toFixed(4)} remains ($${shortfall.spentUsd.toFixed(4)} spent of $${shortfall.budgetCapUsd.toFixed(2)} cap; shortfall $${shortfall.shortfallUsd.toFixed(4)}).`,
+        remediation,
+        budgetShortfall: shortfall,
+      };
+    }
+  }
   if (latestChairAsgn?.status === 'timed_out') {
     if (!readiness.ready) {
       return { blockerCode: readiness.blockerCode, detail: `${readiness.detail} Chair lease also expired.`, remediation: readiness.remediation };
@@ -372,10 +462,23 @@ export function diagnoseCouncilBlocker(params: {
     );
     const failedSeats = proposers.filter((s) => !sealedSeats.has(s.seatId)).map((s) => s.seatId);
     if (!hasUnsealed && failedSeats.length > 0) {
+      const proposerShortfalls = failedSeats
+        .map((sid) => {
+          const asgn = council.assignments.filter((a) => a.seatId === sid && a.phase === 'round1_blind' && a.briefRevision === council.briefRevision).at(-1);
+          return detectSeatBudgetShortfall(council, sid, asgn?.createdAt);
+        })
+        .filter((s): s is BudgetShortfallDiagnostics => Boolean(s))
+        .sort((a, b) => b.requiredReservationUsd - a.requiredReservationUsd);
+      const proposerShortfall = proposerShortfalls[0];
       return {
         blockerCode: 'PROPOSER_QUORUM_FAILED',
         detail: `Blind Round 1 degraded with ${sealedSeats.size}/${council.quorumCount} required proposal(s) sealed; missing/failed proposer(s): ${failedSeats.join(', ')}.`,
-        remediation: `Retry failed proposer(s) via council_recover(action="retry_proposers") without losing sealed proposals, or force-unseal via council_unseal.`,
+        remediation: proposerShortfall
+          ? proposerShortfall.exceedsHardMaxCap
+            ? `Failed proposer '${proposerShortfall.seatId}' exceeds the $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)} hard cap ($${proposerShortfall.spentUsd.toFixed(2)} spent + $${proposerShortfall.requiredReservationUsd.toFixed(2)} est); force-unseal via council_unseal or run with local runner seats.`
+            : `Retry failed proposer(s) via council_recover(action="retry_proposers", budget_cap_usd=${proposerShortfall.recommendedBudgetCapUsd.toFixed(2)}) without losing sealed proposals, or force-unseal via council_unseal.`
+          : `Retry failed proposer(s) via council_recover(action="retry_proposers") without losing sealed proposals, or force-unseal via council_unseal.`,
+        ...(proposerShortfall ? { budgetShortfall: proposerShortfall } : {}),
       };
     }
   }
@@ -410,6 +513,7 @@ export interface SeatEvidenceCoverage {
   manifestRevision: number | null;
   deliveredDirectly: string[];
   deliveredViaContactSheet: string[];
+  deliveredAsExtractedText: string[];
   omitted: string[];
   citedIds: string[];
   missingRequired: string[];
@@ -487,7 +591,9 @@ export interface CouncilCompletionContract {
   blockerCode: BlockerCode;
   blockerDetail: string;
   blockerRemediation?: string;
+  budgetShortfall?: BudgetShortfallDiagnostics;
   assuranceLevel: AssuranceLevel;
+  draftReady: boolean;
   verifiedVendorCount: number;
   unverifiedContributionCount: number;
   relayedContributionCount: number;
@@ -618,7 +724,11 @@ export function buildCouncilCompletionContract(params: {
       .filter((a) => resolveAttachmentTier(a) === 'required' && (!a.restrictedSeats || a.restrictedSeats.includes(seat.seatId)))
       .map((a) => a.id);
     const rec = deliveryMap[seat.seatId];
-    const deliveredSet = new Set<string>([...(rec?.deliveredDirectly ?? []), ...(rec?.deliveredViaContactSheet ?? [])]);
+    const deliveredSet = new Set<string>([
+      ...(rec?.deliveredDirectly ?? []),
+      ...(rec?.deliveredViaContactSheet ?? []),
+      ...(rec?.deliveredAsExtractedText ?? []),
+    ]);
     const missingRequired = visibleRequired.filter((id) => !rec || rec.manifestRevision !== fullManifest.evidenceRevision || !deliveredSet.has(id));
     if (missingRequired.length > 0) hasAnyMissingRequired = true;
     for (const id of missingRequired) {
@@ -650,6 +760,7 @@ export function buildCouncilCompletionContract(params: {
       manifestRevision: rec?.manifestRevision ?? null,
       deliveredDirectly: (rec?.deliveredDirectly ?? []).filter(visibleId),
       deliveredViaContactSheet: (rec?.deliveredViaContactSheet ?? []).filter(visibleId),
+      deliveredAsExtractedText: (rec?.deliveredAsExtractedText ?? []).filter(visibleId),
       omitted: (rec?.omitted ?? []).filter(visibleId),
       citedIds: citedIds.filter(visibleId),
       missingRequired: missingRequired.filter(visibleId),
@@ -763,6 +874,26 @@ export function buildCouncilCompletionContract(params: {
                     ? 'Wait for Blind Round 1 proposals or force-unseal via council_unseal.'
                     : `Wait for active '${council.status}' phase to complete.`;
   const origin = warRoomBaseUrl.replace(/\/+$/, '');
+  const minRound1Rev = council.assignments
+    .filter((a) => a.phase === 'round1_blind')
+    .reduce((maxRev, a) => Math.max(maxRev, a.briefRevision), 1);
+  const verifiedRound1ProposerSeats = new Set(
+    council.contributions
+      .filter(
+        (c) =>
+          c.kind === 'proposal' &&
+          c.seatId !== council.chairSeatId &&
+          !c.stale &&
+          !c.sealed &&
+          c.provenance !== 'relayed_by_orchestrator' &&
+          c.briefRevision >= minRound1Rev &&
+          isContributionVendorVerified(council, c),
+      )
+      .map((c) => c.seatId),
+  );
+  const quorumMet =
+    assurance.verifiedVendorCount >= Math.max(2, council.quorumCount) &&
+    verifiedRound1ProposerSeats.size >= council.quorumCount;
   return {
     councilId: council.id,
     briefRevision: council.briefRevision,
@@ -771,11 +902,13 @@ export function buildCouncilCompletionContract(params: {
     blockerCode: diag.blockerCode,
     blockerDetail: diag.detail,
     ...(diag.remediation ? { blockerRemediation: diag.remediation } : {}),
+    ...(includeChairDiagnostics && diag.budgetShortfall ? { budgetShortfall: diag.budgetShortfall } : {}),
     assuranceLevel: assurance.assuranceLevel,
+    draftReady: assurance.draftReady,
     verifiedVendorCount: assurance.verifiedVendorCount,
     unverifiedContributionCount: assurance.unverifiedContributionCount,
     relayedContributionCount: assurance.relayedContributionCount,
-    quorumMet: assurance.verifiedVendorCount >= Math.max(2, council.quorumCount),
+    quorumMet,
     latestDraftHash: latestDraft?.draftHash ?? null,
     openBlockingFindingsCount,
     openOwnerQuestionsCount,
