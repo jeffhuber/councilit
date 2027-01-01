@@ -259,6 +259,54 @@ describe('War Room Web UI Smoke & Browser-Safety Tests', () => {
     expect(html).toContain('TOKEN_ROOM_MISMATCH');
     expect(html).toContain('Retry Chair Assignment');
     expect(html).toContain('Switch to Built-in Hub Chair');
+
+    const budgetHtml = renderToStaticMarkup(
+      React.createElement(DecisionCanvas, {
+        council: { ...stalled, allowPaidCloudSeats: true, budgetCapUsd: 10 } as never,
+        ownerKey: '',
+        isAdmin: true,
+        canSwitchToHubChair: true,
+        diagnostics: {
+          blockerCode: 'BUDGET_EXCEEDED',
+          blockerDetail: 'Requires $7.11 reserve, only $5.49 remains.',
+          budgetShortfall: { seatId: 'hub-chair', spentUsd: 4.51, requiredReservationUsd: 7.11, budgetCapUsd: 10, remainingHeadroomUsd: 5.49, shortfallUsd: 1.62, recommendedBudgetCapUsd: 11.62, exceedsHardMaxCap: false },
+          assuranceLevel: 'advisory_insufficient_quorum',
+          relayedContributionCount: 0,
+          handoffCount: 0,
+        },
+        subTab: 'canvas',
+        selectedDraftIdx: null,
+        onSelectDraftIdx: () => {},
+        onChangeSubTab: () => {},
+        onUnseal: async () => {},
+        onBlindVote: async () => {},
+        onVerifyCrux: async () => {},
+        onRecordRetro: async () => {},
+        onRecoverChair: async () => {},
+      }),
+    );
+    expect(budgetHtml).toContain('BUDGET_EXCEEDED');
+    expect(budgetHtml).toContain('Raise Cap to $11.62 &amp; Retry Chair');
+
+    const formerChairHtml = renderToStaticMarkup(
+      React.createElement(BlindChoreography, {
+        council: {
+          ...stalled,
+          status: 'synthesizing',
+          chairSeatId: 'claude-chair',
+          seats: [
+            { seatId: 'claude-chair', displayName: 'Claude Chair', vendor: 'anthropic', modelId: 'vendor-managed', wakeMode: 'push_runner', role: 'chair', leaseSeconds: 900 },
+            { seatId: 'hub-chair', displayName: 'Former Hub Chair', vendor: 'anthropic', modelId: 'claude-opus-4-6', wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 600 },
+            { seatId: 'openai-cloud', displayName: 'OpenAI', vendor: 'openai', modelId: 'gpt-4.1', wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 600 },
+          ],
+          drafts: [{ version: 1, councilId: 'CI-STALL-UI', briefRevision: 1, chairSeatId: 'hub-chair', markdown: '# v1', whatCouldChange: 'x', versionNote: 'v1', draftHash: 'sha256:1', dispositions: [], createdAt: new Date().toISOString() }],
+          assignments: [{ id: 'asgn_p1', councilId: 'CI-STALL-UI', seatId: 'openai-cloud', round: 1, phase: 'round1_blind', briefRevision: 1, draftHash: null, attemptId: 'att_p1', status: 'completed', leaseExpiresAt: new Date(0).toISOString(), createdAt: new Date(0).toISOString() }],
+        } as never,
+        onUnseal: async () => {},
+      }),
+    );
+    expect(formerChairHtml).toContain('OpenAI');
+    expect(formerChairHtml).not.toContain('Former Hub Chair');
     expect(html).toContain('4 relayed contribution(s), 1 Chair handoff(s)');
   });
 

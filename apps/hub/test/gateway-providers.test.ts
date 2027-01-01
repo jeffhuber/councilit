@@ -2,6 +2,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createCouncil, estimateTokenCostUsd, HOSTED_DEFAULT_MODELS } from '@councilit/shared';
 import { HostedCloudSeatRunner } from '../src/cloud-seats.js';
+import { stripAnthropicCiteTags } from '../src/providers/anthropic.js';
 import { callGatewayProvider, OPENROUTER_URL, VERCEL_AI_GATEWAY_URL } from '../src/providers/gateway.js';
 import { runHostedProviderSmoke } from '../src/provider-smoke.js';
 import { deriveHkdfKey } from '../src/secrets.js';
@@ -171,5 +172,112 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
       fallbackInputTokens: 10, images: [], useWebSearch: false, signal: AbortSignal.timeout(5000), stripWebGroundingNote: (p) => p,
       estimateFallbackCostUsd: () => 0.1, fetchImpl: async () => new Response(JSON.stringify({ error: { message: `${'x'.repeat(125)} vck_long_secret_key_9876543210` } }), { status: 401 }),
     }, 'proposal', false)).rejects.toThrow(/^Vercel AI Gateway HTTP 401 \(x+ \[REDACTED\]\)$/);
+  });
+
+  it('probes xai in runHostedProviderSmoke (failing closed on grounding) and strips Anthropic <cite index="..."> tags cleanly', async () => {
+    const smoke = await runHostedProviderSmoke({
+      xaiApiKey: 'xai-secret-key-99887766',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async (input) =>
+        String(input).includes('api.x.ai')
+          ? chatOk('{"ok":true,"summary":"ok"}')
+          : new Response('unexpected', { status: 500 }),
+    });
+    const xaiResult = smoke.find((r) => r.provider === 'xai');
+    expect(xaiResult).toMatchObject({ ok: true, source: 'direct', model: 'grok-4' });
+
+    const xaiGrounding = await runHostedProviderSmoke({
+      xaiApiKey: 'xai-secret-key-99887766',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      grounding: true,
+      fetchImpl: async () => chatOk('{"ok":true,"summary":"ok"}'),
+    });
+    expect(xaiGrounding.find((r) => r.provider === 'xai')).toMatchObject({
+      ok: false,
+      source: 'direct',
+      detail: expect.stringMatching(/grounding is not supported/i),
+    });
+
+    const xaiBad = await runHostedProviderSmoke({
+      xaiApiKey: 'xai-secret-key-99887766',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async () => chatOk('Here is JSON: {"ok":true,"summary":"ok"}'),
+    });
+    expect(xaiBad.find((r) => r.provider === 'xai')).toMatchObject({ ok: false, detail: 'Invalid structured JSON output' });
+
+    const xaiViaGw = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async () => chatOk('{"ok":true,"summary":"ok"}'),
+    });
+    expect(xaiViaGw.find((r) => r.provider === 'xai')).toMatchObject({ ok: true, source: 'openrouter', model: 'grok-4' });
+
+    const xaiViaGwBad = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async () => chatOk('{"ok":true}'),
+    });
+    expect(xaiViaGwBad.find((r) => r.provider === 'xai')).toMatchObject({ ok: false, detail: 'Invalid structured JSON output' });
+
+    const orGroundNoCitations = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      grounding: true,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url_citation: { url: 'https://bad[url' } }] } }],
+            citations: ['not-a-url'],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(orGroundNoCitations.find((r) => r.provider === 'xai')).toMatchObject({
+      ok: false,
+      detail: expect.stringMatching(/no valid web search citation URL/i),
+    });
+
+    const xaiCompletionErr = await runHostedProviderSmoke({
+      xaiApiKey: 'xai-secret-key-99887766',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '{"ok":true,"summary":"ok"}' } }] }),
+          { status: 200 },
+        ),
+    });
+    expect(xaiCompletionErr.find((r) => r.provider === 'xai')).toMatchObject({
+      ok: false,
+      detail: 'Provider returned completion error',
+    });
+
+    const orGroundWithCitations = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      grounding: true,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url_citation: { url: 'https://www.rfc-editor.org/rfc/rfc9110' } }] } }],
+          }),
+          { status: 200 },
+        ),
+    });
+    expect(orGroundWithCitations.find((r) => r.provider === 'xai')).toMatchObject({ ok: true, source: 'openrouter', mode: 'grounding' });
+
+    expect(
+      stripAnthropicCiteTags({
+        markdown: 'LiftMaster LA400 <cite index="1-2,3-4">is rated IP44</cite> and preserves <cite>HTML citation</cite>.',
+      }),
+    ).toEqual({
+      markdown: 'LiftMaster LA400 is rated IP44 and preserves <cite>HTML citation</cite>.',
+    });
+
+    const protoInjected = stripAnthropicCiteTags(
+      JSON.parse('{"__proto__":{"summary":"spoofed","body":"spoofed"},"body":"real"}') as Record<string, unknown>,
+    );
+    expect(Object.getPrototypeOf(protoInjected)).toBe(Object.prototype);
+    expect(protoInjected.summary).toBeUndefined();
+    expect(protoInjected.body).toBe('real');
   });
 });

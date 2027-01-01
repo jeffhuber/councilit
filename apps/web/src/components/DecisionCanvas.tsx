@@ -12,7 +12,7 @@ import type {
   ProblemCategory,
 } from '@councilit/shared';
 import { CheckCircle2, Compass, Globe, ShieldAlert } from 'lucide-react';
-import { BlindChoreography, BlindProposalsView } from './BlindChoreography';
+import { BlindChoreography, BlindProposalsView, isParticipantSeatLocal } from './BlindChoreography';
 import { AttachmentsStrip, DesignArtifactFrame, useCouncilImageBindings } from './DesignArtifactFrame';
 import { DecisionLedger } from './DecisionLedger';
 import { PhaseStepper } from './PhaseStepper';
@@ -23,6 +23,16 @@ export interface CouncilDiagnostics {
   blockerCode: string;
   blockerDetail: string;
   blockerRemediation?: string;
+  budgetShortfall?: {
+    seatId: string;
+    spentUsd: number;
+    requiredReservationUsd: number;
+    budgetCapUsd: number;
+    remainingHeadroomUsd: number;
+    shortfallUsd: number;
+    recommendedBudgetCapUsd: number;
+    exceedsHardMaxCap: boolean;
+  };
   assuranceLevel: string;
   relayedContributionCount: number;
   handoffCount: number;
@@ -45,7 +55,7 @@ interface CanvasProps {
   onVerifyCrux: () => Promise<void>;
   onRecordRetro: (rating: OutcomeRetroRating, notes: string) => Promise<void>;
   onFollowUp?: (question: string) => Promise<boolean>;
-  onRecoverChair?: (action: 'retry_assignment' | 'reassign_chair', chair?: string) => Promise<void>;
+  onRecoverChair?: (action: 'retry_assignment' | 'reassign_chair' | 'open_critique', chair?: string, budgetCapUsd?: number) => Promise<void>;
 }
 
 const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
@@ -86,6 +96,21 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
       (council.status === 'degraded' || council.status === 'synthesizing' || council.status === 'revising') &&
       (council.drafts.length > 0 || council.assignments.some((a) => a.phase === 'synthesizing' && a.briefRevision === council.briefRevision)),
   );
+  const latestDraftObj = council.drafts[latestIdx] ?? null;
+  const hasEligiblePeerCritic = council.seats.some((s) => isParticipantSeatLocal(council, s.seatId));
+  const canOpenThoroughCritique = Boolean(
+    isAdmin &&
+      onRecoverChair &&
+      !council.paused &&
+      hasEligiblePeerCritic &&
+      council.deliberationDepth === 'thorough' &&
+      (council.status === 'needs_evidence' || council.status === 'needs_preference') &&
+      latestDraftObj &&
+      latestDraftObj.briefRevision === council.briefRevision &&
+      council.round < Math.min(council.maxRounds, 2) &&
+      !council.assignments.some((a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision && a.draftHash === latestDraftObj.draftHash),
+  );
+  const hasBlockerBanner = Boolean((diagnostics && diagnostics.blockerCode !== 'NONE') || council.status === 'degraded');
 
   return (
     <div className="editorial-measure">
@@ -139,12 +164,12 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
 
       {subTab === 'canvas' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {((diagnostics && diagnostics.blockerCode !== 'NONE') || council.status === 'degraded') && (
+          {(hasBlockerBanner || canOpenThoroughCritique) && (
             <div className="card" style={{ borderLeft: '4px solid var(--warn)', background: 'var(--warn-bg)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <ShieldAlert size={16} style={{ color: 'var(--warn)' }} />
-                  <strong>Chair / Quorum Action Needed</strong>
+                  <strong>{hasBlockerBanner ? 'Chair / Quorum Action Needed' : 'Round-2 Peer Critique Required'}</strong>
                   {diagnostics?.blockerCode && diagnostics.blockerCode !== 'NONE' && (
                     <span className="pill" style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{diagnostics.blockerCode}</span>
                   )}
@@ -156,9 +181,11 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                 )}
               </div>
               <div style={{ fontSize: 13, color: 'var(--ink)' }}>
-                {diagnostics?.blockerDetail || 'This council is degraded or stalled awaiting Chair synthesis.'}
+                {hasBlockerBanner
+                  ? diagnostics?.blockerDetail || 'This council is degraded or stalled awaiting Chair synthesis.'
+                  : 'Draft v1 paused before peer review. Open Round-2 critique so participating seats can challenge the draft.'}
               </div>
-              {diagnostics?.blockerRemediation && (
+              {hasBlockerBanner && diagnostics?.blockerRemediation && (
                 <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
                   Next action: {diagnostics.blockerRemediation}
                 </div>
@@ -168,17 +195,39 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                   External material recorded: {diagnostics.relayedContributionCount} relayed contribution(s), {diagnostics.handoffCount} Chair handoff(s).
                 </div>
               )}
-              {canRecoverChair && (
+              {(canRecoverChair || canOpenThoroughCritique) && (
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={recovering}
-                    onClick={async () => { setRecovering(true); try { await onRecoverChair!('retry_assignment'); } finally { setRecovering(false); } }}
-                  >
-                    Retry Chair Assignment
-                  </button>
-                  {canSwitchToHubChair && council.chairSeatId !== 'hub-chair' && (
+                  {canRecoverChair &&
+                    diagnostics?.blockerCode === 'BUDGET_EXCEEDED' &&
+                    diagnostics.budgetShortfall &&
+                    !diagnostics.budgetShortfall.exceedsHardMaxCap && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={recovering}
+                        onClick={async () => {
+                          setRecovering(true);
+                          try {
+                            await onRecoverChair!('retry_assignment', undefined, diagnostics.budgetShortfall!.recommendedBudgetCapUsd);
+                          } finally {
+                            setRecovering(false);
+                          }
+                        }}
+                      >
+                        Raise Cap to ${diagnostics.budgetShortfall.recommendedBudgetCapUsd.toFixed(2)} &amp; Retry Chair
+                      </button>
+                    )}
+                  {canRecoverChair && (
+                    <button
+                      type="button"
+                      className={`btn btn-sm ${diagnostics?.blockerCode === 'BUDGET_EXCEEDED' && diagnostics.budgetShortfall && !diagnostics.budgetShortfall.exceedsHardMaxCap ? '' : 'btn-primary'}`}
+                      disabled={recovering}
+                      onClick={async () => { setRecovering(true); try { await onRecoverChair!('retry_assignment'); } finally { setRecovering(false); } }}
+                    >
+                      Retry Chair Assignment
+                    </button>
+                  )}
+                  {canRecoverChair && canSwitchToHubChair && council.chairSeatId !== 'hub-chair' && (
                     <button
                       type="button"
                       className="btn btn-sm"
@@ -186,6 +235,16 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                       onClick={async () => { setRecovering(true); try { await onRecoverChair!('reassign_chair', 'hub-chair'); } finally { setRecovering(false); } }}
                     >
                       Switch to Built-in Hub Chair
+                    </button>
+                  )}
+                  {canOpenThoroughCritique && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={recovering}
+                      onClick={async () => { setRecovering(true); try { await onRecoverChair!('open_critique'); } finally { setRecovering(false); } }}
+                    >
+                      Open Round-2 Peer Critique
                     </button>
                   )}
                 </div>

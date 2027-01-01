@@ -1,14 +1,16 @@
 import {
   getModelCatalogEntry,
+  HOSTED_DEFAULT_XAI_MODEL,
   resolveGatewayModelSlug,
   type GatewayKind,
   type HostedProviderSource,
+  type HostedSeatVendor,
   type ModelVendor,
 } from '@councilit/shared';
-import { OPENROUTER_URL, VERCEL_AI_GATEWAY_URL } from './providers/gateway.js';
+import { OPENROUTER_URL, VERCEL_AI_GATEWAY_URL, XAI_API_URL } from './providers/gateway.js';
 
 export interface ProviderSmokeResult {
-  provider: ModelVendor;
+  provider: HostedSeatVendor;
   source: HostedProviderSource;
   mode: 'json' | 'grounding';
   model: string;
@@ -21,9 +23,10 @@ export interface RunHostedProviderSmokeInput {
   anthropicApiKey?: string;
   openaiApiKey?: string;
   geminiApiKey?: string;
+  xaiApiKey?: string;
   aiGatewayApiKey?: string;
   openRouterApiKey?: string;
-  models: { anthropic: string; openai: string; google: string };
+  models: { anthropic: string; openai: string; google: string; xai?: string };
   grounding?: boolean;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -114,8 +117,70 @@ async function probeGoogle(fetchImpl: typeof fetch, apiKey: string, model: strin
   return 'HTTP 200 JSON ok';
 }
 
+function assertValidSmokeJson(raw: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.trim());
+  } catch {
+    throw new Error('Invalid structured JSON output');
+  }
+  const obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
+  if (!obj || !Object.hasOwn(obj, 'ok') || obj.ok !== true || !Object.hasOwn(obj, 'summary') || typeof obj.summary !== 'string' || !obj.summary.trim()) {
+    throw new Error('Invalid structured JSON output');
+  }
+}
+
+interface OpenAiCompatibleSmokeResponse {
+  error?: unknown;
+  citations?: unknown[];
+  choices?: Array<{
+    error?: unknown;
+    finish_reason?: unknown;
+    message?: {
+      content?: unknown;
+      refusal?: unknown;
+      annotations?: Array<{ type?: unknown; url?: unknown; url_citation?: { url?: unknown } }>;
+    };
+  }>;
+}
+
+function assertOpenAiCompatibleSmokeOk(json: OpenAiCompatibleSmokeResponse): void {
+  const choice = json.choices?.[0];
+  if (
+    !choice ||
+    json.error ||
+    choice.error ||
+    (choice.finish_reason != null && choice.finish_reason !== 'stop') ||
+    (choice.message?.refusal != null && String(choice.message.refusal).trim().length > 0)
+  ) {
+    throw new Error('Provider returned completion error');
+  }
+  assertValidSmokeJson(typeof choice.message?.content === 'string' ? choice.message.content : '');
+}
+
+function isValidHttpUrl(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  try {
+    const parsed = new URL(val.trim());
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function probeXai(fetchImpl: typeof fetch, apiKey: string, model: string, grounding: boolean, secrets: string[], timeoutMs: number): Promise<string> {
+  if (grounding) throw new Error('Live web grounding is not supported via direct xAI chat/completions');
+  const bareModel = model.replace(/^(?:x-ai|xai)\//i, '');
+  const json = (await postJson(fetchImpl, XAI_API_URL, { Authorization: `Bearer ${apiKey}` }, {
+    model: bareModel, max_tokens: 128, response_format: { type: 'json_object' },
+    messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: 'Return ONLY JSON: {"ok":true,"summary":"ok"}.' }],
+  }, secrets, timeoutMs)) as OpenAiCompatibleSmokeResponse;
+  assertOpenAiCompatibleSmokeOk(json);
+  return 'HTTP 200 JSON ok';
+}
+
 async function probeGateway(
-  fetchImpl: typeof fetch, gateway: GatewayKind, vendor: ModelVendor, apiKey: string, model: string, grounding: boolean, secrets: string[], timeoutMs: number,
+  fetchImpl: typeof fetch, gateway: GatewayKind, vendor: HostedSeatVendor, apiKey: string, model: string, grounding: boolean, secrets: string[], timeoutMs: number,
 ): Promise<string> {
   const isOr = gateway === 'openrouter';
   if (grounding && !isOr) throw new Error('Live web grounding is not supported via Vercel AI Gateway');
@@ -126,29 +191,54 @@ async function probeGateway(
     model: resolveGatewayModelSlug(model, gateway, vendor), max_tokens: useWeb ? 512 : 128, response_format: { type: 'json_object' },
     ...(useWeb ? { plugins: [{ id: 'web', max_results: 1 }] } : {}),
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: prompt }],
-  }, secrets, timeoutMs)) as { choices?: Array<{ message?: { content?: string } }> };
-  if (parseJsonObject(json.choices?.[0]?.message?.content ?? '')?.ok !== true) throw new Error('Invalid structured JSON output');
+  }, secrets, timeoutMs)) as OpenAiCompatibleSmokeResponse;
+  assertOpenAiCompatibleSmokeOk(json);
+  if (useWeb) {
+    const annotations = json.choices?.[0]?.message?.annotations;
+    const hasCitation =
+      (Array.isArray(annotations) &&
+        annotations.some(
+          (a) =>
+            Boolean(a) &&
+            typeof a === 'object' &&
+            a.type === 'url_citation' &&
+            (isValidHttpUrl(a.url_citation?.url) || isValidHttpUrl(a.url)),
+        )) ||
+      (Array.isArray(json.citations) && json.citations.some((c) => isValidHttpUrl(c)));
+    if (!hasCitation) throw new Error('OpenRouter grounding response contained no valid web search citation URL');
+  }
   return `HTTP 200 JSON ok (${gateway})`;
 }
 
 export async function runHostedProviderSmoke(input: RunHostedProviderSmokeInput): Promise<ProviderSmokeResult[]> {
   const fetchImpl = input.fetchImpl ?? fetch, timeoutMs = input.timeoutMs ?? DEFAULT_SMOKE_TIMEOUT_MS, grounding = Boolean(input.grounding);
   const directKeys: Record<ModelVendor, string> = { anthropic: (input.anthropicApiKey ?? '').trim(), openai: (input.openaiApiKey ?? '').trim(), google: (input.geminiApiKey ?? '').trim() };
+  const xaiKey = (input.xaiApiKey ?? '').trim();
+  const xaiModel = (input.models.xai ?? '').trim();
   const aiGw = (input.aiGatewayApiKey ?? '').trim(), orKey = (input.openRouterApiKey ?? '').trim();
-  const secrets = [...Object.values(directKeys), aiGw, orKey].filter(Boolean);
-  const targets = (['anthropic', 'openai', 'google'] as const).flatMap(
-    (provider): Array<{ provider: ModelVendor; source: Exclude<HostedProviderSource, 'none'>; apiKey: string; model: string }> => {
-      const model = input.models[provider];
-      if (directKeys[provider]) return [{ provider, source: 'direct', apiKey: directKeys[provider], model }];
-      if (aiGw) return [{ provider, source: 'vercel_ai_gateway', apiKey: aiGw, model }];
-      return orKey ? [{ provider, source: 'openrouter', apiKey: orKey, model }] : [];
-    },
-  );
+  const secrets = [...Object.values(directKeys), xaiKey, aiGw, orKey].filter(Boolean);
+  const targets: Array<{ provider: HostedSeatVendor; source: Exclude<HostedProviderSource, 'none'>; apiKey: string; model: string }> = [
+    ...(['anthropic', 'openai', 'google'] as const).flatMap(
+      (provider): Array<{ provider: HostedSeatVendor; source: Exclude<HostedProviderSource, 'none'>; apiKey: string; model: string }> => {
+        const model = input.models[provider];
+        if (directKeys[provider]) return [{ provider, source: 'direct', apiKey: directKeys[provider], model }];
+        if (aiGw) return [{ provider, source: 'vercel_ai_gateway', apiKey: aiGw, model }];
+        return orKey ? [{ provider, source: 'openrouter', apiKey: orKey, model }] : [];
+      },
+    ),
+    ...(xaiKey
+      ? [{ provider: 'xai' as const, source: 'direct' as const, apiKey: xaiKey, model: xaiModel || HOSTED_DEFAULT_XAI_MODEL }]
+      : xaiModel && aiGw
+        ? [{ provider: 'xai' as const, source: 'vercel_ai_gateway' as const, apiKey: aiGw, model: xaiModel }]
+        : xaiModel && orKey
+          ? [{ provider: 'xai' as const, source: 'openrouter' as const, apiKey: orKey, model: xaiModel }]
+          : []),
+  ];
   return Promise.all(targets.map(async ({ provider, source, apiKey, model }): Promise<ProviderSmokeResult> => {
     const started = Date.now();
     try {
       const detail = source === 'direct'
-        ? await (provider === 'anthropic' ? probeAnthropic : provider === 'openai' ? probeOpenAi : probeGoogle)(fetchImpl, apiKey, model, grounding, secrets, timeoutMs)
+        ? await (provider === 'anthropic' ? probeAnthropic : provider === 'openai' ? probeOpenAi : provider === 'google' ? probeGoogle : probeXai)(fetchImpl, apiKey, model, grounding, secrets, timeoutMs)
         : await probeGateway(fetchImpl, source, provider, apiKey, model, grounding, secrets, timeoutMs);
       return { provider, source, mode: grounding ? 'grounding' : 'json', model, ok: true, latencyMs: Date.now() - started, detail };
     } catch (err) {

@@ -1,6 +1,35 @@
 import { estimateTokenCostUsd, WEB_SEARCH_FEES_USD } from '@councilit/shared';
 import { readProviderErrorDetail, type LlmCallResult, type ProviderCallContext } from './types.js';
 
+const ANTHROPIC_CITE_TAG_RE = /<cite\s+index="[^"]*">([\s\S]*?)<\/cite>/gi;
+
+export function stripAnthropicCiteTags<T>(value: T): T {
+  if (typeof value === 'string') {
+    let cur: string = value;
+    for (let i = 0; i < 4; i += 1) {
+      const next = cur.replace(ANTHROPIC_CITE_TAG_RE, '$1');
+      if (next === cur) break;
+      cur = next;
+    }
+    return cur as T;
+  }
+  if (Array.isArray(value)) return value.map((item) => stripAnthropicCiteTags(item)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      Object.defineProperty(out, k, {
+        value: stripAnthropicCiteTags(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export interface AnthropicToolSpec {
   name: string;
   description: string;
@@ -67,8 +96,8 @@ export async function callAnthropicProvider(
     (b) => b.type === 'tool_use' && (!b.name || b.name === ctx.tool.name) && b.input && typeof b.input === 'object',
   );
   const text = toolBlock
-    ? JSON.stringify(toolBlock.input)
-    : (json.content ?? []).map((b) => (typeof b.text === 'string' ? b.text : '')).join('\n').trim();
+    ? JSON.stringify(stripAnthropicCiteTags(toolBlock.input))
+    : stripAnthropicCiteTags((json.content ?? []).map((b) => (typeof b.text === 'string' ? b.text : '')).join('\n').trim());
   return {
     text,
     modelId: ctx.modelId,
