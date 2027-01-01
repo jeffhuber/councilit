@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { MAX_HOSTED_CLOUD_BUDGET_CAP_USD } from '@councilit/shared';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_MAIL_FROM_ADDRESS, resolveMailFromAddress } from '../src/mail.js';
 import { HUB_VERSION } from '../src/mcp.js';
@@ -51,6 +52,76 @@ describe('Repository Hygiene Guardrails', () => {
     }
     expect(RUNNER_VERSION).toBe(rootVersion);
     expect(HUB_VERSION).toBe(rootVersion);
+
+    const mcpSource = readFileSync(join(REPO_ROOT, 'apps/hub/src/mcp.ts'), 'utf8');
+    const hubFallbackMatch = mcpSource.match(
+      /export const HUB_VERSION = \(\(\) => \{[\s\S]*?return ['"]([^'"]+)['"];\s*\}\)\(\);/,
+    );
+    expect(hubFallbackMatch?.[1], 'HUB_VERSION literal fallback in apps/hub/src/mcp.ts').toBe(rootVersion);
+
+    const runnerSource = readFileSync(join(REPO_ROOT, 'apps/runner/src/index.ts'), 'utf8');
+    const runnerFallbackMatch = runnerSource.match(
+      /function readPackageVersion\(\): string \{[\s\S]*?return ['"]([^'"]+)['"];\s*\}\s*\n\s*export const RUNNER_VERSION = readPackageVersion\(\);/,
+    );
+    expect(runnerFallbackMatch?.[1], 'RUNNER_VERSION literal fallback in apps/runner/src/index.ts').toBe(rootVersion);
+  });
+
+  it('keeps MAX_HOSTED_CLOUD_BUDGET_CAP_USD ($50.00) consistent across docs and .env.example', () => {
+    expect(MAX_HOSTED_CLOUD_BUDGET_CAP_USD).toBe(50);
+
+    const agentsMd = readFileSync(join(REPO_ROOT, 'AGENTS.md'), 'utf8');
+    expect(agentsMd).toMatch(/hard max\s+`?\$50(?:\.00)?`?/i);
+    expect(agentsMd).not.toMatch(/\$20(?:\.00)?/);
+
+    const readmeMd = readFileSync(join(REPO_ROOT, 'README.md'), 'utf8');
+    expect(readmeMd).toMatch(/`?\$50\/day`?[^\n]*HOSTED_DAILY_SPEND_CAP_USD/i);
+    expect(readmeMd).not.toMatch(/\$20(?:\.00)?/);
+
+    const securityMd = readFileSync(join(REPO_ROOT, 'docs/SECURITY.md'), 'utf8');
+    expect(securityMd).toMatch(/max\s+`?\$50(?:\.00)?`?/i);
+    expect(securityMd).not.toMatch(/\$20(?:\.00)?/);
+
+    const envExample = readFileSync(join(REPO_ROOT, '.env.example'), 'utf8');
+    expect(envExample).toMatch(/hard max\s+\$50(?:\.00)?\/council/i);
+    expect(envExample).not.toMatch(/\$20(?:\.00)?/);
+
+    const architectureMd = readFileSync(join(REPO_ROOT, 'docs/architecture.md'), 'utf8');
+    expect(architectureMd).toMatch(/hard max\s+`?\$50(?:\.00)?`?/i);
+    // Strip the archival Milestone 2 section (which records the historical $20.00/council cap before M12.3 raised it to $50).
+    const activeArchitecture = architectureMd.replace(
+      /### Milestone 2:[\s\S]*?(?=### Milestone 3:)/,
+      '',
+    );
+    expect(activeArchitecture).not.toMatch(
+      /(?:hard\s+max|per-council\s+cap|up\s+to)\s+`?\$20(?:\.00)?`?(?:\/council)?/i,
+    );
+    expect(activeArchitecture).not.toMatch(/\$20(?:\.00)?\/council/i);
+  });
+
+  it('uses deterministic npm ci with package-lock.json in Dockerfile', () => {
+    const dockerfile = readFileSync(join(REPO_ROOT, 'Dockerfile'), 'utf8');
+    expect(dockerfile).toMatch(/^COPY\s+[^\r\n]*\bpackage\.json\b/m);
+    expect(dockerfile).toMatch(/^COPY\s+[^\r\n]*\bpackage-lock\.json\b/m);
+    expect(dockerfile).toMatch(/^RUN\s+[^\r\n]*\bnpm\s+ci\b/m);
+    expect(dockerfile).not.toMatch(/\bnpm\s+(?:install|i)(?:\s|$)/);
+  });
+
+  it('keeps every built Vite JS chunk under Vite 500 kB warning limit when dist/assets exists', () => {
+    const assetsDir = join(REPO_ROOT, 'apps/web/dist/assets');
+    if (!existsSync(assetsDir)) return;
+
+    const VITE_CHUNK_LIMIT_BYTES = 500_000;
+    const jsAssets = readdirSync(assetsDir).filter((name) => name.endsWith('.js'));
+    expect(jsAssets.length).toBeGreaterThan(0);
+
+    const oversized: string[] = [];
+    for (const file of jsAssets) {
+      const bytes = statSync(join(assetsDir, file)).size;
+      if (bytes >= VITE_CHUNK_LIMIT_BYTES) {
+        oversized.push(`${file} (${bytes} bytes)`);
+      }
+    }
+    expect(oversized).toEqual([]);
   });
 
   it('defines every CSS custom property referenced in apps/web/src', () => {
