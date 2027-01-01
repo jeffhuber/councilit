@@ -395,8 +395,9 @@ const GEMINI_RESPONSE_SCHEMAS: Record<'proposer' | 'critic' | 'chair' | 'rubric'
 function parseProposerJson(
   rawText: string,
   isDesign: boolean,
+  stripAnthropicCites = false,
 ): { ok: true; summary: string; body: string; artifactHtml?: string } | { ok: false; error: string } {
-  const parsed = extractJsonObject(rawText);
+  const parsed = extractJsonObject(rawText, stripAnthropicCites);
   const summary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : '';
   const body = typeof parsed?.body === 'string' ? parsed.body.trim() : '';
   const artifactHtml =
@@ -414,8 +415,9 @@ function parseProposerJson(
 
 function parseCriticJson(
   rawText: string,
+  stripAnthropicCites = false,
 ): { ok: true; summary: string; body: string; signOff: boolean; findings: FindingInput[] } | { ok: false; error: string } {
-  const parsed = extractJsonObject(rawText);
+  const parsed = extractJsonObject(rawText, stripAnthropicCites);
   const summary = typeof parsed?.summary === 'string' ? parsed.summary.trim() : '';
   const body = typeof parsed?.body === 'string' ? parsed.body.trim() : '';
   if (!parsed || !summary || !body || !Array.isArray(parsed.findings)) {
@@ -501,12 +503,13 @@ const RUBRIC_ANTHROPIC_TOOL = {
   },
 };
 
-function extractJsonObject(raw: string): Record<string, unknown> | null {
+function extractJsonObject(raw: string, stripAnthropicCites = false): Record<string, unknown> | null {
+  const finalize = (obj: Record<string, unknown>) => (stripAnthropicCites ? stripAnthropicCiteTags(obj) : obj);
   const trimmed = raw.trim();
   try {
     const direct = JSON.parse(trimmed) as unknown;
     if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
-      return stripAnthropicCiteTags(direct as Record<string, unknown>);
+      return finalize(direct as Record<string, unknown>);
     }
   } catch {
     // Fall through to fence/brace extraction
@@ -519,7 +522,7 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   try {
     const parsed = JSON.parse(candidate.slice(start, end + 1)) as unknown;
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? stripAnthropicCiteTags(parsed as Record<string, unknown>)
+      ? finalize(parsed as Record<string, unknown>)
       : null;
   } catch {
     return null;
@@ -1472,7 +1475,7 @@ export class HostedCloudSeatRunner {
             calledProvider = true;
             let llm = await this.callProvider(seat.vendor, sys, usr, 'proposer', images, isDesign, useWebSearch, effectiveModels, isThorough, documents);
             incurredCostUsd = llm.costUsd;
-            let parsedRes = parseProposerJson(llm.text, isDesign);
+            let parsedRes = parseProposerJson(llm.text, isDesign, normalizeVendor(seat.vendor) === 'anthropic');
 
             if (!parsedRes.ok) {
               await this.recordTrace(
@@ -1527,7 +1530,7 @@ export class HostedCloudSeatRunner {
                 activeClaimKey = retryClaimKey;
                 llm = await this.callProvider(seat.vendor, sys, retryUsr, 'proposer', retryImages, isDesign, retrySearch, effectiveModels, retryThorough, retryDocs, proposerOutTokens);
                 incurredCostUsd = llm.costUsd;
-                parsedRes = parseProposerJson(llm.text, isDesign);
+                parsedRes = parseProposerJson(llm.text, isDesign, normalizeVendor(seat.vendor) === 'anthropic');
               } else if (retryClaim.error && /paused/i.test(retryClaim.error)) {
                 return 'skipped_state';
               }
@@ -1815,7 +1818,7 @@ export class HostedCloudSeatRunner {
           calledProvider = true;
           let llm = await this.callProvider(seat.vendor, sys, usr, 'critic', images, isDesign, useWebSearch, effectiveModels, isThorough, documents);
           incurredCostUsd = llm.costUsd;
-          let parsedCrit = parseCriticJson(llm.text);
+          let parsedCrit = parseCriticJson(llm.text, normalizeVendor(seat.vendor) === 'anthropic');
 
           if (!parsedCrit.ok) {
             await this.recordTrace(
@@ -1862,7 +1865,7 @@ export class HostedCloudSeatRunner {
               activeClaimKey = retryClaimKey;
               llm = await this.callProvider(seat.vendor, sys, retryUsr, 'critic', images, isDesign, useWebSearch, effectiveModels, isThorough, documents);
               incurredCostUsd = llm.costUsd;
-              parsedCrit = parseCriticJson(llm.text);
+              parsedCrit = parseCriticJson(llm.text, normalizeVendor(seat.vendor) === 'anthropic');
             } else if (retryClaim.error && /paused/i.test(retryClaim.error)) {
               return 'skipped_state';
             }
@@ -2152,7 +2155,7 @@ export class HostedCloudSeatRunner {
       const started = Date.now();
 
       const parseChairOutput = (rawText: string) => {
-        const parsed = extractJsonObject(rawText);
+        const parsed = extractJsonObject(rawText, vendor === 'anthropic');
         const markdown = typeof parsed?.markdown === 'string' ? parsed.markdown.trim() : '';
         const artifactHtml = typeof parsed?.artifactHtml === 'string' && parsed.artifactHtml.trim() ? parsed.artifactHtml.trim() : undefined;
         if (!parsed || !markdown || (isDesign && !artifactHtml)) {

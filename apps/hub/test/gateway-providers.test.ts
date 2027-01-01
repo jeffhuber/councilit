@@ -212,6 +212,13 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
     });
     expect(xaiViaGw.find((r) => r.provider === 'xai')).toMatchObject({ ok: true, source: 'openrouter', model: 'grok-4' });
 
+    const xaiViaGwBad = await runHostedProviderSmoke({
+      openRouterApiKey: 'sk-or-xai-secret-123456',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async () => chatOk('{"ok":true}'),
+    });
+    expect(xaiViaGwBad.find((r) => r.provider === 'xai')).toMatchObject({ ok: false, detail: 'Invalid structured JSON output' });
+
     expect(
       stripAnthropicCiteTags({
         markdown: 'LiftMaster LA400 <cite index="1-2,3-4">is rated IP44</cite> and preserves <cite>HTML citation</cite>.',
@@ -219,5 +226,12 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
     ).toEqual({
       markdown: 'LiftMaster LA400 is rated IP44 and preserves <cite>HTML citation</cite>.',
     });
+
+    const protoInjected = stripAnthropicCiteTags(
+      JSON.parse('{"__proto__":{"summary":"spoofed","body":"spoofed"},"body":"real"}') as Record<string, unknown>,
+    );
+    expect(Object.getPrototypeOf(protoInjected)).toBe(Object.prototype);
+    expect(protoInjected.summary).toBeUndefined();
+    expect(protoInjected.body).toBe('real');
   });
 });

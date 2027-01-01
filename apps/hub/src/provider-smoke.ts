@@ -117,6 +117,13 @@ async function probeGoogle(fetchImpl: typeof fetch, apiKey: string, model: strin
   return 'HTTP 200 JSON ok';
 }
 
+function assertValidSmokeJson(raw: string): void {
+  const parsed = parseJsonObject(raw);
+  if (!parsed || parsed.ok !== true || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
+    throw new Error('Invalid structured JSON output');
+  }
+}
+
 async function probeXai(fetchImpl: typeof fetch, apiKey: string, model: string, grounding: boolean, secrets: string[], timeoutMs: number): Promise<string> {
   if (grounding) throw new Error('Live web grounding is not supported via direct xAI chat/completions');
   const bareModel = model.replace(/^(?:x-ai|xai)\//i, '');
@@ -124,10 +131,7 @@ async function probeXai(fetchImpl: typeof fetch, apiKey: string, model: string, 
     model: bareModel, max_tokens: 128, response_format: { type: 'json_object' },
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: 'Return ONLY JSON: {"ok":true,"summary":"ok"}.' }],
   }, secrets, timeoutMs)) as { choices?: Array<{ message?: { content?: string } }> };
-  const parsed = parseJsonObject(json.choices?.[0]?.message?.content ?? '');
-  if (!parsed || parsed.ok !== true || typeof parsed.summary !== 'string' || !parsed.summary.trim()) {
-    throw new Error('Invalid structured JSON output');
-  }
+  assertValidSmokeJson(json.choices?.[0]?.message?.content ?? '');
   return 'HTTP 200 JSON ok';
 }
 
@@ -144,7 +148,7 @@ async function probeGateway(
     ...(useWeb ? { plugins: [{ id: 'web', max_results: 1 }] } : {}),
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: prompt }],
   }, secrets, timeoutMs)) as { choices?: Array<{ message?: { content?: string } }> };
-  if (parseJsonObject(json.choices?.[0]?.message?.content ?? '')?.ok !== true) throw new Error('Invalid structured JSON output');
+  assertValidSmokeJson(json.choices?.[0]?.message?.content ?? '');
   return `HTTP 200 JSON ok (${gateway})`;
 }
 
@@ -152,6 +156,7 @@ export async function runHostedProviderSmoke(input: RunHostedProviderSmokeInput)
   const fetchImpl = input.fetchImpl ?? fetch, timeoutMs = input.timeoutMs ?? DEFAULT_SMOKE_TIMEOUT_MS, grounding = Boolean(input.grounding);
   const directKeys: Record<ModelVendor, string> = { anthropic: (input.anthropicApiKey ?? '').trim(), openai: (input.openaiApiKey ?? '').trim(), google: (input.geminiApiKey ?? '').trim() };
   const xaiKey = (input.xaiApiKey ?? '').trim();
+  const xaiModel = (input.models.xai ?? '').trim();
   const aiGw = (input.aiGatewayApiKey ?? '').trim(), orKey = (input.openRouterApiKey ?? '').trim();
   const secrets = [...Object.values(directKeys), xaiKey, aiGw, orKey].filter(Boolean);
   const targets: Array<{ provider: HostedSeatVendor; source: Exclude<HostedProviderSource, 'none'>; apiKey: string; model: string }> = [
@@ -164,11 +169,11 @@ export async function runHostedProviderSmoke(input: RunHostedProviderSmokeInput)
       },
     ),
     ...(xaiKey
-      ? [{ provider: 'xai' as const, source: 'direct' as const, apiKey: xaiKey, model: input.models.xai || HOSTED_DEFAULT_XAI_MODEL }]
-      : input.models.xai && aiGw
-        ? [{ provider: 'xai' as const, source: 'vercel_ai_gateway' as const, apiKey: aiGw, model: input.models.xai }]
-        : input.models.xai && orKey
-          ? [{ provider: 'xai' as const, source: 'openrouter' as const, apiKey: orKey, model: input.models.xai }]
+      ? [{ provider: 'xai' as const, source: 'direct' as const, apiKey: xaiKey, model: xaiModel || HOSTED_DEFAULT_XAI_MODEL }]
+      : xaiModel && aiGw
+        ? [{ provider: 'xai' as const, source: 'vercel_ai_gateway' as const, apiKey: aiGw, model: xaiModel }]
+        : xaiModel && orKey
+          ? [{ provider: 'xai' as const, source: 'openrouter' as const, apiKey: orKey, model: xaiModel }]
           : []),
   ];
   return Promise.all(targets.map(async ({ provider, source, apiKey, model }): Promise<ProviderSmokeResult> => {

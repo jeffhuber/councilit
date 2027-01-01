@@ -17,7 +17,13 @@ export function stripAnthropicCiteTags<T>(value: T): T {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = stripAnthropicCiteTags(v);
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      Object.defineProperty(out, k, {
+        value: stripAnthropicCiteTags(v),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out as T;
   }
