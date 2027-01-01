@@ -42,6 +42,8 @@ Read [docs/architecture.md](docs/architecture.md) for the architecture, protocol
    * Parallel Blind Round 1 across hosted `claude-sonnet-4-6`, `gpt-4.1-mini`, and `gemini-2.5-flash` auto-unsealed in **9s**, and Built-in Hub Chair (`claude-sonnet-4-6`) synthesized structured **Draft `v1`** (`sha256:5c7163f39908`) in **26s** total for **`$0.0306`** (hard-capped at `$2.00` during Milestone 2, 0 errors).
 4. **`CI-51983B` (Hosted Thorough + Live Web Grounding Verification on `councilit.ai`):**
    * Parallel Blind Round 1 across hosted `claude-sonnet-4-6`, `gpt-4.1-mini` (`/v1/responses`), and `gemini-2.5-flash` with native web search completed in **25s**, and Built-in Hub Chair converged cleanly to `needs_preference` (0 `degraded` runs) in **60s** total for **`$0.30`** (including search tool fees).
+5. **`CI-CB08B6` (Real Betty Lane 4-Vendor Multimodal + Web-Grounded Pilot, `v0.4.1`):**
+   * 26-file multimodal + web-grounded front-gate council across Anthropic, OpenAI, Google, and xAI (Grok); 4/4 Round-2 critiques and 17/17 P0/P1 findings explicitly disposed in Draft `v3` (`verified_council`, `material_improvement`, `$12.35` spend).
 
 ---
 
@@ -64,7 +66,7 @@ councilit/
 ├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
 ├── docs/
 │   ├── SECURITY.md                  # Concise multi-workspace & runner security threat model
-│   ├── architecture.md              # Locked-in Council It specification & Milestone 0–13 roadmap
+│   ├── architecture.md              # Locked-in Council It specification & Milestone 0–15 roadmap
 │   ├── byoo-architecture.md         # Bring Your Own Orchestrator (BYOO) architecture, compatibility matrix & M10 implementation record
 │   ├── cli-and-ci.md                # CLI front-door (`councilit`) & GitHub PR Review Action guide
 │   ├── connect-seats.md             # Live seat connection, runner & offline Ollama runbook
@@ -76,13 +78,14 @@ councilit/
 ├── packages/
 │   └── shared/                      # Protocol engine, Zod schemas, models registry, Quorate merge rules, readouts, design sandbox, PII guard, analytics/ROI, decision memory
 ├── apps/
-│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (017), dynamic workspaces & safe empty-workspace deletion, revocable beta invite links & auto-provisioned isolated workspaces with starter quotas & $50/day global spend breaker, council archiving, canonical War Room URLs & mcp.<root> bounce, 15-tool BYOO MCP (capabilities, auto-start, external import, recovery, handoff, portable inbox, council_evidence, follow-ups), OAuth 2.1 DCR (PKCE S256), Google Sign-In, Magic Link & Bootstrap API, single-key gateway + direct Anthropic/OpenAI/Gemini/xAI (Grok) hosted seats, native PDF & multimodal web search, Council Delta value-add & scoped 7d/30d/all analytics, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI (`councilit start/attach`), /demo, video/URL evidence, Google Docs export, Share links, Email intake, WS broker
-│   ├── web/                         # React/TS Editorial Studio War Room PWA (Consumer LandingView + draft persistence, 1-box Simple Mode composer + Power User Mode progressive disclosure, Admin Beta Invite Links UI, Projects, Active/Archived sidebar filter, Follow-Up Councils inheriting Evidence Library, Folder Upload, Council Value-Add Delta card, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin & workspace modal, /analytics 7d/30d/all & Me/Workspace/Global leaderboard, /settings diagnostics, Add to Home Screen)
+│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (017), dynamic workspaces & safe empty-workspace deletion, revocable beta invite links & auto-provisioned isolated workspaces with starter quotas & $50/day global spend breaker, council archiving, canonical War Room URLs & mcp.<root> bounce, 15-tool BYOO MCP with `tools/list_changed` & upgrade headers (capabilities, auto-start, external import, recovery, handoff, portable inbox, council_evidence, follow-ups), OAuth 2.1 DCR (PKCE S256), Google Sign-In, Magic Link & Bootstrap API, single-key gateway + direct Anthropic/OpenAI/Gemini/xAI (Grok) hosted seats, native PDF & multimodal web search, Council Delta value-add & scoped 7d/30d/all analytics, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI (`councilit start/attach`), /demo, video/URL evidence, Google Docs export, Share links, Email intake, WS broker
+│   ├── web/                         # React/TS Editorial Studio War Room PWA (Consumer LandingView + LandingSamplePlayback + draft persistence, 1-box Simple Mode composer + Power User Mode, Live Deliberation Theater, ProposalCompare, DraftDiffView, EvidenceLightbox & CitationChips, Decision Cards PNG/SVG export, MobileBottomBar, Admin Beta Invite Links UI, Projects, Active/Archived sidebar filter, Follow-Up Councils inheriting Evidence Library, Folder Upload, Council Value-Add Delta card, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin & workspace modal, /analytics 7d/30d/all & Me/Workspace/Global leaderboard, /settings diagnostics, Add to Home Screen)
 │   └── runner/                      # Local outbound WS runner (6-digit `councilit-runner pair`, ephemeral proposer & Chair turn tokens, claude -p with WebSearch, agy -p --effort high, codex exec with live web_search, 500k text & raw PDF staging, loopback Ollama + local Chair synthesis)
 ├── scripts/
 │   ├── install-runner-launchd.sh    # Installs persistent ai.councilit.runner launchd agent
 │   ├── smoke-providers.ts           # Live hosted provider structured-JSON & grounding smoke check (`npm run smoke:providers`)
-│   └── start-runner.sh              # Mac Studio runner launcher (reads gitignored .env.local)
+│   ├── start-runner.sh              # Local runner launcher (reads gitignored .env.local)
+│   └── visual-smoke.ts              # Headless Playwright visual smoke runner (`npm run smoke:visual`)
 └── package.json
 ```
 
@@ -109,7 +112,7 @@ npm install
 npm run build
 npm run typecheck
 npm test
-npm run smoke:providers  # optional: verify live direct Anthropic/OpenAI/Gemini keys (add -- --grounding to test live web search; use /settings to smoke-test gateway keys too)
+npm run smoke:providers  # optional: verify live direct Anthropic/OpenAI/Gemini/xAI (Grok) keys (add -- --grounding to test live web search; use /settings to smoke-test gateway keys too)
 npm run dev:hub
 npm run dev:web
 # Pair a local runner using a 6-digit code from /settings:

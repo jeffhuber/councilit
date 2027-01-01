@@ -6,7 +6,7 @@ inputs:
   workspace: { description: 'Target workspace (default: personal)', required: false, default: 'personal' }
   depth: { description: 'Deliberation depth (quick or thorough)', required: false, default: 'quick' }
   allow-paid: { description: 'Explicit opt-in for hosted paid cloud seats (default false)', required: false, default: 'false' }
-  budget-cap: { description: 'Per-council USD budget cap when allow-paid is true (max 20)', required: false, default: '5' }
+  budget-cap: { description: 'Per-council USD budget cap when allow-paid is true (max 50)', required: false, default: '5' }
   max-diff-chars: { description: 'Maximum PR diff characters sent to Council It (1..100000)', required: false, default: '24000' }
   github-token: { description: 'GitHub token with pull-requests:write permission', required: false, default: '${{ github.token }}' }
 outputs:

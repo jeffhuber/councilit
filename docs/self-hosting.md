@@ -45,7 +45,7 @@ Hosted cloud seats let you convene multi-vendor councils from the browser withou
 ### Precedence & Budget Cap Invariants
 
 * **Deterministic Precedence (per vendor):** `direct > vercel_ai_gateway > openrouter`. Setting one direct key (e.g. `ANTHROPIC_API_KEY`) alongside a gateway key uses direct billing for that vendor and the gateway for the rest. Verify active routing in `/settings` or `GET /api/capabilities` (`hostedProviderSources`).
-* **Zero Silent Paid Spillover:** Paid cloud seats require explicit opt-in (`allowPaidCloudSeats: true`) and enforce a hard per-council spend ceiling (default `$10.00`, hard max `$20.00`) backed by CAS-persisted reservations. Local subscription or Ollama seats never silently fall back to paid API keys.
+* **Zero Silent Paid Spillover:** Paid cloud seats require explicit opt-in (`allowPaidCloudSeats: true`) and enforce a hard per-council spend ceiling (default `$10.00`, hard max `$50.00`) backed by CAS-persisted reservations. Local subscription or Ollama seats never silently fall back to paid API keys.
 * **Confidentiality Guard:** Live web search grounding is strictly disabled fail-closed whenever `dataClass === 'confidential'`.
 
 ---
