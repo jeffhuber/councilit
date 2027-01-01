@@ -6,9 +6,10 @@ import { Pool } from 'pg';
 import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
 import { MemoryAuthStore } from './store-memory-auth.js';
+import { hydrateCouncil, MemoryCouncilRecordsStore } from './store-memory-councils.js';
 import { MemoryExtrasStore } from './store-memory-extras.js';
 import {
-  CURRENT_SCHEMA_VERSION, classifyChairTokens, isTokenExpired, normalizeFinalizeSubset,
+  CURRENT_SCHEMA_VERSION, classifyChairTokens, normalizeFinalizeSubset,
   type BetaInviteRecord, type ChairTokenProbeOptions, type ChairTokenReadiness, type CouncilFileOps,
   type EmailIntakeJobRecord, type EmailIntakeJobStatus, type HubBootstrapStateRecord, type MagicLinkTokenRecord,
   type OAuthClientRecord, type OAuthCodeRecord, type ProvisionUserInput, type PushSubscriptionRecord,
@@ -148,31 +149,16 @@ export interface CouncilStore {
   getGlobalHostedSpendLast24h(): Promise<number>;
 }
 
-function hydrateCouncil(council: Council): Council {
-  const copy = structuredClone(council);
-  if (copy.paused && !copy.pausedAt) {
-    copy.pausedAt = copy.updatedAt;
-  }
-  copy.archived = Boolean(copy.archived);
-  copy.archivedAt = copy.archived ? (copy.archivedAt ?? copy.updatedAt) : null;
-  copy.projectId = copy.projectId ?? null;
-  return copy;
-}
-
-const RUNNING_COUNCIL_STATUSES = new Set(['briefed', 'round1_blind', 'synthesizing', 'critiquing', 'revising']);
-
 export class MemoryCouncilStore implements CouncilStore {
-  private councils = new Map<string, Council>();
-  private councilCreations: Array<{ actorSeatId: string; atMs: number }> = [];
-  private projects = new Map<string, Project>();
-  private tokens = new Map<string, SeatTokenRecord>();
-  private attachmentFiles = new Map<string, StoredAttachmentFile>();
   private workspaces = new Map<WorkspaceId, string>([['personal', 'Personal']]);
+  private readonly records = new MemoryCouncilRecordsStore({
+    ensureWorkspace: (id) => {
+      if (!this.workspaces.has(id)) this.workspaces.set(id, formatWorkspaceLabel(id));
+    },
+  });
   private readonly extras = new MemoryExtrasStore({
-    countActiveRunningCouncils: (workspaceId) =>
-      [...this.councils.values()].filter((c) => c.workspaceId === workspaceId && !c.paused && RUNNING_COUNCIL_STATUSES.has(c.status)).length,
-    countRecentCouncilCreations: (normEmail, sinceMs) =>
-      this.councilCreations.filter((e) => (e.actorSeatId === normEmail || e.actorSeatId === `email:${normEmail}`) && e.atMs >= sinceMs).length,
+    countActiveRunningCouncils: (workspaceId) => this.records.countActiveRunningCouncils(workspaceId),
+    countRecentCouncilCreations: (normEmail, sinceMs) => this.records.countRecentCouncilCreations(normEmail, sinceMs),
   });
   private readonly auth = new MemoryAuthStore({
     hasWorkspaceInUse: (id) => this.hasWorkspaceInUse(id),
@@ -198,12 +184,7 @@ export class MemoryCouncilStore implements CouncilStore {
     }
   }
   private hasWorkspaceInUse(id: WorkspaceId): boolean {
-    if (this.workspaces.has(id) || this.extras.hasWorkspaceInUse(id)) return true;
-    for (const c of this.councils.values()) if (c.workspaceId === id) return true;
-    for (const p of this.projects.values()) if (p.workspaceId === id) return true;
-    if (this.auth.hasUserAccessForWorkspace(id)) return true;
-    for (const t of this.tokens.values()) if (t.workspaceId === id) return true;
-    return false;
+    return this.workspaces.has(id) || this.extras.hasWorkspaceInUse(id) || this.records.hasWorkspaceRecords(id) || this.auth.hasUserAccessForWorkspace(id);
   }
   async createWorkspaceIfAbsent(
     workspace: WorkspaceRecord,
@@ -220,202 +201,29 @@ export class MemoryCouncilStore implements CouncilStore {
   async deleteEmptyWorkspace(id: WorkspaceId): Promise<'deleted' | 'not_found' | 'not_empty'> {
     if (id === 'personal') return 'not_empty';
     if (!this.workspaces.has(id)) return 'not_found';
-    if (this.extras.hasWorkspaceData(id)) return 'not_empty';
-    for (const c of this.councils.values()) if (c.workspaceId === id) return 'not_empty';
-    for (const p of this.projects.values()) if (p.workspaceId === id) return 'not_empty';
-    if (this.auth.hasWorkspaceReference(id)) return 'not_empty';
-    for (const t of this.tokens.values()) if (t.workspaceId === id) return 'not_empty';
+    if (this.extras.hasWorkspaceData(id) || this.records.hasWorkspaceRecords(id) || this.auth.hasWorkspaceReference(id)) return 'not_empty';
     this.workspaces.delete(id);
     return 'deleted';
   }
 
-  private assertValidProjectRef(council: Council): void {
-    if (!council.projectId) return;
-    const project = this.projects.get(council.projectId);
-    if (!project) throw new ProtocolError('PROJECT_NOT_FOUND', `Project '${council.projectId}' does not exist.`);
-    if (project.workspaceId !== council.workspaceId) {
-      throw new ProtocolError('PROJECT_WORKSPACE_MISMATCH', 'Project belongs to a different workspace.');
-    }
-  }
-
-  async createCouncilIfAbsent(
-    council: Council,
-    _eventType?: string,
-    actorSeatId = 'owner',
-    attachmentFiles: StoredAttachmentFile[] = [],
-  ): Promise<boolean> {
-    if (this.councils.has(council.id)) return false;
-    this.assertValidProjectRef(council);
-    if (!this.workspaces.has(council.workspaceId)) {
-      this.workspaces.set(council.workspaceId, formatWorkspaceLabel(council.workspaceId));
-    }
-    this.councils.set(council.id, structuredClone(council));
-    this.councilCreations.push({ actorSeatId, atMs: Date.now() });
-    for (const file of attachmentFiles) {
-      this.attachmentFiles.set(`${file.councilId}:${file.id}`, { ...file, dataBytes: Buffer.from(file.dataBytes) });
-    }
-    return true;
-  }
-
-  async saveCouncil(council: Council): Promise<void> {
-    this.assertValidProjectRef(council);
-    this.councils.set(council.id, structuredClone(council));
-  }
-
-  async saveCouncilIfUnchanged(
-    council: Council,
-    expectedUpdatedAt: string,
-    expectedNextCursor: number,
-    _eventType?: string,
-    _actorSeatId?: string,
-    consumeTokenId?: string,
-    fileOps?: CouncilFileOps,
-  ): Promise<boolean> {
-    const existing = this.councils.get(council.id);
-    if (!existing || existing.updatedAt !== expectedUpdatedAt || existing.nextCursor !== expectedNextCursor) return false;
-    this.assertValidProjectRef(council);
-    const deletedSet = new Set(fileOps?.deletedIds ?? []);
-    const batchIds = new Set<string>();
-    for (const file of fileOps?.added ?? []) {
-      if (file.councilId !== council.id || file.workspaceId !== council.workspaceId) {
-        throw new ProtocolError('INVALID_ATTACHMENT', `Attachment '${file.id}' does not match council ${council.id}/${council.workspaceId}.`);
-      }
-      if (batchIds.has(file.id) || (!deletedSet.has(file.id) && this.attachmentFiles.has(`${council.id}:${file.id}`))) {
-        throw new ProtocolError('DUPLICATE_ATTACHMENT_ID', `Attachment '${file.id}' already exists on council ${council.id}.`);
-      }
-      batchIds.add(file.id);
-    }
-    if (consumeTokenId) {
-      let target: SeatTokenRecord | undefined;
-      for (const t of this.tokens.values()) if (t.id === consumeTokenId) { target = t; break; }
-      if (!target || target.revokedAt || isTokenExpired(target)) {
-        throw new ProtocolError('TOKEN_ALREADY_USED', 'Ephemeral turn token has already been consumed or expired.');
-      }
-      target.revokedAt = new Date().toISOString();
-    }
-    this.councils.set(council.id, structuredClone(council));
-    for (const delId of fileOps?.deletedIds ?? []) {
-      this.attachmentFiles.delete(`${council.id}:${delId}`);
-    }
-    for (const file of fileOps?.added ?? []) {
-      this.attachmentFiles.set(`${council.id}:${file.id}`, { ...file, dataBytes: Buffer.from(file.dataBytes) });
-    }
-    return true;
-  }
-
-  async getCouncil(id: string): Promise<Council | null> {
-    const c = this.councils.get(id);
-    return c ? hydrateCouncil(c) : null;
-  }
-
-  async listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> {
-    return Array.from(this.councils.values())
-      .filter((c) => !workspaceId || c.workspaceId === workspaceId)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map((c) => hydrateCouncil(c));
-  }
-
-  async countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number> {
-    const sinceMs = Date.parse(sinceIso);
-    return this.councilCreations.filter((c) => c.actorSeatId === actorSeatId && c.atMs >= sinceMs).length;
-  }
-
-  async listActiveCouncils(): Promise<Council[]> {
-    const leaseStatuses = new Set(['round1_blind', 'synthesizing', 'critiquing', 'revising']);
-    return Array.from(this.councils.values())
-      .filter(
-        (c) =>
-          c.status !== 'accepted' &&
-          c.status !== 'killed' &&
-          !c.paused &&
-          (leaseStatuses.has(c.status) || c.assignments.some((a) => a.status === 'active')),
-      )
-      .map((c) => hydrateCouncil(c));
-  }
-
-  async createProject(project: Project): Promise<void> {
-    if (this.projects.has(project.id)) {
-      throw new ProtocolError('PROJECT_EXISTS', `Project '${project.id}' already exists.`);
-    }
-    this.projects.set(project.id, structuredClone(project));
-  }
-
-  async updateProject(project: Project, expectedUpdatedAt?: string): Promise<boolean> {
-    const existing = this.projects.get(project.id);
-    if (!existing) return false;
-    if (expectedUpdatedAt && existing.updatedAt !== expectedUpdatedAt) return false;
-    this.projects.set(project.id, structuredClone(project));
-    return true;
-  }
-
-  async deleteProject(id: string): Promise<boolean> {
-    if (!this.projects.delete(id)) return false;
-    const nowMs = Date.now();
-    for (const c of this.councils.values()) {
-      if (c.projectId === id) {
-        c.projectId = null;
-        const prevMs = Date.parse(c.updatedAt);
-        c.updatedAt = new Date(Number.isFinite(prevMs) ? Math.max(nowMs, prevMs + 1) : nowMs).toISOString();
-        c.nextCursor += 1;
-      }
-    }
-    return true;
-  }
-
-  async getProject(id: string): Promise<Project | null> {
-    const p = this.projects.get(id);
-    return p ? structuredClone(p) : null;
-  }
-
-  async listProjects(workspaceId?: WorkspaceId): Promise<Project[]> {
-    return Array.from(this.projects.values())
-      .filter((p) => !workspaceId || p.workspaceId === workspaceId)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map((p) => structuredClone(p));
-  }
-
-  async saveToken(record: SeatTokenRecord): Promise<void> {
-    if (record.assignmentId) {
-      const now = new Date().toISOString();
-      for (const t of this.tokens.values()) {
-        if (t.assignmentId === record.assignmentId && !t.revokedAt) t.revokedAt = now;
-      }
-    }
-    this.tokens.set(record.tokenHash, { ...record, assignmentId: record.assignmentId ?? null, expiresAt: record.expiresAt ?? null });
-  }
-
-  async findTokenByHash(tokenHash: string): Promise<SeatTokenRecord | null> {
-    const t = this.tokens.get(tokenHash);
-    if (!t || t.revokedAt || isTokenExpired(t)) return null;
-    return { ...t };
-  }
-
-  async findTokenById(id: string): Promise<SeatTokenRecord | null> {
-    for (const t of this.tokens.values()) {
-      if (t.id === id && !t.revokedAt && !isTokenExpired(t)) return { ...t };
-    }
-    return null;
-  }
-
-  async getChairTokenReadiness(workspaceId: WorkspaceId, seatId: string, opts?: ChairTokenProbeOptions): Promise<ChairTokenReadiness> {
-    const active = [...this.tokens.values()].filter(
-      (t) => !t.revokedAt && !isTokenExpired(t) && t.workspaceId === workspaceId && t.seatId === seatId,
-    );
-    return classifyChairTokens(active, opts);
-  }
-
-  async revokeToken(id: string): Promise<void> {
-    for (const t of this.tokens.values()) {
-      if (t.id === id) t.revokedAt = new Date().toISOString();
-    }
-  }
-
-  async revokeTokensByAssignment(assignmentId: string): Promise<void> {
-    const now = new Date().toISOString();
-    for (const t of this.tokens.values()) {
-      if (t.assignmentId === assignmentId && !t.revokedAt) t.revokedAt = now;
-    }
-  }
+  createCouncilIfAbsent(council: Council, eventType?: string, actorSeatId?: string, attachmentFiles?: StoredAttachmentFile[]): Promise<boolean> { return this.records.createCouncilIfAbsent(council, eventType, actorSeatId, attachmentFiles); }
+  saveCouncil(council: Council): Promise<void> { return this.records.saveCouncil(council); }
+  saveCouncilIfUnchanged(council: Council, expectedUpdatedAt: string, expectedNextCursor: number, eventType?: string, actorSeatId?: string, consumeTokenId?: string, fileOps?: CouncilFileOps): Promise<boolean> { return this.records.saveCouncilIfUnchanged(council, expectedUpdatedAt, expectedNextCursor, eventType, actorSeatId, consumeTokenId, fileOps); }
+  getCouncil(id: string): Promise<Council | null> { return this.records.getCouncil(id); }
+  listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> { return this.records.listCouncils(workspaceId); }
+  countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number> { return this.records.countCouncilsCreatedBySince(actorSeatId, sinceIso); }
+  listActiveCouncils(): Promise<Council[]> { return this.records.listActiveCouncils(); }
+  createProject(project: Project): Promise<void> { return this.records.createProject(project); }
+  updateProject(project: Project, expectedUpdatedAt?: string): Promise<boolean> { return this.records.updateProject(project, expectedUpdatedAt); }
+  deleteProject(id: string): Promise<boolean> { return this.records.deleteProject(id); }
+  getProject(id: string): Promise<Project | null> { return this.records.getProject(id); }
+  listProjects(workspaceId?: WorkspaceId): Promise<Project[]> { return this.records.listProjects(workspaceId); }
+  saveToken(record: SeatTokenRecord): Promise<void> { return this.records.saveToken(record); }
+  findTokenByHash(tokenHash: string): Promise<SeatTokenRecord | null> { return this.records.findTokenByHash(tokenHash); }
+  findTokenById(id: string): Promise<SeatTokenRecord | null> { return this.records.findTokenById(id); }
+  getChairTokenReadiness(workspaceId: WorkspaceId, seatId: string, opts?: ChairTokenProbeOptions): Promise<ChairTokenReadiness> { return this.records.getChairTokenReadiness(workspaceId, seatId, opts); }
+  revokeToken(id: string): Promise<void> { return this.records.revokeToken(id); }
+  revokeTokensByAssignment(assignmentId: string): Promise<void> { return this.records.revokeTokensByAssignment(assignmentId); }
 
   saveOAuthClient(client: OAuthClientRecord): Promise<void> { return this.auth.saveOAuthClient(client); }
   findOAuthClient(clientId: string): Promise<OAuthClientRecord | null> { return this.auth.findOAuthClient(clientId); }
@@ -445,17 +253,8 @@ export class MemoryCouncilStore implements CouncilStore {
   listSubscriptions(councilId?: string, workspaceId?: WorkspaceId): Promise<Sep3415Subscription[]> { return this.extras.listSubscriptions(councilId, workspaceId); }
   deleteSubscription(id: string, scope?: { workspaceId: WorkspaceId; councilId: string | null; seatId: string; isOwner: boolean; isGlobalAdmin: boolean }): Promise<boolean> { return this.extras.deleteSubscription(id, scope); }
 
-  async getAttachmentFile(councilId: string, attachmentId: string): Promise<StoredAttachmentFile | null> {
-    const found = this.attachmentFiles.get(`${councilId}:${attachmentId}`);
-    return found ? { ...found, dataBytes: Buffer.from(found.dataBytes) } : null;
-  }
-
-  async listAttachmentFiles(councilId: string): Promise<StoredAttachmentFile[]> {
-    return Array.from(this.attachmentFiles.values())
-      .filter((f) => f.councilId === councilId)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map((f) => ({ ...f, dataBytes: Buffer.from(f.dataBytes) }));
-  }
+  getAttachmentFile(councilId: string, attachmentId: string): Promise<StoredAttachmentFile | null> { return this.records.getAttachmentFile(councilId, attachmentId); }
+  listAttachmentFiles(councilId: string): Promise<StoredAttachmentFile[]> { return this.records.listAttachmentFiles(councilId); }
 
   saveRunnerPairingCode(record: RunnerPairingCodeRecord): Promise<boolean> { return this.extras.saveRunnerPairingCode(record); }
   consumeRunnerPairingCode(codeHash: string): Promise<RunnerPairingCodeRecord | null> { return this.extras.consumeRunnerPairingCode(codeHash); }
