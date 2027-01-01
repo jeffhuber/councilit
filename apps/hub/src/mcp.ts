@@ -29,13 +29,9 @@ import {
   MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
-  openThoroughCritiqueRound,
   proposeDraft,
   ProtocolError,
   recallDecisionMemory,
-  recordOrchestratorHandoff,
-  recoverChairAssignment,
-  recoverFailedProposers,
   retireExpiredAssignments,
   scanSensitiveData,
   sha256,
@@ -57,7 +53,6 @@ import { addEvidenceBatchToCouncil, cloneUnrestrictedEvidenceFromParent, removeE
 import type { AuthContext, HubAuthService } from './auth.js';
 import {
   assessChairReadiness,
-  buildChairSeatForSelector,
   buildCouncilCompletionContract,
   buildDecisionRef,
   resolveAutonomousPanelAndChair,
@@ -78,6 +73,7 @@ import {
 import { MCP_SEAT_TOOLS } from './mcp-tools-seat.js';
 import { MCP_OWNER_TOOLS } from './mcp-tools-owner.js';
 import { handleReadMcpTool } from './mcp-handlers-read.js';
+import { handleOwnerControlMcpTool } from './mcp-handlers-owner.js';
 
 export { resolveReadSeat, checkRoomScope } from './mcp-scope.js';
 
@@ -1671,250 +1667,20 @@ export function mountMcpEndpoint(
         return;
       }
 
-      if (toolName === 'council_recover') {
-        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can recover a council.');
-        const councilId = String(args.council_id ?? '');
-        const action = String(args.action ?? '');
-        if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers' && action !== 'open_critique') {
-          throw new ProtocolError('INVALID_INPUT', 'action must be retry_assignment, reassign_chair, retry_proposers, or open_critique.');
-        }
-        if (args.expected_brief_revision !== undefined && (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1)) {
-          throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
-        }
-        if (action === 'open_critique') {
-          const outcome = await mutateCouncilCas(councilId, 'council.critique_opened', authCtx.seatId, (council) => {
-            checkRoomScope(authCtx, council, 'owner_control');
-            if (args.budget_cap_usd !== undefined) {
-              const reqCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : Number.NaN;
-              if (!council.allowPaidCloudSeats) {
-                throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budget_cap_usd on open_critique when allowPaidCloudSeats is false.');
-              }
-              if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
-                throw new ProtocolError('INVALID_INPUT', `budget_cap_usd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`);
-              }
-              council.budgetCapUsd = reqCap;
-            }
-            return openThoroughCritiqueRound(council, { expectedBriefRevision: args.expected_brief_revision as number | undefined });
-          });
-          const wakes = await safeDispatchWake({
-            eventType: 'council.round_opened',
-            council: outcome.council,
-            targetSeats: outcome.value.criticSeatIds,
-            detail: `Opened Round-${outcome.value.round} peer critique for ${outcome.council.id} (${outcome.value.draftHash}).`,
-            idempotencySalt: `open_critique:${outcome.value.assignmentIds.join(',')}`,
-          });
-          deps.onHostedCloudTrigger?.(outcome.council);
-          toolResult({ recovered: true, action, ...outcome.value, wakes });
+      const ownerOutcome = await handleOwnerControlMcpTool(toolName, args, authCtx, {
+        store: deps.store,
+        wakes: deps.wakes,
+        getWorkspaceCapabilities: deps.getWorkspaceCapabilities,
+        mutateCouncilCas,
+        safeDispatchWake,
+        onHostedCloudTrigger: deps.onHostedCloudTrigger,
+      });
+      if (ownerOutcome.handled) {
+        if ('error' in ownerOutcome) {
+          fail(ownerOutcome.error.code, ownerOutcome.error.message, ownerOutcome.error.data);
           return;
         }
-        if (action === 'retry_proposers') {
-          let seatIds: string[] | undefined;
-          if (args.seat_ids !== undefined) {
-            if (!Array.isArray(args.seat_ids) || args.seat_ids.length === 0 || !args.seat_ids.every((s) => typeof s === 'string' && s.trim().length > 0)) {
-              throw new ProtocolError('INVALID_INPUT', 'seat_ids must be a non-empty array of proposer seat IDs.');
-            }
-            seatIds = args.seat_ids.map((s) => s.trim());
-          }
-          const outcome = await mutateCouncilCas(councilId, 'council.proposers_retried', authCtx.seatId, (council) => {
-            checkRoomScope(authCtx, council, 'owner_control');
-            if (args.budget_cap_usd !== undefined) {
-              const reqCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : Number.NaN;
-              if (!council.allowPaidCloudSeats) {
-                throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budget_cap_usd on retry_proposers when allowPaidCloudSeats is false.');
-              }
-              if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
-                throw new ProtocolError(
-                  'INVALID_INPUT',
-                  `budget_cap_usd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`,
-                );
-              }
-              council.budgetCapUsd = reqCap;
-            }
-            return recoverFailedProposers(council, {
-              seatIds,
-              expectedBriefRevision: args.expected_brief_revision as number | undefined,
-            });
-          });
-          const wakes = await safeDispatchWake({
-            eventType: 'council.round_opened',
-            council: outcome.council,
-            targetSeats: outcome.value.retriedSeatIds,
-            detail: `Retried failed Round 1 proposer(s) [${outcome.value.retriedSeatIds.join(', ')}] on ${outcome.council.id} (brief_rev=${outcome.council.briefRevision}).`,
-            idempotencySalt: `retry_proposers:${outcome.value.assignmentIds.join(',')}`,
-          });
-          deps.onHostedCloudTrigger?.(outcome.council);
-          toolResult({ recovered: true, action, ...outcome.value, wakes });
-          return;
-        }
-        const outcome = await mutateCouncilCas(councilId, 'council.recovered', authCtx.seatId, (council) => {
-          checkRoomScope(authCtx, council, 'owner_control');
-          const cap = deps.getWorkspaceCapabilities?.(council.workspaceId) ?? {
-            runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
-            hostedProviders: { anthropic: false, openai: false, google: false },
-            hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
-          };
-          const runtimeCaps = { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, xaiAutoEnabled: cap.xaiAutoEnabled, xaiModel: cap.xaiModel, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(council.workspaceId)) };
-          let newChairSeat: CreateCouncilInput['seats'][number] | undefined;
-          const allowPaid = Boolean(council.allowPaidCloudSeats) || args.allow_paid_cloud_seats === true;
-          if (action === 'reassign_chair') {
-            if (typeof args.chair !== 'string' || !args.chair.trim()) {
-              throw new ProtocolError('INVALID_INPUT', 'reassign_chair requires a non-empty chair selector.');
-            }
-            newChairSeat = buildChairSeatForSelector({ chair: args.chair, allowPaidCloudSeats: allowPaid, capabilities: runtimeCaps });
-            if (!authCtx.isGlobalAdmin && newChairSeat.wakeMode !== 'byok_api' && newChairSeat.wakeMode !== 'push_runner') {
-              newChairSeat = { ...newChairSeat, vendorVerified: false };
-            }
-            if (newChairSeat.wakeMode === 'byok_api') {
-              const requestedCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : undefined;
-              const effectiveCap = requestedCap !== undefined ? requestedCap : council.budgetCapUsd;
-              if (!Number.isFinite(effectiveCap) || effectiveCap <= 0 || effectiveCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD) {
-                throw new ProtocolError('BUDGET_CAP_REQUIRED', `Enabling hub-chair on a $0 council requires explicit budget_cap_usd (> 0 and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD}).`);
-              }
-              council.allowPaidCloudSeats = true;
-              council.budgetCapUsd = effectiveCap;
-            }
-          } else if (args.budget_cap_usd !== undefined) {
-            const reqCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : Number.NaN;
-            if (!council.allowPaidCloudSeats) {
-              throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budget_cap_usd on retry_assignment when allowPaidCloudSeats is false.');
-            }
-            if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
-              throw new ProtocolError(
-                'INVALID_INPUT',
-                `budget_cap_usd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`,
-              );
-            }
-            council.budgetCapUsd = reqCap;
-          }
-          if (args.expected_brief_revision !== undefined && (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1)) {
-            throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
-          }
-          const rec = recoverChairAssignment(council, {
-            action,
-            newChairSeat,
-            expectedBriefRevision: args.expected_brief_revision as number | undefined,
-          });
-          return { rec, runtimeCaps };
-        });
-        for (const revokedId of outcome.value.rec.revokedAssignmentIds) {
-          await deps.store.revokeTokensByAssignment(revokedId);
-        }
-        const chairSeatObj = outcome.council.seats.find((s) => s.seatId === outcome.council.chairSeatId)!;
-        const chairTokenStatus =
-          chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
-            ? undefined
-            : await deps.store.getChairTokenReadiness(outcome.council.workspaceId, outcome.council.chairSeatId, {
-                councilId: outcome.council.id,
-                requiredVendor: chairSeatObj.vendorVerified && chairSeatObj.vendor !== 'custom' ? chairSeatObj.vendor : null,
-              });
-        const chairReadiness = assessChairReadiness({ chairSeat: chairSeatObj, allowPaidCloudSeats: Boolean(outcome.council.allowPaidCloudSeats), capabilities: outcome.value.runtimeCaps, tokenStatus: chairTokenStatus });
-        const wakes = await safeDispatchWake({
-          eventType: 'council.round_opened',
-          council: outcome.council,
-          targetSeats: [outcome.council.chairSeatId],
-          detail: `Chair recovered (${action}) on ${outcome.council.id} (brief_rev=${outcome.council.briefRevision}).`,
-          idempotencySalt: `chair:${outcome.value.rec.assignmentId}`,
-        });
-        deps.onHostedCloudTrigger?.(outcome.council);
-        toolResult({ recovered: true, ...outcome.value.rec, chairReadiness, wakes });
-        return;
-      }
-
-      if (toolName === 'council_handoff') {
-        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can submit an orchestrator-to-Chair handoff.');
-        if (authCtx.assignmentId) throw new ProtocolError('FORBIDDEN_ASSIGNMENT', 'Ephemeral turn tokens cannot submit orchestrator handoffs.');
-        const councilId = String(args.council_id ?? '');
-        const strList = (v: unknown, label: string): string[] | undefined => {
-          if (v === undefined) return undefined;
-          if (!Array.isArray(v) || !v.every((x) => typeof x === 'string')) {
-            throw new ProtocolError('INVALID_INPUT', `${label} must be an array of strings.`);
-          }
-          return v;
-        };
-        if (typeof args.idempotency_key !== 'string' || !args.idempotency_key.trim()) {
-          throw new ProtocolError('INVALID_INPUT', 'idempotency_key must be a non-empty string.');
-        }
-        if (typeof args.preliminary_synthesis !== 'string' || !args.preliminary_synthesis.trim()) {
-          throw new ProtocolError('INVALID_INPUT', 'preliminary_synthesis must be a non-empty string.');
-        }
-        if (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1) {
-          throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
-        }
-        if (args.recommended_next_action !== undefined && typeof args.recommended_next_action !== 'string') {
-          throw new ProtocolError('INVALID_INPUT', 'recommended_next_action must be a string.');
-        }
-        if (args.source_orchestrator !== undefined && typeof args.source_orchestrator !== 'string') {
-          throw new ProtocolError('INVALID_INPUT', 'source_orchestrator must be a string.');
-        }
-        const disagreements = strList(args.disagreements, 'disagreements');
-        const externalCritiques = strList(args.external_critiques, 'external_critiques');
-        const scanStrings = [
-          args.idempotency_key,
-          args.preliminary_synthesis,
-          ...(disagreements ?? []),
-          ...(externalCritiques ?? []),
-          ...(typeof args.recommended_next_action === 'string' ? [args.recommended_next_action] : []),
-          ...(typeof args.source_orchestrator === 'string' ? [args.source_orchestrator] : []),
-        ];
-        const hits = scanStrings.flatMap((t) => scanSensitiveData(t).map((m) => `${m.label} (${m.preview})`));
-        if (hits.length > 0) {
-          const expectedHash = `sha256:${sha256(JSON.stringify(scanStrings))}`;
-          const providedHash = typeof args.acknowledgment_hash === 'string' ? args.acknowledgment_hash.trim() : '';
-          if (providedHash !== expectedHash) {
-            fail(-32000, `Sensitive credentials or PII detected in handoff (${hits.join(', ')}). Redact or resend with acknowledgment_hash="${expectedHash}".`, {
-              code: 'SENSITIVE_DATA_DETECTED',
-              acknowledgmentHash: expectedHash,
-            });
-            return;
-          }
-        }
-        const outcome = await mutateCouncilCas(councilId, 'council.handoff', authCtx.seatId, (council) => {
-          checkRoomScope(authCtx, council, 'owner_control');
-          return recordOrchestratorHandoff(council, {
-            idempotencyKey: args.idempotency_key as string,
-            expectedBriefRevision: args.expected_brief_revision as number,
-            submittedBy: authCtx.seatId,
-            preliminarySynthesis: args.preliminary_synthesis as string,
-            disagreements,
-            externalCritiques,
-            recommendedNextAction: args.recommended_next_action as string | undefined,
-            sourceOrchestrator: args.source_orchestrator as string | undefined,
-          });
-        });
-        for (const revokedId of outcome.value.revokedAssignmentIds) {
-          await deps.store.revokeTokensByAssignment(revokedId);
-        }
-        const cap = deps.getWorkspaceCapabilities?.(outcome.council.workspaceId) ?? {
-          runner: { online: false, version: null, hostname: null, connectedAt: null, capabilities: null },
-          hostedProviders: { anthropic: false, openai: false, google: false },
-          hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
-        };
-        const chairSeatObj = outcome.council.seats.find((s) => s.seatId === outcome.council.chairSeatId)!;
-        const chairTokenStatus =
-          chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
-            ? undefined
-            : await deps.store.getChairTokenReadiness(outcome.council.workspaceId, outcome.council.chairSeatId, {
-                councilId: outcome.council.id,
-                requiredVendor: chairSeatObj.vendorVerified && chairSeatObj.vendor !== 'custom' ? chairSeatObj.vendor : null,
-              });
-        const chairReadiness = assessChairReadiness({
-          chairSeat: chairSeatObj,
-          allowPaidCloudSeats: Boolean(outcome.council.allowPaidCloudSeats),
-          capabilities: { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(outcome.council.workspaceId)) },
-          tokenStatus: chairTokenStatus,
-        });
-        const wakes =
-          !outcome.value.deduplicated && outcome.value.woken
-            ? await safeDispatchWake({
-                eventType: 'council.round_opened',
-                council: outcome.council,
-                targetSeats: [outcome.council.chairSeatId],
-                detail: `Orchestrator handoff ${outcome.value.handoff.id} ready for Chair review on ${outcome.council.id}.`,
-                idempotencySalt: `handoff:${outcome.value.handoff.id}`,
-              })
-            : [];
-        if (!outcome.value.deduplicated && outcome.value.woken) deps.onHostedCloudTrigger?.(outcome.council);
-        toolResult({ handoff: outcome.value.handoff, deduplicated: outcome.value.deduplicated, chairSeatId: outcome.council.chairSeatId, chairReadiness, wakes });
+        toolResult(ownerOutcome.payload);
         return;
       }
 
