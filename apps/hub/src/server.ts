@@ -35,7 +35,7 @@ import {
   type SensitiveMatch,
   type WorkspaceId,
 } from '@councilit/shared';
-import { isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
+import { isVisionImageMime, MAX_EXTRACTED_TEXT_CHARS, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import { HubAuthService, isCookieSessionAuth, type GoogleAuthOptions, type WarRoomUser } from './auth.js';
 import { assessChairReadiness, buildChairSeatForSelector, buildCouncilCompletionContract } from './byoo.js';
 import { HostedCloudSeatRunner, type CloudProviderConfig } from './cloud-seats.js';
@@ -712,6 +712,9 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       if (rawAttachments !== undefined && !Array.isArray(rawAttachments)) {
         throw new ProtocolError('INVALID_ATTACHMENT', 'attachments must be an array.');
       }
+      if (Array.isArray(rawAttachments) && rawAttachments.length > MAX_ATTACHMENTS_PER_COUNCIL) {
+        throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
+      }
       const allowedSeatIds = council.seats.map((s) => s.seatId);
       const preparedAttachments: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> = [];
       let totalAttachmentBytes = 0;
@@ -724,9 +727,11 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
           allowedSeatIds,
           existingCount: preparedAttachments.length,
           existingTotalBytes: totalAttachmentBytes,
+          existingAttachments: preparedAttachments.map((p) => p.meta),
           pdfExtractImpl: options.pdfExtractImpl,
           pdfRenderPagesImpl: options.pdfRenderPagesImpl,
         });
+        if (prepared.duplicate) continue;
         totalAttachmentBytes += prepared.file.sizeBytes;
         preparedAttachments.push({ meta: prepared.meta, file: prepared.file });
         for (const derived of prepared.derivedAttachments ?? []) {
@@ -763,12 +768,18 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         }
       }
       council.attachments = preparedAttachments.map((item) => item.meta);
+      council.evidenceRevision = preparedAttachments.length > 0 ? 1 : 0;
       const scanTargets: Array<{ field: string; text: string }> = [
         { field: 'Title', text: council.title },
         { field: 'Problem', text: council.problem },
         { field: 'Constraints', text: council.constraints.join('\n') },
         { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
         ...preparedAttachments.map((item) => ({ field: 'Attachment Filename', text: item.file.filename })),
+        ...preparedAttachments.flatMap((item, idx) => {
+          const ref = item.meta.sourceRef;
+          const parts = [ref?.repo, ref?.path, ref?.url].filter((s): s is string => Boolean(s));
+          return parts.length > 0 ? [{ field: `Attachment #${idx + 1} Source`, text: parts.join(' ') }] : [];
+        }),
         ...preparedAttachments
           .map((item, idx) => {
             const rawText =
@@ -780,18 +791,18 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
           .filter((x): x is { field: string; text: string } => x !== null),
       ];
       const sensitiveMatches = scanFieldsForSensitiveData(scanTargets);
-      // Fail closed when PDF extraction truncated beyond 24k chars: unscanned tail remains in downloadable PDF bytes.
+      // Fail closed when PDF text or scanned-page rendering was truncated: unscanned tail remains in downloadable PDF bytes.
       preparedAttachments.forEach((item, idx) => {
         if (
           sensitiveMatches.length < MAX_SENSITIVE_MATCHES &&
           item.file.mimeType === 'application/pdf' &&
-          /\[truncated at \d+ chars\]$/.test(item.file.extractedText ?? '')
+          /truncated at \d+ (?:chars|pages)\]$/.test(item.file.extractedText ?? '')
         ) {
           sensitiveMatches.push({
             field: `Attachment #${idx + 1}`,
             kind: 'unscanned_truncated_pdf',
             label: 'Truncated PDF (Unscanned Tail)',
-            preview: 'PDF text exceeded 24,000-char scan limit',
+            preview: `PDF exceeded scan/page cap (${MAX_EXTRACTED_TEXT_CHARS.toLocaleString('en-US')} chars / 12 pages)`,
           });
         }
       });

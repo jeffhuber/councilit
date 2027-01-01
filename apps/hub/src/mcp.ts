@@ -369,14 +369,26 @@ const MCP_TOOLS = [
         includeDecisionMemory: { type: 'boolean', description: 'Opt-in deterministic recall of prior accepted decisions in this workspace/project attached as read-only decision-memory.txt evidence.' },
         attachments: {
           type: 'array',
-          maxItems: 6,
-          description: 'Optional multimodal evidence attachments (up to 6 files, max 4 MB each / 12 MB total): JPEG/PNG/WebP photos (EXIF stripped), PDFs (text + scanned-PDF vision fallback), HTML/SVG/MD/TXT/CSS/JSON.',
+          maxItems: 50,
+          description: 'Optional multimodal evidence attachments (up to 50 files per council, max 8 MB/file, images <=4 MB, 32 MB council total; single MCP request <=18 MB): JPEG/PNG/WebP photos (EXIF stripped), PDFs (page-marked text + scanned-PDF vision fallback), HTML/SVG/MD/TXT/CSS/JSON. Optional tier ("required"|"supporting") and sourceRef.',
           items: {
             type: 'object',
             properties: {
               filename: { type: 'string' },
               mimeType: { type: 'string' },
               contentBase64: { type: 'string' },
+              tier: { type: 'string', enum: ['required', 'supporting'] },
+              sourceRef: {
+                type: 'object',
+                properties: {
+                  type: { type: 'string', enum: ['upload', 'url', 'github'] },
+                  repo: { type: 'string' },
+                  commitSha: { type: 'string' },
+                  path: { type: 'string' },
+                  url: { type: 'string' },
+                },
+                required: ['type'],
+              },
             },
             required: ['filename', 'mimeType', 'contentBase64'],
           },
@@ -2002,6 +2014,9 @@ export function mountMcpEndpoint(
         if (rawAttachments !== undefined && !Array.isArray(rawAttachments)) {
           throw new ProtocolError('INVALID_ATTACHMENT', 'attachments must be an array.');
         }
+        if (Array.isArray(rawAttachments) && rawAttachments.length > MAX_ATTACHMENTS_PER_COUNCIL) {
+          throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
+        }
         const input: CreateCouncilInput = {
           ...(restRaw as unknown as CreateCouncilInput),
           workspaceId: targetWorkspace,
@@ -2024,9 +2039,11 @@ export function mountMcpEndpoint(
             allowedSeatIds,
             existingCount: preparedAttachments.length,
             existingTotalBytes: totalAttachmentBytes,
+            existingAttachments: preparedAttachments.map((p) => p.meta),
             pdfExtractImpl: deps.pdfExtractImpl,
             pdfRenderPagesImpl: deps.pdfRenderPagesImpl,
           });
+          if (prepared.duplicate) continue;
           totalAttachmentBytes += prepared.file.sizeBytes;
           preparedAttachments.push({ meta: prepared.meta, file: prepared.file });
           for (const derived of prepared.derivedAttachments ?? []) {
@@ -2065,6 +2082,7 @@ export function mountMcpEndpoint(
           }
         }
         council.attachments = preparedAttachments.map((item) => item.meta);
+        council.evidenceRevision = preparedAttachments.length > 0 ? 1 : 0;
         const attachmentFiles: StoredAttachmentFile[] = preparedAttachments.map((item) => item.file);
         const scanTargets: Array<{ field: string; text: string }> = [
           { field: 'Title', text: council.title },
@@ -2072,6 +2090,11 @@ export function mountMcpEndpoint(
           { field: 'Constraints', text: council.constraints.join('\n') },
           { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
           ...preparedAttachments.map((item) => ({ field: 'Attachment Filename', text: item.file.filename })),
+          ...preparedAttachments.flatMap((item, idx) => {
+            const ref = item.meta.sourceRef;
+            const parts = [ref?.repo, ref?.path, ref?.url].filter((s): s is string => Boolean(s));
+            return parts.length > 0 ? [{ field: `Attachment #${idx + 1} Source`, text: parts.join(' ') }] : [];
+          }),
           ...preparedAttachments
             .map((item, idx) => {
               const rawText =
@@ -2088,7 +2111,7 @@ export function mountMcpEndpoint(
           scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
         );
         preparedAttachments.forEach((item, idx) => {
-          if (item.file.mimeType === 'application/pdf' && /\[truncated at \d+ chars\]$/.test(item.file.extractedText ?? '')) {
+          if (item.file.mimeType === 'application/pdf' && /truncated at \d+ (?:chars|pages)\]$/.test(item.file.extractedText ?? '')) {
             matches.push(`Truncated PDF (Unscanned Tail) in Attachment #${idx + 1}`);
           }
         });

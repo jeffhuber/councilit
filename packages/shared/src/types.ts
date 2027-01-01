@@ -298,9 +298,30 @@ export interface HandoffTraceEntry {
   createdAt: string;
 }
 
-export const MAX_ATTACHMENTS_PER_COUNCIL = 6;
-export const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB raw per file
-export const MAX_COUNCIL_ATTACHMENTS_BYTES = 12 * 1024 * 1024; // 12 MB raw total per council
+export const MAX_ATTACHMENTS_PER_COUNCIL = 50;
+export const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024; // 8 MB raw upload per file (auto-normalized <= 4 MB stored)
+export const MAX_NORMALIZED_ATTACHMENT_BYTES = 4 * 1024 * 1024; // 4 MB stored per file after normalization
+export const MAX_COUNCIL_ATTACHMENTS_BYTES = 32 * 1024 * 1024; // 32 MB stored total per council
+
+export const EvidenceTierSchema = z.enum(['required', 'supporting']);
+export type EvidenceTier = z.infer<typeof EvidenceTierSchema>;
+
+export const EvidenceSourceRefSchema = z
+  .object({
+    type: z.enum(['upload', 'url', 'github']),
+    repo: z.string().trim().min(1).max(160).optional(),
+    commitSha: z
+      .string()
+      .trim()
+      .regex(/^[0-9a-f]{7,40}$/i, 'commitSha must be 7-40 hex chars')
+      .optional(),
+    path: z.string().trim().min(1).max(300).optional(),
+    url: z.string().trim().min(1).max(500).optional(),
+  })
+  .strict();
+export type EvidenceSourceRef = z.infer<typeof EvidenceSourceRefSchema>;
+
+export type EvidenceStatus = 'ready' | 'truncated' | 'failed';
 
 export const VISION_IMAGE_MIMES = ['image/jpeg', 'image/png', 'image/webp'] as const;
 export type VisionImageMime = (typeof VISION_IMAGE_MIMES)[number];
@@ -327,6 +348,8 @@ export const AttachmentUploadInputSchema = z
     mimeType: z.enum(ALLOWED_ATTACHMENT_MIMES),
     contentBase64: z.string().trim().min(1).max(Math.ceil(MAX_ATTACHMENT_BYTES * 1.45)),
     restrictedSeats: z.array(z.string().trim().min(1)).max(20).nullable().optional(),
+    tier: EvidenceTierSchema.optional(),
+    sourceRef: EvidenceSourceRefSchema.optional(),
   })
   .strict();
 export type AttachmentUploadInput = z.infer<typeof AttachmentUploadInputSchema>;
@@ -340,6 +363,13 @@ export interface CouncilAttachment {
   sha256: string;
   dataClass: DataClass;
   restrictedSeats: string[] | null;
+  tier?: EvidenceTier;
+  sourceRef?: EvidenceSourceRef;
+  evidenceStatus?: EvidenceStatus;
+  extractedChars?: number;
+  pageCount?: number;
+  originalSizeBytes?: number;
+  normalized?: boolean;
   extractedMarkdown?: string;
   transcript?: string;
   pageImagePaths: string[];
@@ -503,6 +533,7 @@ export interface Council {
   initiatingOrchestrator?: string;
   handoffTrace: HandoffTraceEntry[];
   attachments: CouncilAttachment[];
+  evidenceRevision?: number;
   seatCursors: Record<string, number>;
   seatMetrics: Record<string, SeatRunMetrics>;
   evaluations: SeatEvaluation[];
