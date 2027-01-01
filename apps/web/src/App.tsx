@@ -1,19 +1,52 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import type { AnalyticsScope, AnalyticsWindow, Council, CouncilDeltaSummary, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
 import { redactSensitiveData } from '@councilit/shared/pii';
 import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText, Link2, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
-import { AdminAccessModal } from './components/AdminAccessModal';
-import { BootstrapWizard } from './components/BootstrapWizard';
-import { CommandPalette } from './components/CommandPalette';
+import { BottomSheet } from './components/BottomSheet';
 import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSubTab } from './components/DecisionCanvas';
-import { DemoShowcaseView } from './components/DemoShowcaseView';
 import { InspectorDrawer } from './components/InspectorDrawer';
-import { INVITE_CODE_FORMAT_RE, LandingView, PENDING_DRAFT_STORAGE_KEY, PENDING_INVITE_STORAGE_KEY, type InvitePreview } from './components/LandingView';
+import { INVITE_CODE_FORMAT_RE, LandingView, PENDING_DRAFT_STORAGE_KEY, PENDING_EVIDENCE_STORAGE_KEY, PENDING_INVITE_STORAGE_KEY, type InvitePreview } from './components/LandingView';
+import { MobileBottomBar } from './components/MobileBottomBar';
 import { NewCouncilComposer, type CapabilitiesInfo, type UserQuotaSummary } from './components/NewCouncilComposer';
-import { SettingsView } from './components/SettingsView';
-import { ShareExportModal, safeHttpsUrl, type GoogleDocConflict } from './components/ShareExportModal';
-import { SharedBriefView } from './components/SharedBriefView';
+import type { GoogleDocConflict } from './components/ShareExportModal';
 import { Sidebar } from './components/Sidebar';
+
+const AdminAccessModal = React.lazy(() => import('./components/AdminAccessModal').then((m) => ({ default: m.AdminAccessModal })));
+const BootstrapWizard = React.lazy(() => import('./components/BootstrapWizard').then((m) => ({ default: m.BootstrapWizard })));
+const CommandPalette = React.lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
+const DemoShowcaseView = React.lazy(() => import('./components/DemoShowcaseView').then((m) => ({ default: m.DemoShowcaseView })));
+const SettingsView = React.lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
+const ShareExportModal = React.lazy(() => import('./components/ShareExportModal').then((m) => ({ default: m.ShareExportModal })));
+const SharedBriefView = React.lazy(() => import('./components/SharedBriefView').then((m) => ({ default: m.SharedBriefView })));
+
+const LAZY_VIEW_FALLBACK = (
+  <div className="card" style={{ margin: 24, color: 'var(--muted)', textAlign: 'center' }}>
+    Loading...
+  </div>
+);
+const SHEET_ACTION_STYLE: React.CSSProperties = { minHeight: 44, justifyContent: 'flex-start' };
+
+function safeHttpsUrl(raw?: string | null): string | null {
+  if (!raw) return null;
+  try { const u = new URL(raw); return u.protocol === 'https:' ? u.toString() : null; } catch { return null; }
+}
+
+class LazyLoadBoundary extends React.Component<{ children: React.ReactNode; onDismiss?: () => void }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="card" role="alert" style={{ margin: 24, padding: 16, textAlign: 'center', color: 'var(--muted)' }}>
+        <p style={{ margin: '0 0 10px' }}>Unable to load this view. Reload to fetch the latest version.</p>
+        <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => window.location.reload()}>Reload</button>
+          {this.props.onDismiss && <button type="button" className="btn btn-sm" onClick={this.props.onDismiss}>Dismiss</button>}
+        </div>
+      </div>
+    );
+  }
+}
 
 type StudioCapabilities = CapabilitiesInfo & {
   magicLinkEnabled?: boolean;
@@ -55,10 +88,10 @@ export function App() {
     const match = window.location.pathname.match(/^\/s\/([^/]+)\/?$/);
     let token = match ? match[1] : '';
     try { token = decodeURIComponent(token); } catch { token = ''; }
-    return <SharedBriefView token={token} />;
+    return <LazyLoadBoundary><Suspense fallback={LAZY_VIEW_FALLBACK}><SharedBriefView token={token} /></Suspense></LazyLoadBoundary>;
   }
   if (window.location.pathname === '/demo' || window.location.pathname.startsWith('/demo/')) {
-    return <DemoShowcaseView />;
+    return <LazyLoadBoundary><Suspense fallback={LAZY_VIEW_FALLBACK}><DemoShowcaseView /></Suspense></LazyLoadBoundary>;
   }
   return <StudioApp />;
 }
@@ -120,6 +153,7 @@ function StudioApp() {
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [accessOpen, setAccessOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [mobileExportSheetOpen, setMobileExportSheetOpen] = useState(false);
   const [shareModal, setShareModal] = useState<{ mode: 'share' | 'conflict'; councilId: string; conflict?: GoogleDocConflict } | null>(null);
   const [gdocBusy, setGdocBusy] = useState(false);
   const [archivingIds, setArchivingIds] = useState<Record<string, boolean>>({});
@@ -368,6 +402,10 @@ function StudioApp() {
     return () => es.close();
   }, [user?.email, user?.authMethod]);
 
+  useEffect(() => {
+    setMobileExportSheetOpen(false);
+  }, [activeView, selectedId, workspace]);
+
   const activeCouncil = councils.find((c) => c.id === selectedId) ?? null;
 
   useEffect(() => {
@@ -408,6 +446,12 @@ function StudioApp() {
       activeCouncil &&
       displayedDraft.draftHash === latestDraft.draftHash &&
       displayedDraft.briefRevision === activeCouncil.briefRevision,
+  );
+  const canFinalizeActiveCouncil = Boolean(
+    user && activeCouncil && (user.isAdmin || Boolean(user.finalizeWorkspaces?.includes(activeCouncil.workspaceId))),
+  );
+  const canAcceptActiveDraft = Boolean(
+    activeCouncil && displayedDraft && viewingLatestDraft && activeCouncil.status !== 'accepted' && activeCouncil.status !== 'killed' && canFinalizeActiveCouncil,
   );
   const isActivelyRunning = Boolean(
     activeCouncil &&
@@ -676,7 +720,7 @@ function StudioApp() {
   };
 
   const handleAccept = async () => {
-    if (!activeCouncil || !displayedDraft || !viewingLatestDraft) return;
+    if (!activeCouncil || !displayedDraft || !viewingLatestDraft || !canAcceptActiveDraft) return;
     const reqWorkspace = workspace;
     const res = await fetch(`/api/councils/${activeCouncil.id}/accept`, {
       method: 'POST',
@@ -888,6 +932,7 @@ function StudioApp() {
   const handleDownloadExport = async (format: 'md' | 'pdf', mode: 'executive' | 'dossier') => {
     if (!activeCouncil) return;
     setExportOpen(false);
+    setMobileExportSheetOpen(false);
     const res = await fetch(`/api/councils/${activeCouncil.id}/export.${format}?mode=${mode}`, {
       headers: ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {},
       credentials: 'include',
@@ -910,6 +955,7 @@ function StudioApp() {
   const handleCopyBrief = async () => {
     if (!activeCouncil) return;
     setExportOpen(false);
+    setMobileExportSheetOpen(false);
     const res = await fetch(`/api/councils/${activeCouncil.id}/export.md?mode=executive`, {
       headers: ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {},
       credentials: 'include',
@@ -923,7 +969,7 @@ function StudioApp() {
   const handleExportGoogleDoc = async (exportMode?: 'create_new', targetCouncilId?: string) => {
     const councilId = targetCouncilId ?? activeCouncil?.id;
     if (!councilId) return;
-    setExportOpen(false); setGdocBusy(true);
+    setExportOpen(false); setMobileExportSheetOpen(false); setGdocBusy(true);
     const reqWorkspace = workspace, hadDoc = Boolean(activeCouncil?.id === councilId && activeCouncil.googleDoc);
     try {
       const res = await fetch(`/api/councils/${encodeURIComponent(councilId)}/export/google-doc`, {
@@ -957,6 +1003,7 @@ function StudioApp() {
     try {
       sessionStorage.removeItem(PENDING_DRAFT_STORAGE_KEY);
       sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+      sessionStorage.removeItem(PENDING_EVIDENCE_STORAGE_KEY);
     } catch { /* ignore */ }
     setOwnerKey('');
     setUser(null);
@@ -965,6 +1012,7 @@ function StudioApp() {
     setCouncils([]);
     setProjects([]);
     setMagicNotice(null);
+    setMobileExportSheetOpen(false);
     setBypassBootstrap(false);
   };
 
@@ -1019,15 +1067,19 @@ function StudioApp() {
   if (!user) {
     if (capabilities?.needsBootstrap === true && !bypassBootstrap) {
       return (
-        <BootstrapWizard
-          capabilities={capabilities}
-          onComplete={async () => {
-            setBypassBootstrap(false);
-            if (ownerKey) setOwnerKey('');
-            else await loadSession();
-          }}
-          onSwitchToSignIn={() => setBypassBootstrap(true)}
-        />
+        <LazyLoadBoundary onDismiss={() => setBypassBootstrap(true)}>
+          <Suspense fallback={LAZY_VIEW_FALLBACK}>
+            <BootstrapWizard
+              capabilities={capabilities}
+              onComplete={async () => {
+                setBypassBootstrap(false);
+                if (ownerKey) setOwnerKey('');
+                else await loadSession();
+              }}
+              onSwitchToSignIn={() => setBypassBootstrap(true)}
+            />
+          </Suspense>
+        </LazyLoadBoundary>
       );
     }
 
@@ -1259,9 +1311,15 @@ function StudioApp() {
 
               <button
                 type="button"
-                className={`btn btn-sm ${activeCouncil.status === 'accepted' ? 'btn-accepted' : viewingLatestDraft ? 'btn-primary' : ''}`}
-                disabled={!displayedDraft || !viewingLatestDraft || activeCouncil.status === 'accepted'}
-                title={displayedDraft && !viewingLatestDraft ? `Switch to latest draft v${latestDraft?.version} to accept` : undefined}
+                className={`btn btn-sm ${activeCouncil.status === 'accepted' ? 'btn-accepted' : canAcceptActiveDraft ? 'btn-primary' : ''}`}
+                disabled={!canAcceptActiveDraft}
+                title={
+                  !canFinalizeActiveCouncil && activeCouncil.status !== 'accepted'
+                    ? 'Only workspace admins or members with finalize permission can accept drafts'
+                    : displayedDraft && !viewingLatestDraft
+                      ? `Switch to latest draft v${latestDraft?.version} to accept`
+                      : undefined
+                }
                 onClick={() => void handleAccept()}
               >
                 <Check size={13} />
@@ -1355,16 +1413,20 @@ function StudioApp() {
               )}
 
               {activeView === 'settings' && (
-                <SettingsView
-                  workspace={workspace}
-                  authHeaders={authHeaders}
-                  isAdmin={user.isAdmin}
-                  magicLinkEnabled={capabilities?.magicLinkEnabled}
-                  powerUserMode={powerUserMode}
-                  onTogglePowerUserMode={handleTogglePowerUserMode}
-                  onOpenAccess={() => setAccessOpen(true)}
-                  onModelsUpdated={() => void loadSession()}
-                />
+                <LazyLoadBoundary onDismiss={() => setActiveView('composer')}>
+                  <Suspense fallback={LAZY_VIEW_FALLBACK}>
+                    <SettingsView
+                      workspace={workspace}
+                      authHeaders={authHeaders}
+                      isAdmin={user.isAdmin}
+                      magicLinkEnabled={capabilities?.magicLinkEnabled}
+                      powerUserMode={powerUserMode}
+                      onTogglePowerUserMode={handleTogglePowerUserMode}
+                      onOpenAccess={() => setAccessOpen(true)}
+                      onModelsUpdated={() => void loadSession()}
+                    />
+                  </Suspense>
+                </LazyLoadBoundary>
               )}
 
               {activeView === 'council' && activeCouncil && (
@@ -1447,23 +1509,109 @@ function StudioApp() {
         </div>
       </main>
 
-      <CommandPalette
-        open={cmdkOpen}
-        onClose={() => setCmdkOpen(false)}
-        councils={councils}
-        projects={projects}
-        theme={theme}
-        onSelectCouncil={(id) => { setSelectedId(id); setSelectedDraftIdx(null); setActiveView('council'); setSubTab('canvas'); }}
-        onSelectProject={setActiveProjectId}
-        onNewCouncil={() => setActiveView('composer')}
-        onOpenAnalytics={() => setActiveView('analytics')}
-        onOpenSettings={() => setActiveView('settings')}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-      />
-      <AdminAccessModal open={accessOpen && user.isAdmin} onClose={() => setAccessOpen(false)} authHeaders={authHeaders} currentUserEmail={user.email} />
+      {sidebarCollapsed && (
+        <MobileBottomBar
+          activeView={activeView}
+          hasActiveCouncil={Boolean(activeCouncil && activeView === 'council')}
+          canAccept={canAcceptActiveDraft}
+          hasInspector={Boolean(activeCouncil && activeView === 'council')}
+          onOpenThreads={() => { setMobileExportSheetOpen(false); setSidebarCollapsed(false); }}
+          onNewCouncil={() => {
+            setActiveView('composer');
+            setSelectedId(null);
+            setMobileExportSheetOpen(false);
+            if (window.innerWidth <= 820) setSidebarCollapsed(true);
+          }}
+          onOpenInspector={() => { setMobileExportSheetOpen(false); setInspectorOpen((v) => !v); }}
+          onOpenExport={() => setMobileExportSheetOpen(true)}
+          onAccept={() => { if (canAcceptActiveDraft) void handleAccept(); }}
+        />
+      )}
+
+      <BottomSheet
+        open={mobileExportSheetOpen && activeView === 'council' && Boolean(activeCouncil)}
+        title="Export & Share"
+        subtitle={activeCouncil?.title}
+        onClose={() => setMobileExportSheetOpen(false)}
+      >
+        {activeCouncil && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {[
+              { key: 'pdf-exec', icon: <FileText size={16} aria-hidden="true" />, label: 'Executive Brief (.pdf)', onClick: () => void handleDownloadExport('pdf', 'executive') },
+              { key: 'md-exec', icon: <FileText size={16} aria-hidden="true" />, label: 'Executive Brief (.md)', onClick: () => void handleDownloadExport('md', 'executive') },
+              { key: 'pdf-dos', icon: <Download size={16} aria-hidden="true" />, label: 'Full Dossier (.pdf)', onClick: () => void handleDownloadExport('pdf', 'dossier') },
+              { key: 'md-dos', icon: <Download size={16} aria-hidden="true" />, label: 'Full Dossier (.md)', onClick: () => void handleDownloadExport('md', 'dossier') },
+              { key: 'copy', icon: <Copy size={16} aria-hidden="true" />, label: 'Copy Brief Markdown', onClick: () => void handleCopyBrief() },
+              {
+                key: 'share',
+                icon: <Link2 size={16} aria-hidden="true" />,
+                label: 'Expiring Share Link & Decision Card',
+                disabled: activeCouncil.dataClass === 'confidential',
+                title: activeCouncil.dataClass === 'confidential' ? 'Share links are disabled for Confidential councils' : undefined,
+                onClick: () => { setMobileExportSheetOpen(false); setShareModal({ mode: 'share', councilId: activeCouncil.id }); },
+              },
+              {
+                key: 'gdoc',
+                icon: <FileText size={16} aria-hidden="true" />,
+                label: gdocBusy ? 'Exporting Google Doc...' : activeCouncil.googleDoc ? 'Update Google Doc' : 'Export to Google Docs',
+                disabled: gdocBusy,
+                onClick: () => void handleExportGoogleDoc(),
+              },
+              { key: 'print', icon: <Printer size={16} aria-hidden="true" />, label: 'Print Brief', onClick: () => { setMobileExportSheetOpen(false); setSubTab('canvas'); window.setTimeout(() => window.print(), 60); } },
+            ].map((item) => (
+              <button key={item.key} type="button" className="btn" style={SHEET_ACTION_STYLE} disabled={item.disabled} title={item.title} onClick={item.onClick}>
+                {item.icon} {item.label}
+              </button>
+            ))}
+            {safeHttpsUrl(activeCouncil.googleDoc?.url) && (
+              <a
+                href={safeHttpsUrl(activeCouncil.googleDoc?.url)!}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn"
+                style={{ ...SHEET_ACTION_STYLE, textDecoration: 'none' }}
+                onClick={() => setMobileExportSheetOpen(false)}
+              >
+                <ExternalLink size={16} aria-hidden="true" /> Open Linked Google Doc
+              </a>
+            )}
+          </div>
+        )}
+      </BottomSheet>
+
+      {cmdkOpen && (
+        <LazyLoadBoundary onDismiss={() => setCmdkOpen(false)}>
+          <Suspense fallback={null}>
+            <CommandPalette
+              open
+              onClose={() => setCmdkOpen(false)}
+              councils={councils}
+              projects={projects}
+              theme={theme}
+              onSelectCouncil={(id) => { setSelectedId(id); setSelectedDraftIdx(null); setActiveView('council'); setSubTab('canvas'); }}
+              onSelectProject={setActiveProjectId}
+              onNewCouncil={() => setActiveView('composer')}
+              onOpenAnalytics={() => setActiveView('analytics')}
+              onOpenSettings={() => setActiveView('settings')}
+              onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            />
+          </Suspense>
+        </LazyLoadBoundary>
+      )}
+      {accessOpen && user.isAdmin && (
+        <LazyLoadBoundary onDismiss={() => setAccessOpen(false)}>
+          <Suspense fallback={null}>
+            <AdminAccessModal open onClose={() => setAccessOpen(false)} authHeaders={authHeaders} currentUserEmail={user.email} />
+          </Suspense>
+        </LazyLoadBoundary>
+      )}
       {activeCouncil && shareModal && shareModal.councilId === activeCouncil.id && (
-        <ShareExportModal open mode={shareModal.mode} council={activeCouncil} authHeaders={authHeaders}
-          conflict={shareModal.conflict} onCreateNewDocCopy={() => handleExportGoogleDoc('create_new', shareModal.councilId)} onClose={() => setShareModal(null)} />
+        <LazyLoadBoundary onDismiss={() => setShareModal(null)}>
+          <Suspense fallback={null}>
+            <ShareExportModal open mode={shareModal.mode} council={activeCouncil} authHeaders={authHeaders}
+              conflict={shareModal.conflict} onCreateNewDocCopy={() => handleExportGoogleDoc('create_new', shareModal.councilId)} onClose={() => setShareModal(null)} />
+          </Suspense>
+        </LazyLoadBoundary>
       )}
     </div>
   );
