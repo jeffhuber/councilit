@@ -414,11 +414,17 @@ function StudioApp() {
 
   const handleCreateCouncil = async (payload: Record<string, unknown>) => {
     const reqWorkspace = workspace;
+    const rawAttachments = Array.isArray(payload.attachments)
+      ? (payload.attachments as Array<{ filename: string; mimeType: string; contentBase64: string }>)
+      : [];
+    const totalB64Bytes = rawAttachments.reduce((s, a) => s + a.contentBase64.length, 0);
+    const useStagedUpload = rawAttachments.length > 8 || totalB64Bytes > 9_000_000;
+    const initialBody = useStagedUpload ? { ...payload, attachments: undefined, deferStart: true } : payload;
     const res = await fetch('/api/councils', {
       method: 'POST',
       headers: authHeaders,
       credentials: 'include',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(initialBody),
     });
     if (!res.ok) {
       const err = (await res.json().catch(() => ({}))) as {
@@ -438,6 +444,59 @@ function StudioApp() {
       throw thrown;
     }
     const data = (await res.json()) as { council: Council };
+    if (useStagedUpload && rawAttachments.length > 0) {
+      const batches: Array<typeof rawAttachments> = [];
+      let cur: typeof rawAttachments = [];
+      let curBytes = 0;
+      for (const att of rawAttachments) {
+        if (cur.length >= 8 || (cur.length > 0 && curBytes + att.contentBase64.length > 9_000_000)) {
+          batches.push(cur);
+          cur = [];
+          curBytes = 0;
+        }
+        cur.push(att);
+        curBytes += att.contentBase64.length;
+      }
+      if (cur.length > 0) batches.push(cur);
+      for (const batch of batches) {
+        const upRes = await fetch(`/api/councils/${encodeURIComponent(data.council.id)}/evidence`, {
+          method: 'POST',
+          headers: authHeaders,
+          credentials: 'include',
+          body: JSON.stringify({
+            attachments: batch,
+            ...(typeof payload.acknowledgmentHash === 'string' ? { acknowledgmentHash: payload.acknowledgmentHash } : {}),
+          }),
+        });
+        const upBody = (await upRes.json().catch(() => null)) as {
+          added?: unknown[];
+          error?: string;
+          message?: string;
+          acknowledgmentHash?: string;
+          matches?: Array<{ field: string; kind: string; label: string; preview: string }>;
+        } | null;
+        if (!upRes.ok || !upBody || !Array.isArray(upBody.added)) {
+          const thrown = new Error(upBody?.message ?? upBody?.error ?? 'Failed to upload evidence batch.') as Error & {
+            code?: string;
+            acknowledgmentHash?: string;
+            matches?: Array<{ field: string; kind: string; label: string; preview: string }>;
+          };
+          if (upBody?.error) thrown.code = upBody.error;
+          if (typeof upBody?.acknowledgmentHash === 'string') thrown.acknowledgmentHash = upBody.acknowledgmentHash;
+          if (Array.isArray(upBody?.matches)) thrown.matches = upBody.matches;
+          throw thrown;
+        }
+      }
+      const launchRes = await fetch(`/api/councils/${encodeURIComponent(data.council.id)}/launch`, {
+        method: 'POST',
+        headers: authHeaders,
+        credentials: 'include',
+      });
+      const launchBody = (await launchRes.json().catch(() => null)) as { council?: Council; error?: string } | null;
+      if (!launchRes.ok || !launchBody?.council?.id) {
+        throw new Error(launchBody?.error ?? 'Failed to launch council after uploading evidence.');
+      }
+    }
     if (workspaceRef.current !== reqWorkspace) return;
     setSelectedId(data.council.id);
     setSelectedDraftIdx(null);

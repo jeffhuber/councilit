@@ -9,7 +9,7 @@ import type {
   WorkspaceId,
 } from '@councilit/shared';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
-import { AlertTriangle, ArrowRight, ChevronDown, ChevronUp, Cpu, FileCode2, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowRight, ChevronDown, ChevronUp, Cpu, FileCode2, FolderUp, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
 import {
   buildSeats,
   getHostedGatewayNote,
@@ -28,10 +28,10 @@ import {
 
 export type { CapabilitiesInfo, HostedProviderSource };
 
-const MAX_ATTACHMENTS_PER_COUNCIL = 6;
-const MAX_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_COUNCIL = 50;
+const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 const MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024;
-const MAX_COUNCIL_ATTACHMENTS_BYTES = 12 * 1024 * 1024;
+const MAX_COUNCIL_ATTACHMENTS_BYTES = 32 * 1024 * 1024;
 const VIDEO_MIME_SET = new Set<string>(['video/mp4', 'video/webm', 'video/quicktime']);
 const VISION_MIME_SET = new Set<string>(['image/jpeg', 'image/png', 'image/webp']);
 const ALLOWED_MIME_SET = new Set<string>([
@@ -86,7 +86,7 @@ async function prepareBrowserFile(file: File): Promise<PendingAttachment> {
   let blob: Blob = file;
   let finalMime: AllowedAttachmentMime = mimeType;
   let finalName = file.name;
-  if (VISION_MIME_SET.has(mimeType) && file.size > 1_200_000) {
+  if (VISION_MIME_SET.has(mimeType) && file.size > 500_000) {
     const rawB64 = await readFileAsBase64(file);
     const img = new Image();
     await new Promise<void>((res, rej) => {
@@ -110,7 +110,7 @@ async function prepareBrowserFile(file: File): Promise<PendingAttachment> {
       }
     }
   }
-  if (blob.size > MAX_ATTACHMENT_BYTES) throw new Error(`'${finalName}' exceeds the 4 MB per-file limit.`);
+  if (blob.size > MAX_ATTACHMENT_BYTES) throw new Error(`'${finalName}' exceeds the 8 MB per-file limit.`);
   const contentBase64 = await readFileAsBase64(blob);
   const previewUrl = VISION_MIME_SET.has(finalMime) ? `data:${finalMime};base64,${contentBase64}` : undefined;
   return { filename: finalName, mimeType: finalMime, contentBase64, sizeBytes: blob.size, previewUrl };
@@ -272,6 +272,7 @@ export function NewCouncilComposer({
   const extractingVideoRef = useRef(false);
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [includeDecisionMemory, setIncludeDecisionMemory] = useState(false);
   const [memoryMatches, setMemoryMatches] = useState<DecisionMemoryMatch[]>([]);
@@ -343,7 +344,7 @@ export function NewCouncilComposer({
     }
     const totalBytes = prev.reduce((s, a) => s + a.sizeBytes, 0) + items.reduce((s, a) => s + a.sizeBytes, 0);
     if (totalBytes > MAX_COUNCIL_ATTACHMENTS_BYTES) {
-      return 'Total attachments cannot exceed the 12 MB council limit.';
+      return 'Total attachments cannot exceed the 32 MB council limit.';
     }
     const next = [...prev, ...items];
     attachmentsRef.current = next;
@@ -352,20 +353,41 @@ export function NewCouncilComposer({
     return null;
   };
 
-  const handleFiles = async (fileList: FileList | null) => {
+  const handleFiles = async (fileList: FileList | null, fromFolder = false) => {
     if (!fileList || fileList.length === 0) return;
     setErrorMsg(null);
-    const incoming = Array.from(fileList);
+    const rawIncoming = Array.from(fileList);
+    const incoming = fromFolder
+      ? rawIncoming.filter((f) => {
+          const base = f.name;
+          if (!base || base.startsWith('.')) return false;
+          const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath ?? '';
+          if (rel.split('/').some((seg) => seg === '.git' || seg === 'node_modules' || seg === 'dist' || seg.startsWith('.'))) return false;
+          return inferMime(f) !== null;
+        })
+      : rawIncoming;
+    const skippedCount = rawIncoming.length - incoming.length;
+    if (incoming.length === 0) {
+      setErrorMsg('No supported files found (PDF, JPG, PNG, WebP, HTML, SVG, MD, CSS, JSON, TXT).');
+      return;
+    }
     const videoFiles = incoming.filter((f) => inferVideoMime(f) !== null || f.type.startsWith('video/'));
     const regularFiles = incoming.filter((f) => inferVideoMime(f) === null && !f.type.startsWith('video/'));
     setPreparingFiles((c) => c + 1);
     try {
       if (regularFiles.length > 0) {
+        if (attachmentsRef.current.length + regularFiles.length > MAX_ATTACHMENTS_PER_COUNCIL) {
+          setErrorMsg(`Up to ${MAX_ATTACHMENTS_PER_COUNCIL} files can be attached per council.`);
+          return;
+        }
         const prepared = await Promise.all(regularFiles.map((f) => prepareBrowserFile(f)));
         const rejection = appendAttachments(prepared);
         if (rejection) {
           setErrorMsg(rejection);
           return;
+        }
+        if (skippedCount > 0) {
+          setErrorMsg(`Attached ${prepared.length} file(s); skipped ${skippedCount} unsupported/hidden file(s).`);
         }
         if (prepared.some((p) => p.mimeType === 'text/html') && category === 'general') {
           setCategory('ui_design');
@@ -653,13 +675,26 @@ export function NewCouncilComposer({
             style={{ display: 'none' }}
             onChange={(e) => { void handleFiles(e.target.files); e.target.value = ''; }}
           />
+          <input
+            ref={folderInputRef}
+            type="file"
+            multiple
+            {...({ webkitdirectory: '' } as Record<string, string>)}
+            style={{ display: 'none' }}
+            onChange={(e) => { void handleFiles(e.target.files, true); e.target.value = ''; }}
+          />
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="btn btn-ghost btn-sm" disabled={extractingVideo > 0} onClick={() => fileInputRef.current?.click()}>
-              <Paperclip size={13} />
-              {extractingVideo > 0
-                ? 'Extracting video frames...'
-                : `Attach PDFs, images, videos, or HTML (${attachments.length}/${MAX_ATTACHMENTS_PER_COUNCIL})`}
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={extractingVideo > 0} onClick={() => fileInputRef.current?.click()}>
+                <Paperclip size={13} />
+                {extractingVideo > 0
+                  ? 'Extracting video frames...'
+                  : `Attach files (${attachments.length}/${MAX_ATTACHMENTS_PER_COUNCIL})`}
+              </button>
+              <button type="button" className="btn btn-ghost btn-sm" disabled={extractingVideo > 0} onClick={() => folderInputRef.current?.click()} title="Select a folder of photos, PDFs, or docs">
+                <FolderUp size={13} /> Add folder
+              </button>
+            </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flex: '1 1 220px', maxWidth: 360 }}>
               <input
                 className="input"

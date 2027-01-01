@@ -1,10 +1,11 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, extname } from 'node:path';
+import { lstat, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { basename, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AllowedAttachmentMime, Council, DeliberationDepth, ProblemCategory, SeatConfig, WorkspaceId } from '@councilit/shared';
+import type { AllowedAttachmentMime, Council, DeliberationDepth, EvidenceSourceRef, EvidenceTier, ProblemCategory, SeatConfig, WorkspaceId } from '@councilit/shared';
 
 export interface CliDeps {
   env?: Record<string, string | undefined>;
@@ -22,39 +23,109 @@ const DEPTHS = new Set<DeliberationDepth>(['quick', 'thorough']);
 const CATEGORIES = new Set<ProblemCategory>(['consumer', 'code_review', 'hardware', 'strategy', 'ui_design', 'general']);
 const EXPORT_FORMATS = new Set(['md', 'pdf', 'html'] as const);
 const WAIT_DONE = new Set<Council['status']>(['ready_to_accept', 'needs_evidence', 'needs_preference', 'degraded', 'accepted']);
-const MAX_CLI_ATTACHMENTS = 6;
-const MAX_CLI_ATTACHMENT_BYTES = 4 * 1024 * 1024;
+const MAX_CLI_ATTACHMENTS = 50;
+const MAX_CLI_ATTACHMENT_BYTES = 8 * 1024 * 1024;
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '__pycache__']);
 const EXT_TO_MIME: Record<string, AllowedAttachmentMime> = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.pdf': 'application/pdf',
-  '.txt': 'text/plain', '.md': 'text/plain', '.markdown': 'text/plain', '.diff': 'text/plain', '.patch': 'text/plain',
-  '.json': 'text/plain', '.csv': 'text/plain', '.log': 'text/plain', '.yaml': 'text/plain', '.yml': 'text/plain',
+  '.html': 'text/html', '.htm': 'text/html', '.svg': 'image/svg+xml', '.css': 'text/css',
+  '.txt': 'text/plain', '.md': 'text/markdown', '.markdown': 'text/markdown', '.diff': 'text/plain', '.patch': 'text/plain',
+  '.json': 'application/json', '.csv': 'text/plain', '.log': 'text/plain', '.yaml': 'text/plain', '.yml': 'text/plain',
   '.ts': 'text/plain', '.tsx': 'text/plain', '.js': 'text/plain', '.mjs': 'text/plain', '.py': 'text/plain', '.sql': 'text/plain', '.sh': 'text/plain',
 };
 const HELP = `Usage: councilit <command> [options]
-  start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--attach <path>]... [--web] [--paid] [--budget 10] [--wait] [--json]
+  start "<problem>" [--title "..."] [--workspace personal] [--depth quick|thorough] [--category general] [--attach <path>]... [--defer] [--web] [--paid] [--budget 10] [--wait] [--json]
+  attach <councilId> <file-or-dir>... [--git-root <dir>] [--tier required|supporting] [--launch] [--json]
   status <councilId> [--json]  |  steer <councilId> "<message>"  |  accept <councilId> --hash <draftHash>
   export <councilId> [--format md|pdf|html] [--mode executive|dossier] [--out <path>]
 Options: --hub <url> (COUNCIL_HUB_URL)  --token <tok> (COUNCIL_API_TOKEN|COUNCIL_OWNER_KEY)  --allow-insecure-http  -h,--help`;
 
-async function loadCliAttachments(paths: string[]): Promise<Array<{ filename: string; mimeType: AllowedAttachmentMime; contentBase64: string }>> {
-  if (paths.length > MAX_CLI_ATTACHMENTS) throw new Error(`At most ${MAX_CLI_ATTACHMENTS} --attach files are allowed per council.`);
-  const out: Array<{ filename: string; mimeType: AllowedAttachmentMime; contentBase64: string }> = [];
+interface CliAttachmentPayload {
+  filename: string;
+  mimeType: AllowedAttachmentMime;
+  contentBase64: string;
+  tier?: EvidenceTier;
+  sourceRef?: EvidenceSourceRef;
+}
+
+function detectGitContext(gitRoot: string): { root: string; repo?: string; commitSha?: string } | null {
+  const rootRes = spawnSync('git', ['-C', gitRoot, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (rootRes.status !== 0 || !rootRes.stdout.trim()) return null;
+  const root = rootRes.stdout.trim();
+  const shaRes = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  const commitSha = shaRes.status === 0 && /^[0-9a-f]{7,40}$/i.test(shaRes.stdout.trim()) ? shaRes.stdout.trim() : undefined;
+  const remRes = spawnSync('git', ['-C', root, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' });
+  let repo: string | undefined;
+  if (remRes.status === 0 && remRes.stdout.trim()) {
+    const raw = remRes.stdout.trim().replace(/\.git$/, '');
+    const m = raw.match(/[:/]([^/:@]+\/[^/:@]+)$/);
+    if (m?.[1]) repo = m[1];
+  }
+  return { root, ...(repo ? { repo } : {}), ...(commitSha ? { commitSha } : {}) };
+}
+
+async function collectFiles(paths: string[], maxFiles: number): Promise<{ files: string[]; skipped: number }> {
+  const files: string[] = [];
+  let skipped = 0;
+  const walk = async (target: string, fromDir: boolean): Promise<void> => {
+    const st = await lstat(target);
+    if (st.isSymbolicLink()) { skipped += 1; return; }
+    if (st.isDirectory()) {
+      const entries = (await readdir(target)).sort();
+      for (const name of entries) {
+        if (name.startsWith('.') || SKIP_DIRS.has(name)) { skipped += 1; continue; }
+        await walk(join(target, name), true);
+      }
+      return;
+    }
+    if (!st.isFile()) { skipped += 1; return; }
+    const ext = extname(target).toLowerCase();
+    if (!EXT_TO_MIME[ext]) {
+      if (fromDir) { skipped += 1; return; }
+      throw new Error(`Unsupported file extension "${ext || '(none)'}" for "${target}".`);
+    }
+    if (files.length >= maxFiles) throw new Error(`At most ${maxFiles} files can be attached per council.`);
+    files.push(target);
+  };
   for (const rawPath of paths) {
     const p = rawPath.trim();
-    if (!p) throw new Error('Empty --attach path.');
+    if (!p) throw new Error('Empty attachment path.');
+    await walk(resolve(p), false);
+  }
+  return { files, skipped };
+}
+
+async function loadCliAttachments(
+  paths: string[],
+  opts?: { tier?: EvidenceTier; gitRoot?: string },
+): Promise<{ items: CliAttachmentPayload[]; skipped: number }> {
+  const { files, skipped } = await collectFiles(paths, MAX_CLI_ATTACHMENTS);
+  const gitCtx = opts?.gitRoot ? detectGitContext(resolve(opts.gitRoot)) : null;
+  const items: CliAttachmentPayload[] = [];
+  for (const p of files) {
     const ext = extname(p).toLowerCase();
-    const mimeType = EXT_TO_MIME[ext];
-    if (!mimeType) throw new Error(`Unsupported --attach file extension "${ext || '(none)'}" for "${p}".`);
+    const mimeType = EXT_TO_MIME[ext]!;
     const info = await stat(p);
-    if (!info.isFile()) throw new Error(`Attachment "${p}" is not a regular file.`);
     if (info.size === 0) throw new Error(`Attachment "${p}" is empty.`);
     if (info.size > MAX_CLI_ATTACHMENT_BYTES) throw new Error(`Attachment "${p}" exceeds ${MAX_CLI_ATTACHMENT_BYTES} bytes.`);
     const buf = await readFile(p);
-    if (buf.byteLength === 0) throw new Error(`Attachment "${p}" is empty.`);
-    if (buf.byteLength > MAX_CLI_ATTACHMENT_BYTES) throw new Error(`Attachment "${p}" exceeds ${MAX_CLI_ATTACHMENT_BYTES} bytes.`);
-    out.push({ filename: basename(p), mimeType, contentBase64: buf.toString('base64') });
+    if (buf.byteLength === 0 || buf.byteLength > MAX_CLI_ATTACHMENT_BYTES) throw new Error(`Attachment "${p}" size is invalid.`);
+    let sourceRef: EvidenceSourceRef | undefined;
+    if (gitCtx) {
+      const rel = relative(gitCtx.root, p).replace(/\\/g, '/');
+      if (rel && !rel.startsWith('..')) {
+        sourceRef = { type: 'github', ...(gitCtx.repo ? { repo: gitCtx.repo } : {}), ...(gitCtx.commitSha ? { commitSha: gitCtx.commitSha } : {}), path: rel };
+      }
+    }
+    items.push({
+      filename: basename(p),
+      mimeType,
+      contentBase64: buf.toString('base64'),
+      ...(opts?.tier ? { tier: opts.tier } : {}),
+      ...(sourceRef ? { sourceRef } : {}),
+    });
   }
-  return out;
+  return { items, skipped };
 }
 
 export function resolveHubUrl(raw: string, allowInsecureHttp: boolean): string {
@@ -140,6 +211,8 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         hub: { type: 'string' }, token: { type: 'string' }, 'allow-insecure-http': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false }, title: { type: 'string' }, workspace: { type: 'string', default: 'personal' },
         depth: { type: 'string', default: 'quick' }, category: { type: 'string' }, attach: { type: 'string', multiple: true },
+        defer: { type: 'boolean', default: false }, launch: { type: 'boolean', default: false },
+        'git-root': { type: 'string' }, tier: { type: 'string' },
         web: { type: 'boolean', default: false }, paid: { type: 'boolean', default: false }, budget: { type: 'string' },
         wait: { type: 'boolean', default: false }, json: { type: 'boolean', default: false }, hash: { type: 'string' },
         format: { type: 'string', default: 'md' }, mode: { type: 'string', default: 'executive' }, out: { type: 'string' },
@@ -185,17 +258,52 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
           hostedProviders = capRes.json.hostedProviders as { anthropic?: boolean; openai?: boolean; google?: boolean };
         }
       }
-      const attachments = Array.isArray(v.attach) && v.attach.length > 0 ? await loadCliAttachments(v.attach.map(String)) : undefined;
+      const loaded = Array.isArray(v.attach) && v.attach.length > 0 ? await loadCliAttachments(v.attach.map(String)) : null;
+      if (loaded && loaded.items.length === 0) { err('No supported files found in --attach path(s).'); return 1; }
+      const allAtts = loaded?.items ?? [];
+      const totalB64 = allAtts.reduce((s, a) => s + a.contentBase64.length, 0);
+      const needsStaged = allAtts.length > 8 || totalB64 > 9_000_000;
       const derived = (problem.split(/\r?\n/)[0] ?? '').replace(/\s+/g, ' ').trim().slice(0, 80).trim();
       const title = typeof v.title === 'string' && v.title.trim().length >= 2 ? v.title.trim() : derived.length >= 2 ? derived : 'Council Deliberation';
       const { chairSeatId, seats } = buildSeats(allowPaidCloudSeats, hostedProviders);
       const res = await apiRequest(fetchImpl, `${hubUrl}/api/councils`, token, {
         method: 'POST',
-        body: { workspaceId, title, problem, ...(category ? { category } : {}), ...(attachments ? { attachments } : {}), deliberationDepth, enableWebGrounding: Boolean(v.web), allowPaidCloudSeats, budgetCapUsd, chairSeatId, seats },
+        body: {
+          workspaceId, title, problem, ...(category ? { category } : {}),
+          ...(!needsStaged && allAtts.length > 0 ? { attachments: allAtts } : {}),
+          ...(v.defer || needsStaged ? { deferStart: true } : {}),
+          deliberationDepth, enableWebGrounding: Boolean(v.web), allowPaidCloudSeats, budgetCapUsd, chairSeatId, seats,
+        },
       });
       if (!res.ok) return fail(res);
-      const council = res.json?.council as Council | undefined;
+      let council = res.json?.council as Council | undefined;
       if (!council?.id) { err('Unexpected server response: missing council.'); return 1; }
+      if (needsStaged) {
+        let b: CliAttachmentPayload[] = [];
+        let bBytes = 0;
+        const sendBatch = async (): Promise<number> => {
+          if (b.length === 0) return 0;
+          const upRes = await apiRequest(fetchImpl, `${hubUrl}/api/councils/${encodeURIComponent(council!.id)}/evidence`, token, { method: 'POST', body: { attachments: b } });
+          b = []; bBytes = 0;
+          if (!upRes.ok) return fail(upRes);
+          if (!Array.isArray(upRes.json?.added)) { err('Unexpected server response: missing evidence upload confirmation.'); return 1; }
+          return 0;
+        };
+        for (const item of allAtts) {
+          if (b.length >= 8 || (b.length > 0 && bBytes + item.contentBase64.length > 9_000_000)) {
+            const c = await sendBatch(); if (c !== 0) return c;
+          }
+          b.push(item); bBytes += item.contentBase64.length;
+        }
+        const fc = await sendBatch(); if (fc !== 0) return fc;
+        if (!v.defer) {
+          const lRes = await apiRequest(fetchImpl, `${hubUrl}/api/councils/${encodeURIComponent(council.id)}/launch`, token, { method: 'POST' });
+          if (!lRes.ok) return fail(lRes);
+          const launched = lRes.json?.council as Council | undefined;
+          if (!launched?.id) { err('Unexpected server response: missing launched council.'); return 1; }
+          council = launched;
+        }
+      }
       const warRoomUrl = `${hubUrl}/?council=${encodeURIComponent(council.id)}`;
       if (!v.wait) {
         out(v.json ? JSON.stringify({ councilId: council.id, status: council.status, warRoomUrl }) : `Council ID: ${council.id}\nStatus: ${council.status}\nWar Room: ${warRoomUrl}`);
@@ -216,6 +324,61 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       if (!expRes.ok) return fail(expRes);
       const executiveMarkdown = expRes.text.trimEnd();
       out(v.json ? JSON.stringify({ councilId: council.id, status: current.status, warRoomUrl, executiveMarkdown }) : `\n${executiveMarkdown}`);
+      return 0;
+    }
+    if (cmd === 'attach') {
+      const id = validateCouncilId(rest[0]);
+      const targets = rest.slice(1);
+      if (targets.length === 0) { err('Usage: councilit attach <councilId> <file-or-dir>... [--git-root <dir>] [--tier required|supporting] [--launch]'); return 1; }
+      const tier = typeof v.tier === 'string' && v.tier.trim() ? (v.tier.trim() as EvidenceTier) : undefined;
+      if (tier && tier !== 'required' && tier !== 'supporting') { err('Invalid --tier (required|supporting).'); return 1; }
+      const { items, skipped } = await loadCliAttachments(targets, { tier, gitRoot: typeof v['git-root'] === 'string' ? v['git-root'] : undefined });
+      if (items.length === 0) { err('No supported files found in target path(s).'); return 1; }
+      let addedCount = 0;
+      let dedupCount = 0;
+      let latestRev = 0;
+      let batch: CliAttachmentPayload[] = [];
+      let batchBytes = 0;
+      const flush = async (): Promise<number> => {
+        if (batch.length === 0) return 0;
+        const upRes = await apiRequest(fetchImpl, `${hubUrl}/api/councils/${encodeURIComponent(id)}/evidence`, token, {
+          method: 'POST', body: { attachments: batch },
+        });
+        batch = [];
+        batchBytes = 0;
+        if (!upRes.ok) return fail(upRes);
+        if (!Array.isArray(upRes.json?.added) || typeof upRes.json?.evidenceRevision !== 'number') {
+          err('Unexpected server response: missing evidence upload confirmation.');
+          return 1;
+        }
+        addedCount += upRes.json.added.length;
+        dedupCount += Array.isArray(upRes.json.deduplicated) ? upRes.json.deduplicated.length : 0;
+        latestRev = upRes.json.evidenceRevision;
+        return 0;
+      };
+      for (const item of items) {
+        if (batch.length >= 8 || (batch.length > 0 && batchBytes + item.contentBase64.length > 9_000_000)) {
+          const code = await flush();
+          if (code !== 0) return code;
+        }
+        batch.push(item);
+        batchBytes += item.contentBase64.length;
+      }
+      const flushCode = await flush();
+      if (flushCode !== 0) return flushCode;
+      let launchedStatus: string | undefined;
+      if (v.launch) {
+        const lRes = await apiRequest(fetchImpl, `${hubUrl}/api/councils/${encodeURIComponent(id)}/launch`, token, { method: 'POST' });
+        if (!lRes.ok) return fail(lRes);
+        const launched = lRes.json?.council as Council | undefined;
+        if (!launched?.status) { err('Unexpected server response: missing launched council.'); return 1; }
+        launchedStatus = launched.status;
+      }
+      out(
+        v.json
+          ? JSON.stringify({ councilId: id, addedCount, deduplicatedCount: dedupCount, skippedCount: skipped, evidenceRevision: latestRev, ...(launchedStatus ? { status: launchedStatus } : {}) })
+          : `Attached ${addedCount} file(s) to ${id} (rev ${latestRev}${dedupCount ? `, ${dedupCount} deduplicated` : ''}${skipped ? `, ${skipped} skipped` : ''})${launchedStatus ? ` -> launched (${launchedStatus})` : ''}`,
+      );
       return 0;
     }
     if (cmd === 'status') {
