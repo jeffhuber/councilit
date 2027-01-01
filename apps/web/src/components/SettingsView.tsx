@@ -3,6 +3,7 @@ import type { HostedProviderSource, ModelCatalogEntry, ModelVendor, WorkspaceId 
 import { Bell, Check, Copy, Cpu, FileText, KeyRound, Mail, Play, RefreshCw, ShieldCheck, Sliders, Trash2, Users } from 'lucide-react';
 import { AdminInvitesCard } from './AdminInvitesCard';
 import { PROVIDER_SOURCE_LABELS } from './BootstrapWizard';
+import { hasVersionDrift, McpSetupCards, normalizeSemver, VersionDriftBanner } from './McpSetupCards';
 import { formatWorkspaceLabel } from './Sidebar';
 
 interface Props {
@@ -31,6 +32,12 @@ interface SettingsData {
   runner?: { online: boolean; version: string | null; hostname: string | null; connectedAt: string | null; capabilities: { claude: boolean; agy: boolean; codex: boolean; ollama: boolean; ollamaModels?: string[] } | null };
   pairedTokens?: TokenRow[];
   authStatus?: { masterSecretConfigured?: boolean; googleSignInEnabled?: boolean; magicLinkEnabled?: boolean; schemaVersion?: string | null };
+  hubDiagnostics?: {
+    hubVersion?: string | null;
+    mcpCatalogVersion?: string | null;
+    mcpEndpointUrl?: string | null;
+    runnerVersionDrift?: boolean;
+  };
   integrations?: {
     googleDocs?: { connected: boolean; accountEmail?: string | null; source?: 'oauth' | 'env' | 'none' };
     emailIntake?: { enabled: boolean; aliases: string[] };
@@ -166,7 +173,24 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
   };
   const runner = data.runner ?? { online: false, version: null, hostname: null, connectedAt: null, capabilities: null };
   const catalog = data.modelCatalog ?? [], pairedTokens = data.pairedTokens ?? [], ollamaModels = runner.capabilities?.ollamaModels ?? [];
-  const runnerVer = runner.version ? (runner.version.startsWith('v') ? runner.version : `v${runner.version}`) : '—';
+  const normalizedRunnerVer = normalizeSemver(runner.version);
+  const runnerVer = normalizedRunnerVer ? `v${normalizedRunnerVer}` : '—';
+  const hubDiag = data.hubDiagnostics;
+  const hubVersion = normalizeSemver(hubDiag?.hubVersion);
+  const mcpCatalogVersion = hubDiag?.mcpCatalogVersion?.trim() || null;
+  const fallbackOrigin = typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+    ? window.location.origin
+    : 'https://mcp.councilit.ai';
+  const mcpEndpointUrl = hubDiag?.mcpEndpointUrl?.trim() || `${fallbackOrigin}/mcp`;
+  const runnerDrift = Boolean(runner.online && (hasVersionDrift(hubVersion, runner.version) || hubDiag?.runnerVersionDrift));
+  const hasHostedProvider = Boolean(
+    providers.anthropic || providers.openai || providers.google || data.xaiAutoEnabled
+    || Object.values(providerSources ?? {}).some((s) => s && s !== 'none'),
+  );
+  const authActive = Boolean(
+    data.authStatus?.masterSecretConfigured || data.authStatus?.googleSignInEnabled
+    || (data.authStatus?.magicLinkEnabled ?? magicLinkEnabled) || authToken,
+  );
   const gdoc = data.integrations?.googleDocs;
   const emailIntake = data.integrations?.emailIntake;
   const intakeAliases = emailIntake?.enabled
@@ -213,6 +237,12 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
       {isAdmin && <AdminInvitesCard authHeaders={authHeaders} />}
 
       {powerUserMode && (<>
+      <VersionDriftBanner
+        hubVersion={hubVersion}
+        runnerVersion={runner.version}
+        runnerOnline={runner.online}
+        runnerVersionDrift={hubDiag?.runnerVersionDrift}
+      />
       <section className="card" style={COL}>
         <div style={ROW}>
           <h2 style={H2}>Hosted Cloud Providers &amp; Live Smoke Test</h2>
@@ -315,6 +345,7 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <Cpu size={16} style={{ color: 'var(--muted)' }} /><h2 style={H2}>Local Runner &amp; 6-Digit Device Pairing</h2>
             <span className={`pill ${runner.online ? 'pill-ok' : 'pill-warn'}`}>{runner.online ? 'Online' : 'Offline'}</span>
+            {runnerDrift && <span className="pill pill-warn">Version Drift</span>}
           </div>
           {data.canManage && (
             <button type="button" className="btn btn-primary btn-sm" disabled={busy.pair} onClick={() => {
@@ -368,6 +399,14 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
           </div>
         )}
       </section>
+
+      <McpSetupCards
+        mcpEndpointUrl={mcpEndpointUrl}
+        authActive={authActive}
+        hasHostedProvider={hasHostedProvider}
+        runnerOnline={runner.online}
+        workspaceLabel={workspaceTitle}
+      />
       </>)}
 
       <section className="card" style={COL}>
@@ -420,6 +459,8 @@ export function SettingsView({ workspace, authHeaders, isAdmin, magicLinkEnabled
           <span className={`pill ${data.authStatus?.masterSecretConfigured ? 'pill-ok' : 'pill-warn'}`}>Auth Key Mode: {data.authStatus?.masterSecretConfigured ? 'COUNCIL_MASTER_SECRET (HKDF)' : 'Legacy env keys'}</span>
           <span className={`pill ${data.authStatus?.googleSignInEnabled ? 'pill-ok' : ''}`}>Google Sign-In: {data.authStatus?.googleSignInEnabled ? 'Enabled' : 'Disabled'}</span>
           <span className={`pill ${(data.authStatus?.magicLinkEnabled ?? magicLinkEnabled) ? 'pill-ok' : ''}`}>Email Magic Link: {(data.authStatus?.magicLinkEnabled ?? magicLinkEnabled) ? 'Enabled' : 'Disabled'}</span>
+          <span className="pill" style={MONO}>Hub: {hubVersion ? `v${hubVersion}` : 'unknown'}</span>
+          <span className="pill" style={MONO}>MCP Catalog: {mcpCatalogVersion ?? 'unknown'}</span>
           <span className="pill" style={MONO}>DB Schema: {data.authStatus?.schemaVersion ?? 'unknown'}</span>
         </div>
         )}
