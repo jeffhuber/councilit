@@ -71,23 +71,53 @@ export async function callOpenAiProvider(
   const isReasoningModel = /^(o\d|gpt-5)/i.test(ctx.modelId);
   const reasoningEffort = ctx.thorough ? (ctx.maxOutputTokens >= 6000 ? 'medium' : 'low') : 'minimal';
   const maxSearchCalls = ctx.thorough ? 8 : 3;
-  if (ctx.useWebSearch && ctx.images.length === 0) {
-    const respRes = await ctx.fetchImpl('https://api.openai.com/v1/responses', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ctx.apiKey}` },
-      signal: ctx.signal,
-      body: JSON.stringify({
-        model: ctx.modelId,
-        max_output_tokens: ctx.maxOutputTokens,
-        ...(isReasoningModel ? { reasoning: { effort: reasoningEffort } } : {}),
-        tools: [{ type: 'web_search_preview' }],
-        max_tool_calls: maxSearchCalls,
-        instructions: ctx.systemPrompt,
-        input: ctx.userPrompt,
-        text: { format: { type: 'json_schema', ...ctx.responseFormat.json_schema } },
-      }),
-    });
-    if (respRes.status !== 400) {
+  const docs = ctx.documents ?? [];
+  const hasMedia = ctx.images.length > 0 || docs.length > 0;
+  if (ctx.useWebSearch || docs.length > 0) {
+    const buildResponsesInput = (promptText: string) =>
+      hasMedia
+        ? [{
+            role: 'user' as const,
+            content: [
+              ...docs.map((doc) => ({
+                type: 'input_file' as const,
+                filename: doc.filename,
+                file_data: `data:application/pdf;base64,${doc.base64}`,
+              })),
+              ...ctx.images.map((img) => ({
+                type: 'input_image' as const,
+                image_url: `data:${img.mimeType};base64,${img.base64}`,
+                detail: 'high' as const,
+              })),
+              { type: 'input_text' as const, text: promptText },
+            ],
+          }]
+        : promptText;
+    const sendResponses = (withSearch: boolean) => {
+      const promptText = withSearch || !ctx.useWebSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
+      return ctx.fetchImpl('https://api.openai.com/v1/responses', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ctx.apiKey}` },
+        signal: ctx.signal,
+        body: JSON.stringify({
+          model: ctx.modelId,
+          max_output_tokens: ctx.maxOutputTokens,
+          ...(isReasoningModel ? { reasoning: { effort: reasoningEffort } } : {}),
+          ...(withSearch ? { tools: [{ type: 'web_search_preview' }], max_tool_calls: maxSearchCalls } : {}),
+          instructions: ctx.systemPrompt,
+          input: buildResponsesInput(promptText),
+          text: { format: { type: 'json_schema', ...ctx.responseFormat.json_schema } },
+        }),
+      });
+    };
+    let usedSearch = ctx.useWebSearch;
+    let respRes = await sendResponses(usedSearch);
+    if (usedSearch && respRes.status === 400 && docs.length > 0) {
+      await respRes.body?.cancel().catch(() => undefined);
+      usedSearch = false;
+      respRes = await sendResponses(false);
+    }
+    if (respRes.status !== 400 || docs.length > 0) {
       if (!respRes.ok) throw new Error(`OpenAI HTTP ${respRes.status}${await readProviderErrorDetail(respRes)}`);
       const json = (await respRes.json()) as {
         status?: string;
@@ -97,12 +127,13 @@ export async function callOpenAiProvider(
       };
       const inputTokens = json.usage?.input_tokens ?? ctx.fallbackInputTokens;
       const outputTokens = json.usage?.output_tokens ?? ctx.maxOutputTokens;
-      const searchCalls = (json.output ?? []).filter((o) => o.type === 'web_search_call').length;
-      const searchFeeUsd = Math.max(1, searchCalls) * WEB_SEARCH_FEES_USD.openaiPerCall;
+      const searchCalls = usedSearch ? (json.output ?? []).filter((o) => o.type === 'web_search_call').length : 0;
+      const searchFeeUsd = usedSearch ? Math.max(1, searchCalls) * WEB_SEARCH_FEES_USD.openaiPerCall : 0;
       const text =
         typeof json.output_text === 'string' && json.output_text.trim()
           ? json.output_text.trim()
           : (json.output ?? []).flatMap((i) => i.content ?? []).map((p) => (typeof p.text === 'string' ? p.text : '')).join('\n').trim();
+      const promptUsed = usedSearch || !ctx.useWebSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
       return {
         text: json.status === 'incomplete' && !text ? '' : text,
         modelId: ctx.modelId,
@@ -111,7 +142,7 @@ export async function callOpenAiProvider(
         costUsd:
           json.usage?.input_tokens !== undefined && json.usage?.output_tokens !== undefined
             ? estimateTokenCostUsd(ctx.modelId, inputTokens, outputTokens) + searchFeeUsd
-            : ctx.estimateFallbackCostUsd(ctx.userPrompt, true),
+            : ctx.estimateFallbackCostUsd(promptUsed, usedSearch),
       };
     }
     await respRes.body?.cancel().catch(() => undefined);

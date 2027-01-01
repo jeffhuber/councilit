@@ -12,8 +12,10 @@ export async function callAnthropicProvider(
 ): Promise<LlmCallResult> {
   if (!ctx.apiKey) throw new Error('ANTHROPIC_API_KEY not configured');
   const maxSearchUses = ctx.thorough ? 8 : 3;
+  const docs = ctx.documents ?? [];
   const postAnthropic = (withSearch: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
+    const hasMedia = ctx.images.length > 0 || docs.length > 0;
     const body = {
       model: ctx.modelId,
       max_tokens: ctx.maxOutputTokens,
@@ -22,8 +24,16 @@ export async function callAnthropicProvider(
       tool_choice: withSearch ? { type: 'auto' } : { type: 'tool', name: ctx.tool.name },
       messages: [{
         role: 'user',
-        content: ctx.images.length > 0
-          ? [...ctx.images.map((img) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: img.mimeType, data: img.base64 } })), { type: 'text' as const, text: promptText }]
+        content: hasMedia
+          ? [
+              ...docs.map((doc) => ({
+                type: 'document' as const,
+                title: doc.filename,
+                source: { type: 'base64' as const, media_type: 'application/pdf' as const, data: doc.base64 },
+              })),
+              ...ctx.images.map((img) => ({ type: 'image' as const, source: { type: 'base64' as const, media_type: img.mimeType, data: img.base64 } })),
+              { type: 'text' as const, text: promptText },
+            ]
           : promptText,
       }],
     };

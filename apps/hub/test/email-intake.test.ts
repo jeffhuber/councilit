@@ -87,7 +87,17 @@ describe('Milestone 5b PR 3: Email-to-Council Intake & PDF Readout Replies', () 
       if (url === 'https://files.resend.com/signed/itinerary.pdf') return new Response(FAKE_PDF, { status: 200, headers: { 'content-length': String(FAKE_PDF.length) } });
       if (url === 'https://api.resend.com/emails') { replies.push(JSON.parse(b) as Record<string, unknown>); return new Response('{"id":"re_r1"}', { status: 200 }); }
       if (url.includes('api.anthropic.com')) return new Response(JSON.stringify({ content: [{ text: b.includes('Built-in Hub Chair') ? JSON.stringify({ markdown: '# Decision\nPick **Monterey**.', whatCouldChange: 'Hotel rates', versionNote: 'v1', gateOutcomeHint: 'ready_to_accept', dispositions: [] }) : JSON.stringify({ summary: 'Claude picks Monterey', body: 'Fits budget.' }) }], usage: { input_tokens: 400, output_tokens: 150 } }), { status: 200 });
-      if (url.includes('api.openai.com')) return new Response(JSON.stringify({ choices: [{ message: { content: b.includes('Peer Critique') ? JSON.stringify({ summary: 'Sign off', body: 'Solid.', signOff: true, findings: [] }) : JSON.stringify({ summary: 'OpenAI picks Monterey', body: 'Great beach.' }) } }], usage: { prompt_tokens: 300, completion_tokens: 120 } }), { status: 200 });
+      if (url.includes('api.openai.com')) {
+        const content = b.includes('Peer Critique') ? JSON.stringify({ summary: 'Sign off', body: 'Solid.', signOff: true, findings: [] }) : JSON.stringify({ summary: 'OpenAI picks Monterey', body: 'Great beach.' });
+        return new Response(
+          JSON.stringify(
+            url.includes('/v1/responses')
+              ? { status: 'completed', output_text: content, output: [{ type: 'web_search_call' }], usage: { input_tokens: 300, output_tokens: 120 } }
+              : { choices: [{ message: { content } }], usage: { prompt_tokens: 300, completion_tokens: 120 } },
+          ),
+          { status: 200 },
+        );
+      }
       if (url.includes('generativelanguage.googleapis.com')) return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: b.includes('Peer Critique') ? JSON.stringify({ summary: 'Sign off', body: 'Endorsed.', signOff: true, findings: [] }) : JSON.stringify({ summary: 'Gemini picks Carmel', body: 'Walkable.' }) }] } }], usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 100 } }), { status: 200 });
       return new Response('not found', { status: 404 });
     };

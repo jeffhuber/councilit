@@ -41,7 +41,7 @@ import {
   type ModelVendor,
   type WorkspaceId,
 } from '@councilit/shared';
-import { isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
+import { isTruncatedPdfText, isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import { addEvidenceBatchToCouncil, removeEvidenceFromCouncil } from './routes/evidence.js';
 import type { AuthContext, HubAuthService } from './auth.js';
 import {
@@ -2158,11 +2158,12 @@ export function mountMcpEndpoint(
         const matches = scanTargets.flatMap((t) =>
           scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
         );
-        preparedAttachments.forEach((item, idx) => {
-          if (item.file.mimeType === 'application/pdf' && /truncated at \d+ (?:chars|pages)\]$/.test(item.file.extractedText ?? '')) {
+        for (let idx = 0; idx < preparedAttachments.length; idx += 1) {
+          const f = preparedAttachments[idx]!.file;
+          if (f.mimeType === 'application/pdf' && isTruncatedPdfText(f.extractedText)) {
             matches.push(`Truncated PDF (Unscanned Tail) in Attachment #${idx + 1}`);
           }
-        });
+        }
         if (matches.length > 0) {
           const expectedAckHash = `sha256:${sha256(
             JSON.stringify({
@@ -2185,6 +2186,7 @@ export function mountMcpEndpoint(
             };
           }
         }
+        for (const item of preparedAttachments) item.meta.piiScreened = true;
         if (startIdempKey) {
           council.startIdempotencyKey = startIdempKey;
           council.startPayloadHash = startPayloadHash;

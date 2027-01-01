@@ -9,8 +9,9 @@ import {
   type CouncilAttachment,
 } from '@councilit/shared';
 import {
-  isVisionImageMime,
+  isTruncatedPdfText,
   MAX_EXTRACTED_TEXT_CHARS,
+  isVisionImageMime,
   prepareAttachmentUpload,
   type StoredAttachmentFile,
 } from '../attachments.js';
@@ -132,20 +133,20 @@ export async function addEvidenceBatchToCouncil(params: {
         matches.push({ field: t.field, kind: m.kind, label: m.label, preview: m.preview });
       }
     }
-    newItems.forEach((item, idx) => {
-      if (
-        matches.length < 20 &&
-        item.file.mimeType === 'application/pdf' &&
-        /truncated at \d+ (?:chars|pages)\]$/.test(item.file.extractedText ?? '')
-      ) {
+    for (let idx = 0; idx < newItems.length && matches.length < 20; idx += 1) {
+      const f = newItems[idx]!.file;
+      if (f.mimeType === 'application/pdf' && isTruncatedPdfText(f.extractedText)) {
+        const isPageCap = /truncated at \d+ pages\]$/.test(f.extractedText ?? '');
         matches.push({
           field: `Attachment #${idx + 1}`,
           kind: 'unscanned_truncated_pdf',
           label: 'Truncated PDF (Unscanned Tail)',
-          preview: `PDF exceeded scan/page cap (${MAX_EXTRACTED_TEXT_CHARS.toLocaleString('en-US')} chars / 12 pages)`,
+          preview: isPageCap
+            ? 'Scanned PDF exceeded the page rendering cap; unscanned pages remain.'
+            : `PDF exceeded text scan cap (${MAX_EXTRACTED_TEXT_CHARS.toLocaleString('en-US')} chars)`,
         });
       }
-    });
+    }
     if (matches.length > 0) {
       const expectedAckHash = `sha256:${sha256(
         JSON.stringify({ targets: scanTargets, attachmentHashes: newItems.map((i) => i.meta.sha256) }),
@@ -155,6 +156,7 @@ export async function addEvidenceBatchToCouncil(params: {
       }
     }
 
+    for (const item of newItems) item.meta.piiScreened = true;
     const addedMetas = newItems.map((i) => i.meta);
     council.attachments = [...existingAtts, ...addedMetas];
     council.evidenceRevision = (council.evidenceRevision ?? (existingAtts.length > 0 ? 1 : 0)) + 1;

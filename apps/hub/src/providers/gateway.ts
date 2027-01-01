@@ -25,15 +25,23 @@ export async function callGatewayProvider(
   };
   const schemaFormat = buildOpenAiResponseFormat(mode, isDesign);
 
+  const docs = isOpenRouter ? (ctx.documents ?? []) : [];
+  const hasMedia = ctx.images.length > 0 || docs.length > 0;
   const send = (withSearch: boolean, jsonObjectFallback: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.useWebSearch ? ctx.stripWebGroundingNote(ctx.userPrompt) : ctx.userPrompt;
     const systemText = jsonObjectFallback
       ? `${ctx.systemPrompt}\n\nRespond ONLY with a valid JSON object matching the requested schema.`
       : ctx.systemPrompt;
-    const userContent =
-      ctx.images.length > 0
-        ? [{ type: 'text' as const, text: promptText }, ...ctx.images.map((img) => ({ type: 'image_url' as const, image_url: { url: `data:${img.mimeType};base64,${img.base64}`, detail: 'high' as const } }))]
-        : promptText;
+    const userContent = hasMedia
+      ? [
+          { type: 'text' as const, text: promptText },
+          ...docs.map((doc) => ({
+            type: 'file' as const,
+            file: { filename: doc.filename, file_data: `data:application/pdf;base64,${doc.base64}` },
+          })),
+          ...ctx.images.map((img) => ({ type: 'image_url' as const, image_url: { url: `data:${img.mimeType};base64,${img.base64}`, detail: 'high' as const } })),
+        ]
+      : promptText;
     return ctx.fetchImpl(url, {
       method: 'POST',
       headers,
@@ -48,7 +56,7 @@ export async function callGatewayProvider(
     });
   };
 
-  let usedSearch = isOpenRouter && ctx.useWebSearch && ctx.images.length === 0;
+  let usedSearch = isOpenRouter && ctx.useWebSearch;
   let res = await send(usedSearch, false);
   if (usedSearch && res.status === 400) {
     await res.body?.cancel().catch(() => undefined);
