@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -103,7 +104,10 @@ const SMOKE_API_SCHEMAS: Record<string, z.ZodTypeAny> = {
   '/auth/me': z.object({ authenticated: z.literal(false), needsBootstrap: z.literal(false), user: z.null() }),
   '/api/capabilities': z.object({ needsBootstrap: z.literal(false), googleSignInEnabled: z.boolean(), magicLinkEnabled: z.boolean() }),
   '/api/demo/councils': z.object({
-    councils: z.array(z.object({ id: z.string().min(1), title: z.string().min(1), status: z.string().min(1), drafts: z.array(z.unknown()) })).min(1),
+    councils: z.array(z.object({
+      id: z.string().min(1), title: z.string().min(1), status: z.string().min(1),
+      drafts: z.array(z.object({ version: z.number().int().min(1), markdown: z.string().min(1) })).min(1),
+    })).min(1),
     leaderboard: z.array(z.object({
       seatId: z.string().min(1), vendor: z.string().min(1), modelId: z.string().min(1),
       councilsParticipated: z.number().finite().min(0), blindWins: z.number().finite().min(0), totalCostUsd: z.number().finite().min(0),
@@ -161,14 +165,18 @@ export function selectCheckTargets(args: Pick<VisualSmokeArgs, 'desktopOnly' | '
   );
 }
 
-export async function startEphemeralHub(repoRoot = REPO_ROOT): Promise<{ hub: HubInstance; baseUrl: string }> {
+export function assertWebDistBuilt(repoRoot = REPO_ROOT): void {
   if (!existsSync(join(repoRoot, 'apps', 'web', 'dist', 'index.html'))) {
     throw new Error('Built web bundle not found at apps/web/dist/index.html. Run `npm run build` first.');
   }
+}
+
+export async function startEphemeralHub(opts: { requireWebDist?: boolean } = {}): Promise<{ hub: HubInstance; baseUrl: string }> {
+  if (opts.requireWebDist !== false) assertWebDistBuilt(REPO_ROOT);
   const store = new MemoryCouncilStore();
   await store.init();
   await store.completeBootstrapOnce({ ownerEmail: 'smoke-owner@example.com', ownerName: 'Smoke Owner' });
-  const hub = createHubApp({ store, ownerAdminKey: 'visual-smoke-ephemeral-key', publicBaseUrl: 'http://127.0.0.1' });
+  const hub = createHubApp({ store, ownerAdminKey: randomBytes(24).toString('hex'), publicBaseUrl: 'http://127.0.0.1' });
   await new Promise<void>((res, rej) => {
     hub.server.once('error', rej);
     hub.server.listen(0, '127.0.0.1', () => { hub.server.off('error', rej); res(); });
@@ -177,12 +185,11 @@ export async function startEphemeralHub(repoRoot = REPO_ROOT): Promise<{ hub: Hu
 }
 
 interface PwResp { url(): string; status(): number; headers(): Record<string, string>; json(): Promise<unknown> }
-interface PwFetchResp { status(): number; headers(): Record<string, string> }
+interface PwFetchResp { status(): number }
 interface PwRoute {
   request(): { url(): string; isNavigationRequest(): boolean };
   fetch(opts: { maxRedirects: number; timeout?: number }): Promise<PwFetchResp>;
-  fulfill(opts: { response: PwFetchResp }): Promise<void>;
-  continue(): Promise<void>; abort(code?: string): Promise<void>;
+  fulfill(opts: { response: PwFetchResp }): Promise<void>; continue(): Promise<void>; abort(code?: string): Promise<void>;
 }
 interface PwLocator { first(): PwLocator; waitFor(opts: { state: 'visible'; timeout: number }): Promise<void>; textContent(opts?: { timeout: number }): Promise<string | null> }
 interface PwPage {
@@ -210,25 +217,15 @@ async function loadPlaywright(): Promise<{ chromium: { launch(opts: { headless: 
 async function runSingleCheck(
   browser: PwBrowser, baseUrl: string, spec: VisualSmokeCheckSpec, viewport: SmokeViewportName, timeoutMs: number, outDir: string | null, allowRemote: boolean,
 ): Promise<VisualSmokeResult> {
-  const started = Date.now();
-  const deadline = started + timeoutMs;
-  const remainingMs = (): number => {
-    const left = deadline - Date.now();
-    if (left <= 0) throw new Error(`Check timed out after ${timeoutMs}ms`);
-    return left;
-  };
-  let context: PwContext | null = null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let status: number | null = null;
-  let overflowPx = 0;
-  let screenshotPath: string | null = null;
+  const started = Date.now(), deadline = started + timeoutMs;
+  const remainingMs = (): number => { const left = deadline - Date.now(); if (left <= 0) throw new Error(`Check timed out after ${timeoutMs}ms`); return left; };
+  let context: PwContext | null = null, timer: ReturnType<typeof setTimeout> | undefined;
+  let status: number | null = null, overflowPx = 0, screenshotPath: string | null = null;
 
   const work = (async (): Promise<VisualSmokeResult> => {
     const expectedOrigin = new URL(baseUrl).origin;
     context = await browser.newContext({ viewport: SMOKE_VIEWPORTS[viewport] });
-    const pageErrors: string[] = [];
-    const serverErrors: string[] = [];
-    const blockedNavs: string[] = [];
+    const pageErrors: string[] = [], serverErrors: string[] = [], blockedNavs: string[] = [];
     await context.route('**/*', async (route) => {
       const req = route.request(), isNav = req.isNavigationRequest();
       if (!isAllowedSmokeRequestUrl(req.url(), allowRemote, isNav, expectedOrigin)) {
@@ -238,13 +235,9 @@ async function runSingleCheck(
       if (!/^https?:/i.test(req.url()) || (allowRemote && !isNav)) { await route.continue(); return; }
       try {
         const res = await route.fetch({ maxRedirects: 0, timeout: Math.max(1, deadline - Date.now()) });
-        const loc = res.headers()['location'];
-        if (res.status() >= 300 && res.status() < 400 && loc) {
-          const target = new URL(loc, req.url()).toString();
-          if (!isAllowedSmokeRequestUrl(target, allowRemote, isNav, expectedOrigin)) {
-            if (isNav) blockedNavs.push(redactUrlForLog(target));
-            await route.abort('blockedbyclient'); return;
-          }
+        if (res.status() >= 300 && res.status() < 400) {
+          if (isNav) blockedNavs.push(`HTTP ${res.status()} redirect`);
+          await route.abort('blockedbyclient'); return;
         }
         await route.fulfill({ response: res });
       } catch { await route.abort('failed'); }
@@ -295,6 +288,10 @@ async function runSingleCheck(
       const bodyText = await page.evaluate(() => document.body.innerText ?? '');
       for (const bad of spec.forbiddenText) if (bodyText.includes(bad)) throw new Error(`Unexpected text on page: "${bad}"`);
     }
+    if (spec.id === 'demo') {
+      const mainText = (await page.locator('main').first().textContent({ timeout: remainingMs() }))?.trim() ?? '';
+      if (mainText.length < 40) throw new Error('Expected rendered demo decision brief content inside <main>');
+    }
     overflowPx = await page.evaluate(() => {
       const docOverflow = document.documentElement.scrollWidth - window.innerWidth;
       const mainEl = document.querySelector('main');
@@ -340,9 +337,7 @@ export async function runVisualSmoke(argv: readonly string[]): Promise<number> {
   const args = parseVisualSmokeArgs(argv);
   if (args.help) { console.log(USAGE_TEXT); return 0; }
   let baseUrl = args.baseUrl ? assertSafeSmokeBaseUrl(args.baseUrl, args.allowRemote) : null;
-  if (!baseUrl && !existsSync(join(REPO_ROOT, 'apps', 'web', 'dist', 'index.html'))) {
-    throw new Error('Built web bundle not found at apps/web/dist/index.html. Run `npm run build` first.');
-  }
+  if (!baseUrl) assertWebDistBuilt(REPO_ROOT);
   const targets = selectCheckTargets(args);
   const outDir = args.outDir ? resolve(args.outDir) : null;
   const pw = await loadPlaywright();

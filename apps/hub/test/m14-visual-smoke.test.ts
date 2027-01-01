@@ -1,12 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { HubInstance } from '../src/server.js';
 import {
-  assertSafeSmokeBaseUrl, CORE_CONSUMER_CHECKS, DEFAULT_TIMEOUT_MS, isAllowedSmokeRequestUrl,
-  isValidSmokeApiPayload, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, parseVisualSmokeArgs,
-  redactUrlForLog, sanitizeScreenshotFilename, selectCheckTargets, startEphemeralHub,
+  assertSafeSmokeBaseUrl, assertWebDistBuilt, CORE_CONSUMER_CHECKS, DEFAULT_TIMEOUT_MS,
+  isAllowedSmokeRequestUrl, isValidSmokeApiPayload, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+  parseVisualSmokeArgs, redactUrlForLog, sanitizeScreenshotFilename, selectCheckTargets, startEphemeralHub,
 } from '../../../scripts/visual-smoke.js';
 
 describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
@@ -61,11 +60,12 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
     expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false, googleSignInEnabled: false, magicLinkEnabled: false })).toBe(true);
     expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: true, googleSignInEnabled: false, magicLinkEnabled: false })).toBe(false);
     const validDemo = {
-      councils: [{ id: 'CI-DEMO-ARCH', title: 'Demo', status: 'accepted', drafts: [] }],
+      councils: [{ id: 'CI-DEMO-ARCH', title: 'Demo', status: 'accepted', drafts: [{ version: 1, markdown: '# Decision' }] }],
       leaderboard: [{ seatId: 'claude', vendor: 'anthropic', modelId: 'claude-sonnet', councilsParticipated: 3, blindWins: 1, totalCostUsd: 0.42 }],
       roiSummary: { totalCouncils: 3, acceptedCouncils: 2, critiquedCouncils: 2, totalSpendUsd: 1.2, retro: { totalRated: 1, heldUp: 1, mixed: 0, reversed: 0 } },
     };
     expect(isValidSmokeApiPayload('/api/demo/councils', validDemo)).toBe(true);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { ...validDemo, councils: [{ id: 'CI-DEMO-ARCH', title: 'Demo', status: 'accepted', drafts: [] }] })).toBe(false);
     expect(isValidSmokeApiPayload('/api/demo/councils', { ...validDemo, leaderboard: [] })).toBe(false);
     expect(isValidSmokeApiPayload('/api/demo/councils', { ...validDemo, roiSummary: { totalCouncils: 0 } })).toBe(false);
     expect(isValidSmokeApiPayload('/api/unknown', { ok: true })).toBe(false);
@@ -81,14 +81,9 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
   });
 
   describe('startEphemeralHub visual smoke routes', () => {
-    let tmpRoot: string, hub: HubInstance, baseUrl: string;
-    beforeAll(async () => {
-      tmpRoot = mkdtempSync(join(tmpdir(), 'councilit-visual-smoke-'));
-      mkdirSync(join(tmpRoot, 'apps', 'web', 'dist'), { recursive: true });
-      writeFileSync(join(tmpRoot, 'apps', 'web', 'dist', 'index.html'), '<!doctype html><html><body>ok</body></html>');
-      ({ hub, baseUrl } = await startEphemeralHub(tmpRoot));
-    });
-    afterAll(async () => { await hub.close(); rmSync(tmpRoot, { recursive: true, force: true }); });
+    let hub: HubInstance, baseUrl: string;
+    beforeAll(async () => { ({ hub, baseUrl } = await startEphemeralHub({ requireWebDist: false })); });
+    afterAll(async () => { await hub.close(); });
 
     it('boots pre-bootstrapped and serves core smoke API and legal routes with HTTP 200', async () => {
       const healthRes = await fetch(`${baseUrl}/health`);
@@ -97,10 +92,8 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
 
       const authMe = await (await fetch(`${baseUrl}/auth/me`)).json();
       expect(isValidSmokeApiPayload('/auth/me', authMe)).toBe(true);
-      expect(authMe).toMatchObject({ authenticated: false, needsBootstrap: false });
       const caps = await (await fetch(`${baseUrl}/api/capabilities`)).json();
       expect(isValidSmokeApiPayload('/api/capabilities', caps)).toBe(true);
-      expect(caps).toMatchObject({ needsBootstrap: false });
 
       const demoRes = await fetch(`${baseUrl}/api/demo/councils`);
       expect(demoRes.status).toBe(200);
@@ -110,8 +103,8 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
       expect((await fetch(`${baseUrl}/terms`)).status).toBe(200);
     });
 
-    it('fails with a clear build hint when apps/web/dist/index.html is missing', async () => {
-      await expect(startEphemeralHub(join(tmpdir(), 'councilit-missing-dist-check'))).rejects.toThrow(/npm run build/i);
+    it('fails with a clear build hint when apps/web/dist/index.html is missing', () => {
+      expect(() => assertWebDistBuilt(join(tmpdir(), 'councilit-missing-dist-check'))).toThrow(/npm run build/i);
     });
   });
 });
