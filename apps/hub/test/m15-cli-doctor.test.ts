@@ -38,7 +38,10 @@ function makeMockFetch(overrides: {
     if (url.endsWith('/api/settings/smoke-providers')) {
       return overrides.smoke ? overrides.smoke(init) : jsonRes({
         workspaceId: 'personal',
-        results: [{ provider: 'anthropic', source: 'direct', ok: true, latencyMs: 120 }, { provider: 'openai', source: 'vercel_ai_gateway', ok: true, latencyMs: 140 }],
+        results: [
+          { provider: 'anthropic', source: 'direct', mode: 'json', model: 'claude-sonnet-4-6', ok: true, latencyMs: 120, detail: 'ok' },
+          { provider: 'openai', source: 'vercel_ai_gateway', mode: 'json', model: 'gpt-4.1-mini', ok: true, latencyMs: 140, detail: 'ok' },
+        ],
       });
     }
     throw new Error(`Unexpected fetch URL: ${url}`);
@@ -174,22 +177,22 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect(noTokCalls.some((c) => c.url.includes('smoke-providers'))).toBe(false);
 
     const { fetchImpl: devOpenFetch, calls: devOpenCalls } = makeMockFetch({ authMe: () => jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'dev_open' } }) });
-    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(devOpenFetch).deps)).code).toBe(1);
-    expect(devOpenCalls.some((c) => c.url.includes('smoke-providers'))).toBe(false);
+    const devOpenRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(devOpenFetch).deps);
+    expect([devOpenRes.code, devOpenRes.report.checks.find((c) => c.id === 'auth_capabilities')?.status, devOpenCalls.some((c) => c.url.includes('smoke-providers'))]).toEqual([1, 'fail', false]);
 
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch().fetchImpl).deps)).code).toBe(0);
 
-    const { fetchImpl: incompleteFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', ok: true, latencyMs: 100 }] }) });
+    const { fetchImpl: incompleteFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', mode: 'json', model: 'claude-sonnet-4-6', ok: true, latencyMs: 100, detail: 'ok' }] }) });
     const incompleteRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(incompleteFetch).deps);
     expect([incompleteRes.code, incompleteRes.report.checks.find((c) => c.id === 'provider_smoke')?.summary]).toEqual([1, expect.stringContaining('Incomplete')]);
 
-    const { fetchImpl: wrongWsFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'other', results: [{ provider: 'anthropic', source: 'direct', ok: true }, { provider: 'openai', source: 'direct', ok: true }] }) });
+    const { fetchImpl: wrongWsFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'other', results: [{ provider: 'anthropic', source: 'direct', mode: 'json', model: 'm1', ok: true, latencyMs: 10, detail: 'ok' }, { provider: 'openai', source: 'direct', mode: 'json', model: 'm2', ok: true, latencyMs: 10, detail: 'ok' }] }) });
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(wrongWsFetch).deps)).code).toBe(1);
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch({ smoke: () => jsonRes({ error: 'rate_limited' }, 429) }).fetchImpl).deps)).code).toBe(1);
-    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [null, { provider: 'anthropic', ok: 'yes' }] }) }).fetchImpl).deps)).code).toBe(1);
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'none', mode: 'json', model: 'm1', ok: true, latencyMs: 10, detail: 'ok' }, { provider: 'openai', source: 'direct', mode: 'json', model: 'm2', ok: true, latencyMs: 10, detail: 'ok' }] }) }).fetchImpl).deps)).code).toBe(1);
 
     const { fetchImpl: failSmokeFetch, calls: smokeCalls } = makeMockFetch({
-      smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', ok: true, latencyMs: 110 }, { provider: 'openai', source: 'direct', ok: false, latencyMs: 420 }] }),
+      smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', mode: 'json', model: 'm1', ok: true, latencyMs: 110, detail: 'ok' }, { provider: 'openai', source: 'direct', mode: 'json', model: 'm2', ok: false, latencyMs: 420, detail: 'err' }] }),
     });
     const smokeRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(failSmokeFetch).deps);
     expect([smokeRes.code, smokeCalls.some((c) => c.url.endsWith('/api/settings/smoke-providers') && c.method === 'POST'), smokeRes.report.checks.find((c) => c.id === 'provider_smoke')?.summary]).toEqual([1, true, expect.stringContaining('1/2 hosted provider(s) passed')]);

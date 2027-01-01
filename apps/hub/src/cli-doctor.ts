@@ -29,7 +29,8 @@ const SCHEMA_RE = /^\d{3}_[a-z0-9_]{1,64}$/;
 const LOCAL_CLI_BINS = ['claude', 'agy', 'codex'] as const;
 const CORE_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
 const KNOWN_PROVIDERS = new Set<string>([...CORE_PROVIDERS, 'xai']);
-const KNOWN_SOURCES = new Set<string>(['direct', 'vercel_ai_gateway', 'openrouter', 'none']);
+const SMOKE_SOURCES = new Set<string>(['direct', 'vercel_ai_gateway', 'openrouter']);
+const KNOWN_SOURCES = new Set<string>([...SMOKE_SOURCES, 'none']);
 const KNOWN_ERROR_CODES = new Set<string>(['unauthorized', 'forbidden', 'admin_required', 'invalid_workspace', 'forbidden_workspace', 'rate_limited']);
 const MAX_BODY_BYTES = 1_048_576;
 const STATUS_TAG: Record<DoctorCheckStatus, string> = { pass: 'PASS', warn: 'WARN', fail: 'FAIL', info: 'INFO', skip: 'SKIP' };
@@ -128,14 +129,10 @@ const safeErrorCode = (json: Record<string, unknown> | null) =>
   typeof json?.error === 'string' && KNOWN_ERROR_CODES.has(json.error.trim()) ? json.error.trim() : '';
 
 function formatDoctorText(report: DoctorReport): string {
-  const lines = [`Council It Doctor (CLI v${report.cliVersion})`, `Hub: ${report.hubUrl} | Workspace: ${report.workspaceId}`, ''];
-  for (const c of report.checks) {
-    lines.push(`  [${STATUS_TAG[c.status]}] ${c.name}: ${c.summary}`);
-    if (c.detail) lines.push(`         ${c.detail}`);
-  }
   const s = report.summary;
-  lines.push('', `Result: ${report.ok ? 'OK' : 'FAILED'} (${s.pass} pass, ${s.warn} warn, ${s.fail} fail, ${s.info} info, ${s.skip} skip)`);
-  return lines.join('\n');
+  const rows = report.checks.flatMap((c) => [`  [${STATUS_TAG[c.status]}] ${c.name}: ${c.summary}`, ...(c.detail ? [`         ${c.detail}`] : [])]);
+  return [`Council It Doctor (CLI v${report.cliVersion})`, `Hub: ${report.hubUrl} | Workspace: ${report.workspaceId}`, '', ...rows, '',
+    `Result: ${report.ok ? 'OK' : 'FAILED'} (${s.pass} pass, ${s.warn} warn, ${s.fail} fail, ${s.info} info, ${s.skip} skip)`].join('\n');
 }
 
 export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {}): Promise<{ code: number; report: DoctorReport }> {
@@ -184,6 +181,7 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
   const ownerBlocked = !explicitToken && Boolean(ownerFallback) && !opts.explicitHub;
   const effectiveToken = ownerBlocked ? '' : (explicitToken || ownerFallback);
   let authVerified = false;
+  let authIsAdmin = false;
   let configuredProviders: string[] = [];
   if (ownerBlocked) {
     add('auth_capabilities', 'Auth & capabilities', 'fail', 'Refusing to send COUNCIL_OWNER_KEY to default public Hub.', 'Pass --token / set COUNCIL_TOKEN (or COUNCIL_API_TOKEN), or specify --hub / COUNCIL_HUB_URL.');
@@ -192,39 +190,47 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
   } else if (!hubReachable) {
     add('auth_capabilities', 'Auth & capabilities', 'skip', 'Skipped (Hub unhealthy/unreachable)');
   } else {
-    const capRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/capabilities?workspace=${encodeURIComponent(workspaceId)}`, deps.hubTimeoutMs ?? 8_000, { headers: { Authorization: `Bearer ${effectiveToken}` } });
-    if (!capRes.ok) add('auth_capabilities', 'Auth & capabilities', 'fail', `Capabilities request failed (${capRes.reason})`);
-    else if (capRes.status === 401 || capRes.status === 403 || !capRes.resOk || !capRes.json) {
-      const code = safeErrorCode(capRes.json);
-      add('auth_capabilities', 'Auth & capabilities', 'fail', `Authentication failed (HTTP ${capRes.status}${code ? `: ${code}` : ''})`);
-    } else if (capRes.json.runnerStatus === undefined) {
-      add('auth_capabilities', 'Auth & capabilities', 'fail', 'Token rejected by Hub (unauthenticated /api/capabilities response).');
-    } else if (capRes.json.effectiveHostedModels === undefined) {
-      add('auth_capabilities', 'Auth & capabilities', 'fail', `Workspace "${workspaceId}" is not authorized for this token.`);
-    } else if (
-      typeof capRes.json.runnerOnline !== 'boolean' || !isObj(capRes.json.runnerStatus) || typeof capRes.json.runnerStatus.online !== 'boolean'
-      || !isObj(capRes.json.effectiveHostedModels) || !isObj(capRes.json.hostedProviders) || !isObj(capRes.json.hostedProviderSources)
-      || !CORE_PROVIDERS.every((k) => typeof (capRes.json!.hostedProviders as Record<string, unknown>)[k] === 'boolean')
-      || !Object.entries(capRes.json.hostedProviders).every(([k, v]) => KNOWN_PROVIDERS.has(k) && typeof v === 'boolean')
-      || (capRes.json.xaiConfigured !== undefined && typeof capRes.json.xaiConfigured !== 'boolean')
-      || (capRes.json.needsBootstrap !== undefined && typeof capRes.json.needsBootstrap !== 'boolean')
-    ) {
-      add('auth_capabilities', 'Auth & capabilities', 'fail', 'Malformed /api/capabilities payload from Hub.');
-    } else {
-      authVerified = true;
-      const runnerOnline = capRes.json.runnerOnline, providers = capRes.json.hostedProviders, sources = capRes.json.hostedProviderSources;
-      configuredProviders = Object.entries(providers).filter(([, v]) => v === true).map(([k]) => k);
-      if (capRes.json.xaiConfigured === true && !configuredProviders.includes('xai')) configuredProviders.push('xai');
-      const srcSummary = configuredProviders.map((p) => `${p}:${typeof sources[p] === 'string' && KNOWN_SOURCES.has(sources[p]) && sources[p] !== 'none' ? sources[p] : 'configured'}`);
-      const needsBootstrap = capRes.json.needsBootstrap === true;
-      const ready = !needsBootstrap && (runnerOnline || configuredProviders.length > 0);
-      add('auth_capabilities', 'Auth & capabilities', ready ? 'pass' : 'warn',
-        `Authenticated; runner ${runnerOnline ? 'online' : 'offline'}; ${configuredProviders.length} hosted provider(s)${needsBootstrap ? '; Hub needs bootstrap' : ''}`,
-        srcSummary.length > 0 ? `Hosted sources: ${srcSummary.join(', ')}` : (runnerOnline ? undefined : 'Connect a local runner or configure a hosted provider for this workspace.'));
+    const authHeaders = { Authorization: `Bearer ${effectiveToken}` };
+    const meRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/auth/me`, deps.hubTimeoutMs ?? 8_000, { headers: authHeaders });
+    const meUser = meRes.ok && meRes.resOk && meRes.json?.authenticated === true && isObj(meRes.json.user) ? meRes.json.user : null;
+    if (!meRes.ok) add('auth_capabilities', 'Auth & capabilities', 'fail', `Auth verification failed (${meRes.reason})`);
+    else if (!meUser || typeof meUser.authMethod !== 'string') add('auth_capabilities', 'Auth & capabilities', 'fail', 'Token rejected by Hub (/auth/me).');
+    else if (meUser.authMethod === 'dev_open') add('auth_capabilities', 'Auth & capabilities', 'fail', 'Hub has COUNCIL_DEV_OPEN_UI enabled (authMethod=dev_open); cannot verify token authenticity.');
+    else {
+      authIsAdmin = meUser.isAdmin === true;
+      const capRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/capabilities?workspace=${encodeURIComponent(workspaceId)}`, deps.hubTimeoutMs ?? 8_000, { headers: authHeaders });
+      if (!capRes.ok) add('auth_capabilities', 'Auth & capabilities', 'fail', `Capabilities request failed (${capRes.reason})`);
+      else if (capRes.status === 401 || capRes.status === 403 || !capRes.resOk || !capRes.json) {
+        const code = safeErrorCode(capRes.json);
+        add('auth_capabilities', 'Auth & capabilities', 'fail', `Authentication failed (HTTP ${capRes.status}${code ? `: ${code}` : ''})`);
+      } else if (capRes.json.runnerStatus === undefined) {
+        add('auth_capabilities', 'Auth & capabilities', 'fail', 'Token rejected by Hub (unauthenticated /api/capabilities response).');
+      } else if (capRes.json.effectiveHostedModels === undefined) {
+        add('auth_capabilities', 'Auth & capabilities', 'fail', `Workspace "${workspaceId}" is not authorized for this token.`);
+      } else if (
+        typeof capRes.json.runnerOnline !== 'boolean' || !isObj(capRes.json.runnerStatus) || typeof capRes.json.runnerStatus.online !== 'boolean'
+        || !isObj(capRes.json.effectiveHostedModels) || !isObj(capRes.json.hostedProviders) || !isObj(capRes.json.hostedProviderSources)
+        || !CORE_PROVIDERS.every((k) => typeof (capRes.json!.hostedProviders as Record<string, unknown>)[k] === 'boolean')
+        || !Object.entries(capRes.json.hostedProviders).every(([k, v]) => KNOWN_PROVIDERS.has(k) && typeof v === 'boolean')
+        || (capRes.json.xaiConfigured !== undefined && typeof capRes.json.xaiConfigured !== 'boolean')
+        || (capRes.json.needsBootstrap !== undefined && typeof capRes.json.needsBootstrap !== 'boolean')
+      ) {
+        add('auth_capabilities', 'Auth & capabilities', 'fail', 'Malformed /api/capabilities payload from Hub.');
+      } else {
+        authVerified = true;
+        const runnerOnline = capRes.json.runnerOnline, providers = capRes.json.hostedProviders, sources = capRes.json.hostedProviderSources;
+        configuredProviders = Object.entries(providers).filter(([, v]) => v === true).map(([k]) => k);
+        if (capRes.json.xaiConfigured === true && !configuredProviders.includes('xai')) configuredProviders.push('xai');
+        const srcSummary = configuredProviders.map((p) => `${p}:${typeof sources[p] === 'string' && KNOWN_SOURCES.has(sources[p]) && sources[p] !== 'none' ? sources[p] : 'configured'}`);
+        const needsBootstrap = capRes.json.needsBootstrap === true;
+        const ready = !needsBootstrap && (runnerOnline || configuredProviders.length > 0);
+        add('auth_capabilities', 'Auth & capabilities', ready ? 'pass' : 'warn',
+          `Authenticated; runner ${runnerOnline ? 'online' : 'offline'}; ${configuredProviders.length} hosted provider(s)${needsBootstrap ? '; Hub needs bootstrap' : ''}`,
+          srcSummary.length > 0 ? `Hosted sources: ${srcSummary.join(', ')}` : (runnerOnline ? undefined : 'Connect a local runner or configure a hosted provider for this workspace.'));
+      }
     }
   }
 
-  // 5. Local paired runner config (existence + POSIX 0600 mode only; never read contents)
   const configPath = env.COUNCIL_RUNNER_CONFIG_FILE?.trim() || env.COUNCIL_RUNNER_CONFIG?.trim()
     || join(homeDir, '.councilit', workspaceId !== 'personal' ? `runner-${workspaceId}.json` : 'runner.json');
   try {
@@ -233,20 +239,17 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     else if (!st.isFile()) add('runner_config', 'Runner config', 'warn', `Runner config path ${configPath} is not a regular file`);
     else if (platform === 'win32') add('runner_config', 'Runner config', 'pass', `Found ${configPath} (POSIX mode check skipped on Windows)`);
     else {
-      const mode = st.mode & 0o777;
-      const octal = mode.toString(8).padStart(4, '0');
-      if ((mode & 0o077) !== 0) add('runner_config', 'Runner config', 'warn', `Insecure permissions (${octal}) on ${configPath}; expected 0600`, `Run: chmod 600 ${configPath}`);
-      else add('runner_config', 'Runner config', 'pass', `Found ${configPath} (mode ${octal})`);
+      const mode = st.mode & 0o777, octal = mode.toString(8).padStart(4, '0');
+      add('runner_config', 'Runner config', (mode & 0o077) !== 0 ? 'warn' : 'pass',
+        (mode & 0o077) !== 0 ? `Insecure permissions (${octal}) on ${configPath}; expected 0600` : `Found ${configPath} (mode ${octal})`,
+        (mode & 0o077) !== 0 ? `Run: chmod 600 ${configPath}` : undefined);
     }
   } catch { add('runner_config', 'Runner config', 'warn', `Could not inspect runner config at ${configPath}`); }
-
-  // 6. Local subscription CLI binaries in PATH
   const foundBins = LOCAL_CLI_BINS.filter((b) => hasBinary(b, env.PATH ?? ''));
   const missingBins = LOCAL_CLI_BINS.filter((b) => !foundBins.includes(b));
-  add('local_clis', 'Local CLIs', foundBins.length > 0 ? 'pass' : 'info',
-    foundBins.length > 0
-      ? `Found ${foundBins.length}/${LOCAL_CLI_BINS.length}: ${foundBins.join(', ')}${missingBins.length ? ` (missing: ${missingBins.join(', ')})` : ''}`
-      : `No local subscription CLIs found in PATH (checked: ${LOCAL_CLI_BINS.join(', ')})`);
+  add('local_clis', 'Local CLIs', foundBins.length > 0 ? 'pass' : 'info', foundBins.length > 0
+    ? `Found ${foundBins.length}/${LOCAL_CLI_BINS.length}: ${foundBins.join(', ')}${missingBins.length ? ` (missing: ${missingBins.join(', ')})` : ''}`
+    : `No local subscription CLIs found in PATH (checked: ${LOCAL_CLI_BINS.join(', ')})`);
 
   // 7. Local Ollama numeric loopback check
   const ollamaCheck = validateLoopbackOllamaUrl((env.COUNCIL_OLLAMA_HOST ?? '').trim() || DEFAULT_OLLAMA_HOST);
@@ -259,39 +262,38 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     else add('local_ollama', 'Local Ollama', 'pass', `Reachable at ${ollamaCheck.origin} (${tagsRes.json.models.length} model(s))`);
   }
 
-  // 8. Opt-in paid provider smoke check (--smoke + verified authenticated token only)
+  // 8. Opt-in paid provider smoke check (--smoke + verified non-dev_open admin token only)
   if (!opts.smoke) add('provider_smoke', 'Provider smoke', 'skip', 'Skipped (pass --smoke to probe hosted providers)');
-  else if (!effectiveToken || !authVerified) add('provider_smoke', 'Provider smoke', 'fail', '--smoke requires a verified authenticated Hub admin token.');
+  else if (!effectiveToken || !authVerified || !authIsAdmin) add('provider_smoke', 'Provider smoke', 'fail', '--smoke requires a verified Hub admin token (dev_open or non-admin rejected).');
   else {
-    const meRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/auth/me`, deps.hubTimeoutMs ?? 8_000, { headers: { Authorization: `Bearer ${effectiveToken}` } });
-    const meUser = meRes.ok && meRes.resOk && meRes.json?.authenticated === true && isObj(meRes.json.user) ? meRes.json.user : null;
-    if (!meUser || meUser.isAdmin !== true || typeof meUser.authMethod !== 'string' || meUser.authMethod === 'dev_open') {
-      add('provider_smoke', 'Provider smoke', 'fail', '--smoke requires a verified Hub admin token (dev_open or non-admin rejected).');
+    const smokeRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/settings/smoke-providers`, deps.smokeTimeoutMs ?? 30_000, {
+      method: 'POST', headers: { Authorization: `Bearer ${effectiveToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ workspaceId }),
+    });
+    if (!smokeRes.ok) add('provider_smoke', 'Provider smoke', 'fail', `Provider smoke request failed (${smokeRes.reason})`);
+    else if (smokeRes.status === 429) add('provider_smoke', 'Provider smoke', 'fail', 'Provider smoke rate-limited (HTTP 429); retry shortly.');
+    else if (!smokeRes.resOk || !Array.isArray(smokeRes.json?.results)) {
+      const code = safeErrorCode(smokeRes.json);
+      add('provider_smoke', 'Provider smoke', 'fail', `Provider smoke failed (HTTP ${smokeRes.status}${code ? `: ${code}` : ''})`);
+    } else if (smokeRes.json.workspaceId !== workspaceId) {
+      add('provider_smoke', 'Provider smoke', 'fail', 'Provider smoke returned mismatched workspace.');
     } else {
-      const smokeRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/settings/smoke-providers`, deps.smokeTimeoutMs ?? 30_000, {
-        method: 'POST', headers: { Authorization: `Bearer ${effectiveToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ workspaceId }),
-      });
-      if (!smokeRes.ok) add('provider_smoke', 'Provider smoke', 'fail', `Provider smoke request failed (${smokeRes.reason})`);
-      else if (smokeRes.status === 429) add('provider_smoke', 'Provider smoke', 'fail', 'Provider smoke rate-limited (HTTP 429); retry shortly.');
-      else if (!smokeRes.resOk || !Array.isArray(smokeRes.json?.results)) {
-        const code = safeErrorCode(smokeRes.json);
-        add('provider_smoke', 'Provider smoke', 'fail', `Provider smoke failed (HTTP ${smokeRes.status}${code ? `: ${code}` : ''})`);
-      } else if (smokeRes.json.workspaceId !== workspaceId) {
-        add('provider_smoke', 'Provider smoke', 'fail', 'Provider smoke returned mismatched workspace.');
-      } else {
-        const rawRows = smokeRes.json.results as unknown[];
-        const seen = new Set<string>();
-        const valid = rawRows.every((r): r is Record<string, unknown> => isObj(r) && typeof r.provider === 'string' && KNOWN_PROVIDERS.has(r.provider) && typeof r.ok === 'boolean' && !seen.has(r.provider) && Boolean(seen.add(r.provider)));
-        const missing = configuredProviders.filter((p) => !seen.has(p));
-        if (!valid) add('provider_smoke', 'Provider smoke', 'fail', 'Provider smoke returned malformed or duplicate result entries.');
-        else if (missing.length > 0) add('provider_smoke', 'Provider smoke', 'fail', `Incomplete provider smoke results (missing: ${missing.join(', ')})`);
-        else if (rawRows.length === 0) add('provider_smoke', 'Provider smoke', 'warn', 'No hosted providers configured to smoke-test.');
-        else {
-          const rows = rawRows as Array<Record<string, unknown>>;
-          const passed = rows.filter((r) => r.ok === true).length;
-          const detail = rows.map((r) => `${String(r.provider)}:${r.ok === true ? 'pass' : 'fail'}(${typeof r.source === 'string' && KNOWN_SOURCES.has(r.source) ? r.source : '?'}${typeof r.latencyMs === 'number' && Number.isFinite(r.latencyMs) ? `,${r.latencyMs}ms` : ''})`).join(', ');
-          add('provider_smoke', 'Provider smoke', passed === rows.length ? 'pass' : 'fail', `${passed}/${rows.length} hosted provider(s) passed smoke check`, detail);
-        }
+      const rawRows = smokeRes.json.results as unknown[];
+      const seen = new Set<string>();
+      const valid = rawRows.every((r): r is Record<string, unknown> =>
+        isObj(r) && typeof r.provider === 'string' && KNOWN_PROVIDERS.has(r.provider)
+        && typeof r.source === 'string' && SMOKE_SOURCES.has(r.source)
+        && r.mode === 'json' && typeof r.model === 'string' && r.model.trim().length > 0
+        && typeof r.ok === 'boolean' && typeof r.latencyMs === 'number' && Number.isFinite(r.latencyMs) && r.latencyMs >= 0
+        && typeof r.detail === 'string' && !seen.has(r.provider) && Boolean(seen.add(r.provider)));
+      const missing = configuredProviders.filter((p) => !seen.has(p));
+      if (!valid) add('provider_smoke', 'Provider smoke', 'fail', 'Provider smoke returned malformed or duplicate result entries.');
+      else if (missing.length > 0) add('provider_smoke', 'Provider smoke', 'fail', `Incomplete provider smoke results (missing: ${missing.join(', ')})`);
+      else if (rawRows.length === 0) add('provider_smoke', 'Provider smoke', 'warn', 'No hosted providers configured to smoke-test.');
+      else {
+        const rows = rawRows as Array<Record<string, unknown>>;
+        const passed = rows.filter((r) => r.ok === true).length;
+        const detail = rows.map((r) => `${String(r.provider)}:${r.ok === true ? 'pass' : 'fail'}(${String(r.source)},${String(r.latencyMs)}ms)`).join(', ');
+        add('provider_smoke', 'Provider smoke', passed === rows.length ? 'pass' : 'fail', `${passed}/${rows.length} hosted provider(s) passed smoke check`, detail);
       }
     }
   }
