@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { WORKSPACE_ID_PATTERN } from '@councilit/shared';
 import { isExecutableInPath, probeLocalCapabilities, validateLoopbackOllamaHost } from './ollama.js';
 import { DEFAULT_RUNNER_CONFIG_DIR, getRunnerConfigPath, loadPairedRunnerConfig, type PairedRunnerConfig } from './pair.js';
 
@@ -32,7 +33,6 @@ export interface RunnerDoctorDeps {
 
 const HUB_HEALTH_TIMEOUT_MS = 8_000;
 const MAX_HEALTH_BODY_BYTES = 64 * 1024;
-const WORKSPACE_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 function readRunnerPackageVersion(): string {
   try {
@@ -46,7 +46,7 @@ const safeOrigin = (raw?: string): string | null => { try { return raw ? new URL
 const isLoopbackHost = (host: string): boolean => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host.toLowerCase());
 const toEnvSegment = (value: string): string => value.trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase();
 const deriveHubHttpFromWs = (wsUrl: string): string =>
-  wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/ws\/runner\/?$/i, '');
+  wsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/ws\/runner$/, '');
 
 function deriveHubWsFromHttp(httpUrl: string): string {
   try {
@@ -94,7 +94,7 @@ function parseDoctorArgs(argv: string[]): { json: boolean; workspace?: string; h
     if (arg === '--json') json = true;
     else if (arg === '--workspace' || arg.startsWith('--workspace=')) {
       const val = readVal('--workspace')?.trim().toLowerCase() ?? '';
-      if (!val || !WORKSPACE_SLUG_RE.test(val)) throw new Error('--workspace requires a valid workspace slug.');
+      if (!val || !WORKSPACE_ID_PATTERN.test(val)) throw new Error('--workspace requires a valid workspace ID (lowercase letters/digits with optional single interior underscores).');
       workspace = val;
     } else if (arg === '--hub' || arg.startsWith('--hub=')) {
       hub = readVal('--hub')?.trim() ?? '';
@@ -133,7 +133,7 @@ async function checkHubHealth(
     (parsedWsUrl.protocol === 'ws:' && parsedHubUrl.protocol === 'http:' && isLoopbackHost(parsedWsUrl.hostname));
   if (!wsSecureOk) return make('fail', `Refusing insecure or non-WebSocket Hub WS URL '${parsedWsUrl.protocol}//${parsedWsUrl.host}' (use wss:// or loopback ws://).`);
   const expectedWsPath = `${parsedHubUrl.pathname.replace(/\/+$/, '')}/ws/runner`;
-  if (parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase() || parsedWsUrl.pathname.replace(/\/+$/, '') !== expectedWsPath) {
+  if (parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase() || parsedWsUrl.pathname !== expectedWsPath) {
     return make('fail', `Invalid Hub WS endpoint '${parsedWsUrl.host}${parsedWsUrl.pathname}' (expected '${parsedHubUrl.host}${expectedWsPath}').`);
   }
   try {
@@ -210,7 +210,9 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   const envSecretDefined = env.COUNCIL_RUNNER_SECRET !== undefined;
   const hasEnvSecret = Boolean(env.COUNCIL_RUNNER_SECRET?.trim());
   const activePaired = envSecretDefined ? null : pairedConfig;
-  const workspaceId = requestedWorkspace || activePaired?.workspaceId?.trim().toLowerCase() || 'personal';
+  const rawWorkspace = args.workspace ?? (env.COUNCIL_RUNNER_WORKSPACE !== undefined ? env.COUNCIL_RUNNER_WORKSPACE : activePaired?.workspaceId ?? 'personal');
+  const workspaceId = rawWorkspace.trim().toLowerCase();
+  const workspaceValid = WORKSPACE_ID_PATTERN.test(workspaceId);
 
   const rawHubWs =
     env.COUNCIL_HUB_WS_URL !== undefined ? env.COUNCIL_HUB_WS_URL.trim()
@@ -323,8 +325,11 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
       `Loopback host valid (${ollamaOrigin}), but Ollama did not return a valid /api/tags response (daemon stopped or unhealthy; optional if using CLIs).`);
   }
 
-  // 6. Non-personal workspace isolation check (matches buildChildEnv per-CLI fail-closed rules)
-  if (workspaceId === 'personal') {
+  // 6. Non-personal workspace isolation check (matches WorkspaceIdSchema & buildChildEnv fail-closed rules)
+  if (!workspaceValid) {
+    add('workspace_isolation', 'Workspace isolation', 'fail',
+      'Invalid workspace ID (must be 1-32 lowercase letters/digits with optional single interior underscores).');
+  } else if (workspaceId === 'personal') {
     add('workspace_isolation', 'Workspace isolation', 'pass', "Personal workspace ('personal') uses standard local CLI credentials.");
   } else {
     const wsSeg = toEnvSegment(workspaceId);
@@ -353,7 +358,7 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   }
 
   const ok = checks.every((c) => c.status !== 'fail');
-  const report: RunnerDoctorReport = { ok, exitCode: ok ? 0 : 1, runnerVersion, workspaceId, hubHttpUrl: sanitizedHubHttpUrl, checks };
+  const report: RunnerDoctorReport = { ok, exitCode: ok ? 0 : 1, runnerVersion, workspaceId: workspaceValid ? workspaceId : '<invalid-workspace>', hubHttpUrl: sanitizedHubHttpUrl, checks };
   writeStdout(args.json ? JSON.stringify(report, null, 2) : formatHumanReport(report));
   return report;
 }

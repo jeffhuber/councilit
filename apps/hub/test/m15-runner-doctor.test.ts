@@ -6,25 +6,15 @@ const FAKE_RUNNER_TOKEN = 'ci_runner_super_secret_token_do_not_leak';
 const FAKE_CLAUDE_TOKEN = 'sk-ant-oat01-super-secret-claude-token';
 
 const SAMPLE_PAIRED: PairedRunnerConfig = {
-  hubWsUrl: 'wss://mcp.councilit.ai/ws/runner',
-  hubHttpUrl: 'https://mcp.councilit.ai',
-  workspaceId: 'personal',
-  runnerToken: FAKE_RUNNER_TOKEN,
-  tokenId: 'tok_abc123',
-  label: 'Studio Mac',
-  pairedAt: '2026-01-01T00:00:00.000Z',
+  hubWsUrl: 'wss://mcp.councilit.ai/ws/runner', hubHttpUrl: 'https://mcp.councilit.ai', workspaceId: 'personal',
+  runnerToken: FAKE_RUNNER_TOKEN, tokenId: 'tok_abc123', label: 'Studio Mac', pairedAt: '2026-01-01T00:00:00.000Z',
 };
 
 function makeDeps(overrides: Partial<RunnerDoctorDeps> = {}): { deps: RunnerDoctorDeps; output: string[] } {
   const output: string[] = [];
   const deps: RunnerDoctorDeps = {
-    env: { PATH: '/usr/bin' },
-    nodeVersion: '22.14.0',
-    runnerVersion: '0.5.0',
-    platform: 'darwin',
-    configPath: '/tmp/fake-councilit/runner.json',
-    fileExists: () => true,
-    statMode: () => 0o600,
+    env: { PATH: '/usr/bin' }, nodeVersion: '22.14.0', runnerVersion: '0.5.0', platform: 'darwin',
+    configPath: '/tmp/fake-councilit/runner.json', fileExists: () => true, statMode: () => 0o600,
     loadPairedConfig: () => SAMPLE_PAIRED,
     fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15' }), {
       status: 200, headers: { 'Content-Type': 'application/json', 'X-Council-It-Version': '0.5.0' },
@@ -95,12 +85,17 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     expect(rEmptySecret.exitCode).toBe(1);
     expect(rEmptySecret.checks.find((c) => c.id === 'credentials')?.status).toBe('fail');
 
-    // Invalid, wrong-path, or plaintext non-loopback COUNCIL_HUB_WS_URL fails even when COUNCIL_HUB_HTTP_URL is valid
+    // Trailing-slash or wrong-path COUNCIL_HUB_WS_URL fails even when COUNCIL_HUB_HTTP_URL is valid
     const rBadWs = await runRunnerDoctor([], makeDeps({
-      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/wrong' },
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/ws/runner/' },
     }).deps);
     expect(rBadWs.exitCode).toBe(1);
     expect(rBadWs.checks.find((c) => c.id === 'hub_health')?.status).toBe('fail');
+
+    // Invalid workspace ID in env (e.g. hyphenated) fails closed to match Hub WorkspaceIdSchema
+    const rBadWsId = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_RUNNER_WORKSPACE: 'bad-slug' } }).deps);
+    expect(rBadWsId.exitCode).toBe(1);
+    expect(rBadWsId.checks.find((c) => c.id === 'workspace_isolation')?.status).toBe('fail');
 
     // Empty COUNCIL_OLLAMA_HOST fails closed; unreachable/malformed Ollama warns instead of false pass
     const rEmptyOllama = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: '' }, isExecutable: () => true }).deps);
