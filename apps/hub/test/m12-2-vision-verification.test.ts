@@ -83,12 +83,19 @@ describe('Milestone 12.2: Contact Sheets & Honest evidenceVerification', () => {
       hasDevinWebhook: false,
     };
 
-    // During Blind Round 1, per-seat coverageBySeat is masked to preserve anonymous review
+    // During Blind Round 1, peer callers get masked coverageBySeat, while authenticated owners see
+    // delivery coverage (deliveredDirectly/contactSheet) with citedIds strictly masked until unsealed.
+    const peerBlindContract = buildCouncilCompletionContract({
+      council, warRoomBaseUrl: 'https://councilit.ai', capabilities: caps, includeChairDiagnostics: false,
+    });
+    expect(peerBlindContract.evidenceVerification.coverageBySeat).toEqual({});
+
     const blindContract = buildCouncilCompletionContract({
       council, warRoomBaseUrl: 'https://councilit.ai', capabilities: caps, includeChairDiagnostics: true,
     });
     expect(blindContract.evidenceVerification.requiredEvidenceDeliveredToAll).toBe(true);
-    expect(blindContract.evidenceVerification.coverageBySeat).toEqual({});
+    expect(blindContract.evidenceVerification.coverageBySeat['cloud-claude']?.deliveredDirectly).toEqual(['att_req1']);
+    expect(blindContract.evidenceVerification.coverageBySeat['cloud-claude']?.citedIds).toEqual([]);
 
     submitContribution(council, {
       seatId: 'cloud-claude', expectedBriefRevision: 1, kind: 'proposal',

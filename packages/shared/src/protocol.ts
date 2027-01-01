@@ -455,9 +455,13 @@ function monotonicUpdatedAt(prev: string, now?: Date): string {
 
 function maybeAutoAdvanceRound1(council: Council, now?: Date): boolean {
   if (council.status !== 'round1_blind') return false;
-  const allR1 = council.assignments.filter(
+  const allR1Raw = council.assignments.filter(
     (a) => a.phase === 'round1_blind' && a.briefRevision === council.briefRevision,
   );
+  // Deduplicate by seatId (latest assignment wins) so retried Round 1 seats never double-count toward quorum.
+  const latestR1BySeat = new Map<string, Assignment>();
+  for (const a of allR1Raw) latestR1BySeat.set(a.seatId, a);
+  const allR1 = Array.from(latestR1BySeat.values());
   const activeR1 = allR1.filter((a) => a.status === 'active');
   const chairIsR1Proposer = allR1.some((a) => a.seatId === council.chairSeatId);
   const verifiedR1Seats = allR1
@@ -1970,6 +1974,151 @@ export function recoverChairAssignment(
     chairSeatId: chairSeat.seatId,
     assignmentId: newAsgn.id,
     revokedAssignmentIds,
+  };
+}
+
+export interface RecoverProposersOptions {
+  seatIds?: string[];
+  expectedBriefRevision?: number;
+}
+
+export function recoverFailedProposers(
+  council: Council,
+  opts: RecoverProposersOptions = {},
+  now?: Date,
+): {
+  councilStatus: Council['status'];
+  briefRevision: number;
+  retriedSeatIds: string[];
+  preservedSealedSeatIds: string[];
+  assignmentIds: string[];
+} {
+  const ts = nowIso(now);
+  if (council.status === 'accepted' || council.status === 'killed') {
+    throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.status === 'briefed') {
+    throw new ProtocolError('COUNCIL_NOT_LAUNCHED', `Council ${council.id} is still in briefed state and has not launched Round 1 yet.`);
+  }
+  if (council.paused) {
+    throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
+  }
+  if (opts.expectedBriefRevision !== undefined && opts.expectedBriefRevision !== council.briefRevision) {
+    throw new ProtocolError('STALE_BRIEF_REVISION', `Recovery targets brief_revision ${opts.expectedBriefRevision}, current is ${council.briefRevision}.`);
+  }
+  retireExpiredAssignments(council, now);
+  if (council.drafts.length > 0 || (council.status !== 'degraded' && council.status !== 'round1_blind')) {
+    throw new ProtocolError(
+      'INVALID_PHASE',
+      `Cannot retry Round 1 proposers while council status is '${council.status}' (drafts=${council.drafts.length}).`,
+    );
+  }
+  const hasUnsealedProposal = council.contributions.some(
+    (c) => c.kind === 'proposal' && !c.stale && c.briefRevision === council.briefRevision && c.provenance !== 'relayed_by_orchestrator' && !c.sealed,
+  );
+  const hasSynthesizingAsgn = council.assignments.some(
+    (a) => a.phase === 'synthesizing' && a.briefRevision === council.briefRevision,
+  );
+  if (hasUnsealedProposal || hasSynthesizingAsgn) {
+    throw new ProtocolError('ROUND1_ALREADY_UNSEALED', 'Cannot reopen Blind Round 1 after proposals were already unsealed.');
+  }
+  const r1AssignedSeatIds = new Set(
+    council.assignments
+      .filter((a) => a.phase === 'round1_blind' && a.briefRevision === council.briefRevision)
+      .map((a) => a.seatId),
+  );
+  const proposerSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId && r1AssignedSeatIds.has(s.seatId));
+  const proposerById = new Map(proposerSeats.map((s) => [s.seatId, s]));
+  const preservedSealedSeatIds = Array.from(
+    new Set(
+      council.contributions
+        .filter((c) => c.kind === 'proposal' && !c.stale && c.sealed && c.provenance !== 'relayed_by_orchestrator' && c.briefRevision === council.briefRevision)
+        .map((c) => c.seatId),
+    ),
+  );
+  const sealedSet = new Set(preservedSealedSeatIds);
+  const activeSet = new Set(
+    council.assignments
+      .filter((a) => a.phase === 'round1_blind' && a.briefRevision === council.briefRevision && a.status === 'active')
+      .map((a) => a.seatId),
+  );
+
+  let targets: Council['seats'][number][];
+  if (opts.seatIds !== undefined) {
+    if (!Array.isArray(opts.seatIds) || opts.seatIds.length === 0) {
+      throw new ProtocolError('INVALID_INPUT', 'seatIds must be a non-empty array of proposer seat IDs when specified.');
+    }
+    const unique = Array.from(new Set(opts.seatIds.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean)));
+    if (unique.length !== opts.seatIds.length) {
+      throw new ProtocolError('INVALID_INPUT', 'seatIds must contain non-empty unique seat IDs.');
+    }
+    targets = [];
+    for (const sid of unique) {
+      const seat = proposerById.get(sid);
+      if (!seat) {
+        throw new ProtocolError('INVALID_INPUT', `Seat '${sid}' is not an assigned Round 1 proposer on council ${council.id}.`);
+      }
+      if (sealedSet.has(sid)) {
+        throw new ProtocolError('SEAT_ALREADY_SEALED', `Seat '${sid}' already has a sealed Round 1 proposal; omitting it avoids duplicate spend.`);
+      }
+      if (activeSet.has(sid)) {
+        throw new ProtocolError('SEAT_ALREADY_ACTIVE', `Seat '${sid}' already has an active Round 1 assignment.`);
+      }
+      targets.push(seat);
+    }
+  } else {
+    targets = proposerSeats.filter((s) => !sealedSet.has(s.seatId) && !activeSet.has(s.seatId));
+  }
+  if (targets.length === 0) {
+    throw new ProtocolError('NO_FAILED_PROPOSERS', 'No failed or timed-out Round 1 proposers are eligible to retry.');
+  }
+
+  const nowMs = (now ?? new Date()).getTime();
+  const thoroughFloorSec = council.deliberationDepth === 'thorough' ? 600 : 0;
+  const assignmentIds: string[] = [];
+  const retriedSeatIds: string[] = [];
+  for (const seat of targets) {
+    const leaseSec = Math.max(thoroughFloorSec, seat.leaseSeconds ?? 600);
+    const asgn: Assignment = {
+      id: nextId('asgn'),
+      councilId: council.id,
+      seatId: seat.seatId,
+      round: 1,
+      phase: 'round1_blind',
+      briefRevision: council.briefRevision,
+      draftHash: null,
+      attemptId: nextId('att'),
+      status: 'active',
+      leaseExpiresAt: new Date(nowMs + leaseSec * 1000).toISOString(),
+      cursor: council.nextCursor++,
+      createdAt: ts,
+    };
+    council.assignments.push(asgn);
+    assignmentIds.push(asgn.id);
+    retriedSeatIds.push(seat.seatId);
+    if (council.seatMetrics[seat.seatId]) council.seatMetrics[seat.seatId].timedOut = false;
+  }
+  if (council.status !== 'round1_blind') {
+    council.status = 'round1_blind';
+    council.statusCursor = council.nextCursor++;
+  }
+  council.round = 1;
+  council.handoffTrace.push({
+    id: nextId('tr'),
+    councilId: council.id,
+    seatId: 'owner',
+    round: 1,
+    stage: 'posted',
+    detail: `Retried failed Round 1 proposer(s) [${retriedSeatIds.join(', ')}] on brief_rev=${council.briefRevision}, preserving ${preservedSealedSeatIds.length} sealed proposal(s).`,
+    createdAt: ts,
+  });
+  council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
+  return {
+    councilStatus: council.status,
+    briefRevision: council.briefRevision,
+    retriedSeatIds,
+    preservedSealedSeatIds,
+    assignmentIds,
   };
 }
 
