@@ -12,37 +12,26 @@ const RUNNER_SECRET = 'runner_tok_must_never_be_read_or_logged_445566';
 const jsonRes = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
-function makeMockFetch(overrides: {
-  health?: () => Promise<Response> | Response;
-  capabilities?: (init?: RequestInit) => Promise<Response> | Response;
-  authMe?: (init?: RequestInit) => Promise<Response> | Response;
-  ollama?: () => Promise<Response> | Response;
-  smoke?: (init?: RequestInit) => Promise<Response> | Response;
-} = {}) {
+function makeMockFetch(overrides: Partial<Record<'health' | 'capabilities' | 'authMe' | 'ollama' | 'smoke', (init?: RequestInit) => Promise<Response> | Response>> = {}) {
   const calls: Array<{ url: string; method: string; auth?: string }> = [];
   const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const hdrs = init?.headers as Record<string, string> | undefined;
+    const url = String(input), hdrs = init?.headers as Record<string, string> | undefined;
     calls.push({ url, method: init?.method ?? 'GET', auth: hdrs?.Authorization });
-    if (url.endsWith('/health')) return overrides.health ? overrides.health() : jsonRes({ ok: true, service: 'councilit-hub', schemaVersion: '012_test' }, 200, { 'X-Council-It-Version': HUB_VERSION });
+    if (url.endsWith('/health')) return overrides.health ? overrides.health(init) : jsonRes({ ok: true, service: 'councilit-hub', schemaVersion: '012_test' }, 200, { 'X-Council-It-Version': HUB_VERSION });
     if (url.endsWith('/auth/me')) return overrides.authMe ? overrides.authMe(init) : jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'owner_key' } });
     if (url.includes('/api/capabilities')) {
       return overrides.capabilities ? overrides.capabilities(init) : jsonRes({
         runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false,
         effectiveHostedModels: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash' },
-        hostedProviders: { anthropic: true, openai: true, google: false },
-        hostedProviderSources: { anthropic: 'direct', openai: 'vercel_ai_gateway', google: 'none' },
+        hostedProviders: { anthropic: true, openai: true, google: false }, hostedProviderSources: { anthropic: 'direct', openai: 'vercel_ai_gateway', google: 'none' },
       });
     }
-    if (url.endsWith('/api/tags')) return overrides.ollama ? overrides.ollama() : jsonRes({ models: [{ name: 'qwen2.5:14b' }, { name: 'llama3.2:latest' }] });
+    if (url.endsWith('/api/tags')) return overrides.ollama ? overrides.ollama(init) : jsonRes({ models: [{ name: 'qwen2.5:14b' }, { name: 'llama3.2:latest' }] });
     if (url.endsWith('/api/settings/smoke-providers')) {
-      return overrides.smoke ? overrides.smoke(init) : jsonRes({
-        workspaceId: 'personal',
-        results: [
-          { provider: 'anthropic', source: 'direct', mode: 'json', model: 'claude-sonnet-4-6', ok: true, latencyMs: 120, detail: 'ok' },
-          { provider: 'openai', source: 'vercel_ai_gateway', mode: 'json', model: 'gpt-4.1-mini', ok: true, latencyMs: 140, detail: 'ok' },
-        ],
-      });
+      return overrides.smoke ? overrides.smoke(init) : jsonRes({ workspaceId: 'personal', results: [
+        { provider: 'anthropic', source: 'direct', mode: 'json', model: 'claude-sonnet-4-6', ok: true, latencyMs: 120, detail: 'ok' },
+        { provider: 'openai', source: 'vercel_ai_gateway', mode: 'json', model: 'gpt-4.1-mini', ok: true, latencyMs: 140, detail: 'ok' },
+      ] });
     }
     throw new Error(`Unexpected fetch URL: ${url}`);
   }) as typeof fetch;
@@ -149,10 +138,9 @@ describe('CLI Doctor (councilit doctor)', () => {
     const v6Res = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, baseDeps(fetchImpl, { env: { COUNCIL_TOKEN: SECRET_TOKEN, COUNCIL_OLLAMA_HOST: 'http://[::1]:11434' } }).deps);
     expect(v6Res.report.checks.find((c) => c.id === 'local_ollama')?.status).toBe('pass');
 
-    const err: string[] = [];
+    const err: string[] = [], errBad: string[] = [];
     expect(await runCli(['doctor', '--hub', 'http://example.com'], { fetchImpl, stderr: (s) => err.push(s), stdout: () => {} })).toBe(1);
     expect(err.join('\n')).toContain('Refusing insecure http://');
-    const errBad: string[] = [];
     expect(await runCli(['doctor', '--hub', `https://u:${SECRET_TOKEN}@bad host`], { fetchImpl, stderr: (s) => errBad.push(s), stdout: () => {} })).toBe(1);
     expect(errBad.join('\n')).not.toContain(SECRET_TOKEN);
   });
@@ -179,8 +167,17 @@ describe('CLI Doctor (councilit doctor)', () => {
     const { fetchImpl: devOpenFetch, calls: devOpenCalls } = makeMockFetch({ authMe: () => jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'dev_open' } }) });
     const devOpenRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(devOpenFetch).deps);
     expect([devOpenRes.code, devOpenRes.report.checks.find((c) => c.id === 'auth_capabilities')?.status, devOpenCalls.some((c) => c.url.includes('smoke-providers'))]).toEqual([1, 'fail', false]);
+    const { fetchImpl: badMeFetch, calls: badMeCalls } = makeMockFetch({ authMe: () => jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'spoofed' } }) });
+    expect([(await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(badMeFetch).deps)).code, badMeCalls.some((c) => c.url.includes('smoke-providers'))]).toEqual([1, false]);
 
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch().fetchImpl).deps)).code).toBe(0);
+
+    // Gateway-backed xAI (xaiAutoEnabled: false) must reject source='direct' in smoke results
+    const { fetchImpl: xaiGwBad } = makeMockFetch({
+      capabilities: () => jsonRes({ runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false, effectiveHostedModels: { anthropic: 'c1', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: false, google: false }, hostedProviderSources: { anthropic: 'vercel_ai_gateway', openai: 'none', google: 'none' }, xaiConfigured: true, xaiAutoEnabled: false, xaiModel: 'grok-4' }),
+      smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'vercel_ai_gateway', mode: 'json', model: 'c1', ok: true, latencyMs: 10, detail: 'ok' }, { provider: 'xai', source: 'direct', mode: 'json', model: 'grok-4', ok: true, latencyMs: 10, detail: 'ok' }] }),
+    });
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(xaiGwBad).deps)).code).toBe(1);
 
     const { fetchImpl: incompleteFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', mode: 'json', model: 'claude-sonnet-4-6', ok: true, latencyMs: 100, detail: 'ok' }] }) });
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(incompleteFetch).deps)).code).toBe(1);
