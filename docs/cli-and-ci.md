@@ -15,6 +15,8 @@ npm run cli -- --help                   # or `npx -w @councilit/hub councilit --
 ```bash
 councilit start "Compare Postgres vs ClickHouse for 10M events/day" --title "Analytics" --workspace personal --depth thorough --web --wait
 councilit start "Review this patch for security risks" --category code_review --attach ./changes.diff --wait --json
+councilit start "Design the front gate replacement" --depth thorough --web --paid --defer
+councilit attach CI-123456 ./site-photos ./contractor-bids.pdf --git-root ./gate-repo --tier required --launch
 councilit start "Audit OAuth token rotation" --paid --budget 5 --wait
 councilit status CI-123456 [--json]
 councilit steer CI-123456 "Require EU residency and < $500/mo."

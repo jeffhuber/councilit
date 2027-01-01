@@ -97,9 +97,27 @@
           "isOptional": true,
           "description": "Optional direct Google Gemini API key (takes precedence over gateway keys for Gemini seats)."
         },
+        "XAI_API_KEY": {
+          "isOptional": true,
+          "description": "Optional direct xAI API key to auto-enable Grok (grok-4) as a 4th hosted cloud seat alongside Claude, OpenAI, and Gemini."
+        },
+        "HOSTED_DAILY_SPEND_CAP_USD": {
+          "defaultValue": "50",
+          "isOptional": true,
+          "description": "Global 24-hour hosted cloud spend circuit breaker in USD (fail-closed when reached)."
+        },
+        "COUNCIL_SIGNUP_MODE": {
+          "defaultValue": "invite_only",
+          "isOptional": true,
+          "description": "Signup mode: invite_only (default), allowlist, or open_beta."
+        },
         "RESEND_API_KEY": {
           "isOptional": true,
           "description": "Optional Resend API key to enable passwordless Email Magic Link sign-in and email notifications."
+        },
+        "RESEND_WEBHOOK_SECRET": {
+          "isOptional": true,
+          "description": "Optional Svix/Resend inbound email webhook signing secret for Email-to-Council intake."
         },
         "MAIL_FROM_ADDRESS": {
           "isOptional": true,

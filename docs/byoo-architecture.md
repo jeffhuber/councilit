@@ -49,7 +49,7 @@ Live council `CI-308110` is preserved untouched as a regression reference. Inves
 | **Participant** | Independent Blind R1 proposals & anonymized critiques | Server-attributed identity; only verified seats satisfy verified quorum. |
 | **Executor** | Separately authorized downstream work (e.g., Code Mower) | External; consumes read-only `decisionRef` only. Never required. |
 
-### Minimal MCP Tool Surface (14 Live Tools — Shipped)
+### Minimal MCP Tool Surface (15 Live Tools — Shipped)
 Avoid tool proliferation (`council_import`, `council_status`, `council_result`, `council_preflight` are cleanly subsumed by existing tools):
 * **`council_capabilities`:** Reports workspace Chair credential readiness (`chairTokenHealth: { [seatId]: 'workspace_chair_active' | 'room_scoped_chair_active' | 'room_scoped_other_only' | 'vendor_unverified_only' | 'missing' }`) alongside runner CLIs, Ollama families, hosted providers, and webhooks without exposing token secrets.
 * **`council_start`:** Supports `panel: 'auto' | 'runner_cli' | 'hosted_cloud' | 'offline_ollama' | 'manual'`, `chair: 'auto' | 'hub-chair' | 'runner_cli' | 'ollama' | '<seatId>'`, serialized `idempotency_key`, and advisory `orchestrator` metadata. `panel: 'auto'` resolves `runner_cli` -> `offline_ollama` (runner online & >= 2 distinct local families) -> `hosted_cloud` **only** if `allowPaidCloudSeats: true` -> `manual` fail-closed. Returns initial `chairReadiness` preflight status before dispatch.
@@ -105,5 +105,5 @@ Legend: **Verified** (tested live / CI), **Documented** (wired or vendor-documen
 
 ## 6. Operational Status & Rapid Live Verification
 
-* **Production Readiness (`councilit.ai` / `mcp.councilit.ai`):** All 14 MCP tools (including `council_capabilities`, `council_recover`, and `council_handoff`) are live; `devin-council-bot` reports `workspace_chair_active`; `CI-308110` was accepted externally (`sha256:006fcf7ab1a4`) and returns full `diagnostics` + `decisionRef`.
-* **Next Step (Rapid Test -> Fix -> Deploy -> Retest):** Exercise `>= 2` interchangeable orchestrators live (start via T3 Code or ChatGPT/Claude, steer/accept via another harness, verify disconnect-resilient completion on `panel: 'auto'`) without artificial multi-week waiting periods, alongside **Milestone 11** zero-configuration consumer onboarding in [docs/architecture.md](architecture.md). BYOO and MCP remain first-class but progressively disclosed so consumer users never need to learn MCP to get value.
+* **Production Readiness (`councilit.ai` / `mcp.councilit.ai`):** All 15 MCP tools (including `council_capabilities`, `council_recover`, `council_handoff`, and `council_evidence`) are live; `devin-council-bot` reports `workspace_chair_active`; `CI-308110` was accepted externally (`sha256:006fcf7ab1a4`) and returns full `diagnostics` + `decisionRef`.
+* **Next Step (Rapid Test -> Fix -> Deploy -> Retest):** Milestones 11 (zero-config onboarding) and 12 / 12.5 (Evidence Library + native multimodal parity) are now shipped (see [docs/architecture.md](architecture.md)). Exercise `>= 2` interchangeable orchestrators live on real decisions (e.g. Betty Lane pilot across T3 Code and Antigravity) while keeping consumer onboarding simple via progressive disclosure.
