@@ -210,7 +210,9 @@ export class EmailIntakeService {
           const p = await prepareAttachmentUpload({ rawInput: { filename: typeof a.filename === 'string' && a.filename.trim() ? a.filename.trim() : 'attachment', mimeType: mime as AllowedAttachmentMime, contentBase64: b64 }, councilId, workspaceId, dataClass, existingCount: totalCount, existingTotalBytes: totalBytes, pdfExtractImpl: this.pdfExtract, pdfRenderPagesImpl: this.pdfRenderPages });
           totalCount += 1 + (p.derivedAttachments?.length ?? 0);
           totalBytes += p.file.sizeBytes + (p.derivedAttachments?.reduce((s, d) => s + d.file.sizeBytes, 0) ?? 0);
-          atts.push({ meta: p.meta, file: p.file, hasScannedPages: Boolean(p.derivedAttachments?.length) });
+          const isNativeScannedPdf =
+            p.file.mimeType === 'application/pdf' && (p.file.extractedText ?? '').startsWith('[Scanned / image-only PDF');
+          atts.push({ meta: p.meta, file: p.file, hasScannedPages: Boolean(p.derivedAttachments?.length) || isNativeScannedPdf });
         } catch { return { status: 422, body: { error: 'attachment_processing_failed' } }; }
       }
     }
