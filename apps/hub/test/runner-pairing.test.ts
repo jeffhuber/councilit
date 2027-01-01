@@ -36,7 +36,7 @@ describe('Milestone 5a Runner 6-Digit Pairing & Revocable Tokens', () => {
   beforeAll(async () => {
     hub = createHubApp({
       ownerAdminKey: 'owner-secret', runnerSecret: 'legacy-secret', publicBaseUrl: 'https://mcp.councilit.ai',
-      googleAuth: { clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch, userWorkspaces: { 'jeff@example.com': ['personal', 'family'], 'angel@example.com': ['angel', 'family'] } },
+      googleAuth: { clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch, userWorkspaces: { 'jeff@example.com': { workspaces: ['personal', 'family'], isAdmin: true }, 'angel@example.com': ['angel', 'family'] } },
     });
     await new Promise<void>((resolve) => hub.server.listen(0, '127.0.0.1', () => resolve()));
     const port = (hub.server.address() as AddressInfo).port;

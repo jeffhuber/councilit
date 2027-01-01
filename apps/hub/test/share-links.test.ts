@@ -23,7 +23,7 @@ describe('Expiring Read-Only Brief Share Links', () => {
     const store = new MemoryCouncilStore();
     hub = createHubApp({
       store, publicBaseUrl: 'http://localhost', ownerAdminKey: 'owner-secret',
-      googleAuth: { clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch, userWorkspaces: { 'jeff@example.com': ['personal', 'family', 'triatomic'], 'angel@example.com': ['angel', 'family'] } },
+      googleAuth: { clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch, userWorkspaces: { 'jeff@example.com': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true }, 'angel@example.com': ['angel', 'family'] } },
     });
     await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
     return { baseUrl: `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`, store };

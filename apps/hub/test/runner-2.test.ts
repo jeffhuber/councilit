@@ -124,7 +124,7 @@ describe('Milestone 5a Runner 2.0: Ephemeral Per-Turn Tokens & Capability Handsh
       store, publicBaseUrl: 'http://127.0.0.1:0', ownerAdminKey: 'owner-secret', runnerSecret: 'runner-secret',
       googleAuth: {
         clientId: 'gid', clientSecret: 'gsec', sessionSecret: 'test-session-secret',
-        userWorkspaces: { 'owner@example.com': ['personal', 'family'], 'angel@example.com': ['angel'] },
+        userWorkspaces: { 'owner@example.com': { workspaces: ['personal', 'family'], isAdmin: true }, 'angel@example.com': ['angel'] },
         fetchImpl: async (url) => new Response(JSON.stringify(
           String(url).includes('oauth2.googleapis.com/token')
             ? { access_token: 'gtok' }

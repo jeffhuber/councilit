@@ -35,7 +35,7 @@ describe('Decision ROI analytics & outcome retro endpoint', () => {
   beforeAll(async () => {
     hub = createHubApp({
       ownerAdminKey: 'owner-secret', publicBaseUrl: 'http://localhost',
-      googleAuth: { clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch, userWorkspaces: { 'jeff@example.com': ['personal'], 'angel@example.com': ['angel'] } },
+      googleAuth: { clientId: 'cid', clientSecret: 'csec', fetchImpl: mockFetch, userWorkspaces: { 'jeff@example.com': { workspaces: ['personal'], isAdmin: true }, 'angel@example.com': ['angel'] } },
     });
     await new Promise<void>((resolve) => hub.server.listen(0, '127.0.0.1', resolve));
     baseUrl = `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`;

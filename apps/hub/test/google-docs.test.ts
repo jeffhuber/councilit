@@ -61,7 +61,7 @@ describe('Milestone 5b Google Docs Export & Strict requiredRevisionId Safety', (
     };
     const masterSecret = 'gdocs-test-master-secret-32bytes-ok', memStore = new MemoryCouncilStore();
     memStore.setWorkspaceGoogleAccount('triatomic', 'owner@triatomic.ai');
-    hub = createHubApp({ store: memStore, publicBaseUrl: 'http://127.0.0.1:0', masterSecret, googleAuth: { clientId: 'cid', clientSecret: 'csec', userWorkspaces: { 'owner@gmail.com': ['personal', 'triatomic'] } }, googleDocsFetchImpl: mockFetch });
+    hub = createHubApp({ store: memStore, publicBaseUrl: 'http://127.0.0.1:0', masterSecret, googleAuth: { clientId: 'cid', clientSecret: 'csec', userWorkspaces: { 'owner@gmail.com': { workspaces: ['personal', 'triatomic'], isAdmin: true } } }, googleDocsFetchImpl: mockFetch });
     await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
     const baseUrl = `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`, hdr = { Authorization: `Bearer ${deriveHkdfKey(masterSecret, 'councilit:owner-bootstrap:v1', 'base64url')}`, 'Content-Type': 'application/json' };
     const badStart = await fetch(`${baseUrl}/auth/google/docs/start?workspace=triatomic`, { headers: hdr, redirect: 'manual' });

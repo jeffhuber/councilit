@@ -39,7 +39,7 @@ export function isCookieSessionAuth(method: WarRoomUser['authMethod']): boolean 
 
 export type UserWorkspaceGrantInput =
   | WorkspaceId[]
-  | { workspaces: WorkspaceId[]; finalizeWorkspaces?: WorkspaceId[] };
+  | { workspaces: WorkspaceId[]; finalizeWorkspaces?: WorkspaceId[]; isAdmin?: boolean };
 
 export interface GoogleAuthOptions {
   clientId?: string;

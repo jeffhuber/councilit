@@ -31,7 +31,7 @@ describe('M11.2b — Revocable Beta Invites & Auto-Provisioned Isolated Workspac
       ownerAdminKey: 'owner-secret-inv', publicBaseUrl: 'http://127.0.0.1:0',
       googleAuth: {
         clientId: 'cid', clientSecret: 'csec', sessionSecret: 'inv-sess-sec', fetchImpl: mockFetch, signupMode: 'invite_only',
-        userWorkspaces: { 'owner@example.com': ['personal'] },
+        userWorkspaces: { 'owner@example.com': { workspaces: ['personal'], isAdmin: true } },
       },
       magicAuth: { magicLinkSender: async (p) => { sentMagic.push({ to: p.to, token: p.token }); } },
     });

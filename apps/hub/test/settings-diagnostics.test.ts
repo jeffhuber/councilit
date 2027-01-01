@@ -36,7 +36,7 @@ describe('Milestone 5a Settings API: Workspace Model Overrides & Provider Smoke 
       publicBaseUrl: 'http://127.0.0.1:0',
       masterSecret: 'settings-test-master-secret-32bytes',
       cloudProviders: { anthropicApiKey: 'ant-key-123456', openaiApiKey: 'sk-secret-openai-999999', geminiApiKey: 'gem-key-123456', fetchImpl: mockFetch },
-      googleAuth: { clientId: 'gid', clientSecret: 'gsec', userWorkspaces: { 'owner@example.com': ['personal', 'family'], 'angel@example.com': ['angel'] }, fetchImpl: mockFetch },
+      googleAuth: { clientId: 'gid', clientSecret: 'gsec', userWorkspaces: { 'owner@example.com': { workspaces: ['personal', 'family'], isAdmin: true }, 'angel@example.com': ['angel'] }, fetchImpl: mockFetch },
     });
     await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
     const baseUrl = `http://127.0.0.1:${(hub.server.address() as AddressInfo).port}`;

@@ -65,7 +65,7 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
         clientId: 'cid',
         clientSecret: 'csec',
         sessionSecret: legacySess,
-        userWorkspaces: { 'owner@example.com': ['personal', 'family', 'triatomic'] },
+        userWorkspaces: { 'owner@example.com': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true } },
       },
     });
     await new Promise<void>((resolve) => hub.server.listen(0, '127.0.0.1', () => resolve()));
@@ -127,7 +127,7 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
         clientId: 'cid',
         clientSecret: 'csec',
         sessionCookieDomain: '.councilit.ai',
-        userWorkspaces: { 'owner@example.com': ['personal', 'family', 'triatomic'] },
+        userWorkspaces: { 'owner@example.com': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true } },
         fetchImpl: mockFetch,
       },
     });
@@ -260,7 +260,7 @@ describe('Milestone 5a: COUNCIL_MASTER_SECRET (HKDF-SHA256) & Session-Backed MCP
       publicBaseUrl: 'https://mcp.councilit.ai',
       googleAuth: {
         sessionSecret: hostOnlySecret,
-        userWorkspaces: { 'owner@example.com': ['personal'] },
+        userWorkspaces: { 'owner@example.com': { workspaces: ['personal'], isAdmin: true } },
       },
     });
     await new Promise<void>((resolve) => hostOnlyHub.server.listen(0, '127.0.0.1', () => resolve()));

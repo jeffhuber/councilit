@@ -56,7 +56,7 @@ describe('Milestone 6: First-Run Owner Bootstrap & Email Magic Link Login', () =
     const prodNoSecret = await startHub({ publicBaseUrl: 'https://hub.example.com', ownerAdminKey: 'dev-owner-key', googleAuth: { userWorkspaces: {} } });
     expect((await postJson(`${prodNoSecret.baseUrl}/api/bootstrap/claim`, { bootstrapSecret: 'dev-owner-key', email: 'attacker@example.com' })).status).toBe(403);
 
-    const seeded = await startHub({ masterSecret, publicBaseUrl: 'http://localhost', googleAuth: { userWorkspaces: { 'owner@councilit.ai': ['personal', 'family', 'triatomic'] } } });
+    const seeded = await startHub({ masterSecret, publicBaseUrl: 'http://localhost', googleAuth: { userWorkspaces: { 'owner@councilit.ai': { workspaces: ['personal', 'family', 'triatomic'], isAdmin: true } } } });
     expect(await (await fetch(`${seeded.baseUrl}/api/bootstrap/status`)).json()).toMatchObject({ needsBootstrap: false });
     expect((await postJson(`${seeded.baseUrl}/api/bootstrap/claim`, { bootstrapSecret: masterSecret, email: 'intruder@example.com' })).status).toBe(409);
   });
@@ -68,7 +68,7 @@ describe('Milestone 6: First-Run Owner Bootstrap & Email Magic Link Login', () =
     const sent: MagicLinkEmailPayload[] = [];
     const { hub, baseUrl } = await startHub({
       ownerAdminKey: 'owner-secret', publicBaseUrl: 'http://localhost',
-      googleAuth: { userWorkspaces: { 'alice@example.com': ['personal', 'family'], 'bob@example.com': ['family'] } },
+      googleAuth: { userWorkspaces: { 'alice@example.com': { workspaces: ['personal', 'family'], isAdmin: true }, 'bob@example.com': ['family'] } },
       magicAuth: { magicLinkSender: async (p) => { sent.push(p); }, maxPerEmailPerWindow: 3 },
     });
 
@@ -112,7 +112,7 @@ describe('Milestone 6: First-Run Owner Bootstrap & Email Magic Link Login', () =
     expect((await postJson(`${baseUrl}/auth/magic/request`, { email: 'alice@example.com' })).status).toBe(429);
 
     // Delivery failure still returns generic 200 (zero user enumeration)
-    const failing = await startHub({ ownerAdminKey: 'owner-secret', publicBaseUrl: 'http://localhost', googleAuth: { userWorkspaces: { 'alice@example.com': ['personal'] } }, magicAuth: { magicLinkSender: async () => { throw new Error('resend down'); } } });
+    const failing = await startHub({ ownerAdminKey: 'owner-secret', publicBaseUrl: 'http://localhost', googleAuth: { userWorkspaces: { 'alice@example.com': { workspaces: ['personal'], isAdmin: true } } }, magicAuth: { magicLinkSender: async () => { throw new Error('resend down'); } } });
     expect((await postJson(`${failing.baseUrl}/auth/magic/request`, { email: 'alice@example.com' })).status).toBe(200);
   });
 });
