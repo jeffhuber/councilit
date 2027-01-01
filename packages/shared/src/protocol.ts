@@ -129,6 +129,18 @@ export interface AssuranceSummary {
   relayedContributionCount: number;
 }
 
+export function isParticipantSeat(council: Council, seat: Council['seats'][number]): boolean {
+  if (seat.seatId === council.chairSeatId) return false;
+  // Exclude only retained former Chair seats that authored drafts or held chair-only leases and never held proposer/critic assignments.
+  const hadChairWork =
+    council.drafts.some((d) => d.chairSeatId === seat.seatId) ||
+    council.assignments.some((a) => a.seatId === seat.seatId && (a.phase === 'synthesizing' || a.phase === 'revising'));
+  const hadParticipantWork = council.assignments.some(
+    (a) => a.seatId === seat.seatId && (a.phase === 'round1_blind' || a.phase === 'critiquing'),
+  );
+  return !(hadChairWork && !hadParticipantWork);
+}
+
 export function getAssuranceSummary(council: Council): AssuranceSummary {
   const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
   const minRev = getMinValidBriefRevision(council);
@@ -180,7 +192,7 @@ export function getAssuranceSummary(council: Council): AssuranceSummary {
     const revCritAsgns = council.assignments.filter((a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision);
     const critDraftHash = revCritAsgns.at(-1)?.draftHash ?? null;
     if (!critDraftHash) return false;
-    const nonChairSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+    const nonChairSeats = council.seats.filter((s) => isParticipantSeat(council, s));
     if (nonChairSeats.length === 0) return false;
     const critContribs = council.contributions.filter(
       (c) =>
@@ -1633,7 +1645,7 @@ export function proposeDraft(council: Council, input: ProposeDraftInput, now?: D
     }
   }
 
-  const critics = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  const critics = council.seats.filter((s) => isParticipantSeat(council, s));
   // Thorough councils must complete mandatory Round-2 adversarial critique on Draft v1 before honoring needs_evidence/needs_preference.
   const mustOpenThoroughCritique =
     council.deliberationDepth === 'thorough' &&
@@ -1777,7 +1789,7 @@ export function steerCouncil(
       const eligible =
         originalR1SeatIds.size > 0
           ? originalR1SeatIds.has(seat.seatId)
-          : seat.seatId !== council.chairSeatId || council.seats.length === 1;
+          : isParticipantSeat(council, seat) || council.seats.length === 1;
       if (!eligible) continue;
       council.assignments.push({
         id: nextId('asgn'),
@@ -1908,7 +1920,7 @@ export function recoverChairAssignment(
       council.seats = council.seats.filter((s) => s.seatId !== oldChairId);
     } else {
       const oldSeat = council.seats.find((s) => s.seatId === oldChairId);
-      if (oldSeat) oldSeat.role = 'proposer';
+      if (oldSeat) oldSeat.role = 'chair';
     }
     council.seats.unshift({
       seatId: targetId,
@@ -2198,7 +2210,7 @@ export function openThoroughCritiqueRound(
   if (existingCritiques) {
     throw new ProtocolError('CRITIQUE_ALREADY_OPENED', `Critique round was already opened for draft ${latestDraft.draftHash}.`);
   }
-  const critics = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  const critics = council.seats.filter((s) => isParticipantSeat(council, s));
   if (critics.length === 0) {
     throw new ProtocolError('NO_CRITIC_SEATS', 'No non-chair critic seats are configured on this council.');
   }
@@ -2416,7 +2428,7 @@ export function evaluateGate(council: Council): {
     return { outcome: 'degraded', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
   }
   if (council.deliberationDepth === 'thorough' && latestDraft) {
-    const critics = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+    const critics = council.seats.filter((s) => isParticipantSeat(council, s));
     if (critics.length > 0) {
       const critiqueAssignments = council.assignments.filter(
         (a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision,
