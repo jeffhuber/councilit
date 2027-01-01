@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type {
-  AllowedAttachmentMime,
   DataClass,
   DecisionMemoryMatch,
   DeliberationDepth,
@@ -9,7 +8,7 @@ import type {
   WorkspaceId,
 } from '@councilit/shared';
 import { redactSensitiveData, scanSensitiveData } from '@councilit/shared/pii';
-import { AlertTriangle, ArrowRight, ChevronDown, ChevronUp, Cpu, FileCode2, FolderUp, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronUp, FileCode2, FolderUp, Globe, Link2, Mic, Paperclip, ShieldCheck, Sparkles, Square, X, Zap } from 'lucide-react';
 import {
   buildSeats,
   getHostedGatewayNote,
@@ -25,109 +24,22 @@ import {
   type SeatPreset,
   type StarterTemplate,
 } from './composerConfig';
+import {
+  deriveDecisionTitle,
+  inferMime,
+  inferVideoMime,
+  MAX_ATTACHMENTS_PER_COUNCIL,
+  MAX_COUNCIL_ATTACHMENTS_BYTES,
+  MAX_VIDEO_UPLOAD_BYTES,
+  prepareBrowserFile,
+  readFileAsBase64,
+  VISION_MIME_SET,
+  type PendingAttachment,
+} from './composerAttachments';
+import { ComposerMemoryPreview, ComposerOllamaPanel, ComposerPiiGuardBanner, type SensitiveMatch } from './ComposerSubPanels';
 
+export { deriveDecisionTitle };
 export type { CapabilitiesInfo, HostedProviderSource };
-
-const MAX_ATTACHMENTS_PER_COUNCIL = 200;
-const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
-const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
-const MAX_COUNCIL_ATTACHMENTS_BYTES = 250 * 1024 * 1024;
-const VIDEO_MIME_SET = new Set<string>(['video/mp4', 'video/webm', 'video/quicktime']);
-const VISION_MIME_SET = new Set<string>(['image/jpeg', 'image/png', 'image/webp']);
-const ALLOWED_MIME_SET = new Set<string>([
-  'image/jpeg', 'image/png', 'image/webp', 'application/pdf',
-  'text/html', 'text/plain', 'text/markdown', 'text/css', 'text/csv', 'text/tab-separated-values',
-  'text/xml', 'application/xml', 'text/yaml', 'application/x-yaml', 'application/rtf',
-  'application/json', 'image/svg+xml',
-]);
-
-interface PendingAttachment {
-  filename: string;
-  mimeType: AllowedAttachmentMime;
-  contentBase64: string;
-  sizeBytes: number;
-  previewUrl?: string;
-}
-
-function inferVideoMime(file: File): 'video/mp4' | 'video/webm' | 'video/quicktime' | null {
-  if (VIDEO_MIME_SET.has(file.type)) return file.type as 'video/mp4' | 'video/webm' | 'video/quicktime';
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  if (ext === 'mp4') return 'video/mp4';
-  if (ext === 'webm') return 'video/webm';
-  if (ext === 'mov') return 'video/quicktime';
-  return null;
-}
-
-function inferMime(file: File): AllowedAttachmentMime | null {
-  if (ALLOWED_MIME_SET.has(file.type)) return file.type as AllowedAttachmentMime;
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  const byExt: Record<string, AllowedAttachmentMime> = {
-    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', pdf: 'application/pdf',
-    html: 'text/html', htm: 'text/html', svg: 'image/svg+xml', md: 'text/markdown', markdown: 'text/markdown',
-    txt: 'text/plain', css: 'text/css', json: 'application/json', csv: 'text/csv', tsv: 'text/tab-separated-values',
-    xml: 'application/xml', yaml: 'text/yaml', yml: 'text/yaml', rtf: 'application/rtf',
-    ts: 'text/plain', tsx: 'text/plain', js: 'text/plain', jsx: 'text/plain', py: 'text/plain',
-    go: 'text/plain', rs: 'text/plain', sql: 'text/plain', sh: 'text/plain', toml: 'text/plain', log: 'text/plain',
-  };
-  return byExt[ext] ?? null;
-}
-
-function readFileAsBase64(file: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const s = typeof reader.result === 'string' ? reader.result : '';
-      const idx = s.indexOf(',');
-      resolve(idx >= 0 ? s.slice(idx + 1) : s);
-    };
-    reader.onerror = () => reject(new Error('Failed to read file'));
-    reader.readAsDataURL(file);
-  });
-}
-
-async function prepareBrowserFile(file: File): Promise<PendingAttachment> {
-  const mimeType = inferMime(file);
-  if (!mimeType) throw new Error(`Unsupported file type '${file.name}'. Use PDF, JPG, PNG, WebP, HTML, SVG, MD, CSS, JSON, or TXT.`);
-  let blob: Blob = file;
-  let finalMime: AllowedAttachmentMime = mimeType;
-  let finalName = file.name;
-  if (VISION_MIME_SET.has(mimeType) && file.size > 3_500_000) {
-    const rawB64 = await readFileAsBase64(file);
-    const img = new Image();
-    await new Promise<void>((res, rej) => {
-      img.onload = () => res();
-      img.onerror = () => rej(new Error('Invalid image'));
-      img.src = `data:${mimeType};base64,${rawB64}`;
-    });
-    const maxDim = 3200;
-    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(img.width * scale));
-    canvas.height = Math.max(1, Math.round(img.height * scale));
-    canvas.getContext('2d')?.drawImage(img, 0, 0, canvas.width, canvas.height);
-    const targetMime: AllowedAttachmentMime = mimeType === 'image/png' ? 'image/png' : 'image/jpeg';
-    const resized = await new Promise<Blob | null>((res) => canvas.toBlob(res, targetMime, 0.88));
-    if (resized && resized.size < file.size) {
-      blob = resized;
-      finalMime = targetMime;
-      if (targetMime === 'image/jpeg' && !/\.jpe?g$/i.test(finalName)) {
-        finalName = finalName.replace(/\.[^.]+$/, '.jpg');
-      }
-    }
-  }
-  if (blob.size > MAX_ATTACHMENT_BYTES) throw new Error(`'${finalName}' exceeds the 50 MB per-file limit.`);
-  const contentBase64 = await readFileAsBase64(blob);
-  const previewUrl = VISION_MIME_SET.has(finalMime) ? `data:${finalMime};base64,${contentBase64}` : undefined;
-  return { filename: finalName, mimeType: finalMime, contentBase64, sizeBytes: blob.size, previewUrl };
-}
-
-export function deriveDecisionTitle(problem: string): string {
-  const firstLine = problem.trim().split(/\r?\n/)[0]?.trim() ?? '';
-  const firstSentence = firstLine.split(/(?<=[.!?])\s+/)[0]?.trim() ?? firstLine;
-  const candidate = (firstSentence || firstLine).trim();
-  if (candidate.length < 3) return 'New Decision';
-  return candidate.length <= 72 ? candidate : `${candidate.slice(0, 69).trimEnd()}...`;
-}
 
 export interface UserQuotaSummary {
   maxCouncils: number;
@@ -221,7 +133,7 @@ export function NewCouncilComposer({
   const [runnerChairChoice, setRunnerChairChoice] = useState<RunnerChairChoice>('devin-council-bot');
   const [ollamaChairModel, setOllamaChairModel] = useState<string>('');
   const ollamaTouchedRef = useRef(false);
-  const [sensitiveMatches, setSensitiveMatches] = useState<Array<{ kind: string; label: string; preview: string; field: string }>>([]);
+  const [sensitiveMatches, setSensitiveMatches] = useState<SensitiveMatch[]>([]);
   const [serverAckHash, setServerAckHash] = useState<string | null>(null);
   const scanEpochRef = useRef(0);
   const invalidateScan = () => {
@@ -900,116 +812,45 @@ export function NewCouncilComposer({
         </div>
 
         {includeDecisionMemory && memoryMatches.length > 0 && attachments.length < MAX_ATTACHMENTS_PER_COUNCIL && (
-          <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 12 }}>
-            <div style={{ fontWeight: 600, color: 'var(--muted)', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-              Recalled Workspace Decisions (attached as read-only context)
-            </div>
-            {memoryMatches.map((m) => (
-              <div key={m.councilId} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  <strong>{m.title}</strong> · <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>{m.councilId}</code>
-                </span>
-                {m.retroRating && (
-                  <span className={`pill ${m.retroRating === 'held_up' ? 'pill-ok' : 'pill-warn'}`} style={{ fontSize: 10.5, flexShrink: 0 }}>
-                    {m.retroRating === 'held_up' ? 'Held Up' : m.retroRating === 'mixed' ? 'Mixed' : 'Reversed'}
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
+          <ComposerMemoryPreview matches={memoryMatches} />
         )}
 
         {preset === 'offline_ollama' && (
-          <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 600, color: 'var(--ink)' }}>
-                <Cpu size={13} style={{ color: 'var(--accent)' }} />
-                Local Ollama Panel
-              </span>
-              <span className={`pill ${isRunnerOnline ? 'pill-ok' : 'pill-warn'}`} style={{ fontSize: 11 }}>
-                {isRunnerOnline ? `Runner online · ${discoveredOllamaModels.length} local model${discoveredOllamaModels.length === 1 ? '' : 's'}` : 'Runner offline · enter local tags'}
-              </span>
-            </div>
-            {discoveredOllamaModels.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {discoveredOllamaModels.map((model) => {
-                  const checked = selectedDiscoveredOllama.includes(model);
-                  return (
-                    <label key={model} className={`pill ${checked ? 'pill-accent' : ''}`} style={{ cursor: 'pointer', fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        style={{ margin: 0 }}
-                        onChange={(e) => {
-                          ollamaTouchedRef.current = true;
-                          setSelectedDiscoveredOllama((prev) => e.target.checked ? (prev.includes(model) ? prev : [...prev, model]) : prev.filter((m) => m !== model));
-                        }}
-                      />
-                      {model}
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            <input
-              className="input"
-              type="text"
-              aria-label="Custom local Ollama models"
-              placeholder={discoveredOllamaModels.length > 0 ? 'Add extra local models (comma-separated, e.g. qwen2.5:14b, llama3.3:70b)' : 'Local Ollama models (comma-separated, e.g. qwen2.5:14b, llama3.3:70b)'}
-              value={customOllamaInput}
-              onChange={(e) => { ollamaTouchedRef.current = true; setCustomOllamaInput(e.target.value); }}
-              style={{ padding: '6px 10px', fontSize: 12.5, fontFamily: 'var(--font-mono)' }}
-            />
-            {customOllamaError && <div style={{ fontSize: 11.5, color: 'var(--danger)' }}>{customOllamaError}</div>}
-            {!customOllamaError && validOllamaModels.length > 0 && distinctOllamaFamilies.size < 2 && (
-              <div style={{ fontSize: 11.5, color: 'var(--warn)' }}>
-                Select 2+ distinct model families (e.g. qwen2.5 + llama3.3) for a clean pass; 1 family runs in degraded mode.
-              </div>
-            )}
-            <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
-              Chair: <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>{effectiveOfflineChairModel || 'none'}</code> · Web search disabled in 100% offline local mode
-            </div>
-          </div>
+          <ComposerOllamaPanel
+            isRunnerOnline={isRunnerOnline}
+            discoveredOllamaModels={discoveredOllamaModels}
+            selectedDiscoveredOllama={selectedDiscoveredOllama}
+            customOllamaInput={customOllamaInput}
+            customOllamaError={customOllamaError}
+            validOllamaModelsCount={validOllamaModels.length}
+            distinctOllamaFamiliesCount={distinctOllamaFamilies.size}
+            effectiveOfflineChairModel={effectiveOfflineChairModel}
+            onToggleModel={(model, checked) => {
+              ollamaTouchedRef.current = true;
+              setSelectedDiscoveredOllama((prev) =>
+                checked ? (prev.includes(model) ? prev : [...prev, model]) : prev.filter((m) => m !== model),
+              );
+            }}
+            onCustomInputChange={(value) => {
+              ollamaTouchedRef.current = true;
+              setCustomOllamaInput(value);
+            }}
+          />
         )}
 
-        {sensitiveMatches.length > 0 && (
-          <div role="alert" className="card-subtle" style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)', display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, fontSize: 13, color: 'var(--warn)' }}>
-              <AlertTriangle size={15} />
-              Pre-Flight Secret &amp; PII Guard paused submission ({sensitiveMatches.length} item{sensitiveMatches.length === 1 ? '' : 's'} detected)
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {sensitiveMatches.map((m, idx) => (
-                <span key={`${m.kind}-${m.field}-${idx}`} className="pill" style={{ background: 'var(--surface)', color: 'var(--ink)' }}>
-                  <strong>{m.label}</strong> ({m.field}): <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11 }}>{m.preview}</code>
-                </span>
-              ))}
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              {!(serverAckHash && sensitiveMatches.every((m) => m.field.startsWith('Attachment'))) && (
-                <button type="button" className="btn btn-primary btn-sm" disabled={submitting || preparingFiles > 0 || fetchingUrl} onClick={() => void handleRedactAndConvene()}>
-                  Redact &amp; Convene
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                disabled={submitting || preparingFiles > 0 || fetchingUrl}
-                onClick={() =>
-                  void submitCouncil(title, problem, constraintsText, {
-                    skipClientScan: true,
-                    acknowledgmentHash: serverAckHash,
-                  })
-                }
-              >
-                {serverAckHash ? 'Convene Anyway' : 'Run Server Scan & Continue'}
-              </button>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={invalidateScan}>
-                Dismiss
-              </button>
-            </div>
-          </div>
-        )}
+        <ComposerPiiGuardBanner
+          matches={sensitiveMatches}
+          serverAckHash={serverAckHash}
+          busy={submitting || preparingFiles > 0 || fetchingUrl}
+          onRedactAndConvene={() => void handleRedactAndConvene()}
+          onContinueAnyway={() =>
+            void submitCouncil(title, problem, constraintsText, {
+              skipClientScan: true,
+              acknowledgmentHash: serverAckHash,
+            })
+          }
+          onDismiss={invalidateScan}
+        />
 
         {showAdvanced && (
           <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
