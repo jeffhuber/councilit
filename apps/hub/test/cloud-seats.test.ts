@@ -100,7 +100,7 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     expect(updated.spentUsd).toBeGreaterThan(0);
     expect(updated.spentUsd).toBeLessThan(2);
 
-    // Aggregate conservative pre-call reservation: $0.16 cap admits 1 proposer (Anthropic ~$0.145 ceiling), blocking OpenAI+Gemini before fetch
+    // Aggregate conservative pre-call reservation: $0.04 cap admits 1 proposer (Anthropic ~$0.036 reserve), blocking OpenAI+Gemini before fetch
     let cappedCalls = 0;
     const cappedRunner = new HostedCloudSeatRunner(store, () => {}, {
       anthropicApiKey: 'test-a',
@@ -111,15 +111,15 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
         return mockFetch(input, init);
       },
     });
-    const tightCap = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT', budgetCapUsd: 0.16 });
+    const tightCap = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT', budgetCapUsd: 0.03 });
     await store.saveCouncil(tightCap);
     const tightOut = await cappedRunner.dispatchForCouncil(tightCap.id);
     expect(cappedCalls).toBe(1);
     expect(tightOut.ranProposers).toBe(1);
     expect(tightOut.ranChair).toBe(false);
 
-    // $0.01 cap blocks all paid calls (even Gemini's ~$0.04 ceiling reserve) before any fetch
-    const capped = buildHostedCouncil({ id: 'CI-CLOUD-CAPPED', budgetCapUsd: 0.01 });
+    // $0.002 cap blocks all paid calls before any fetch
+    const capped = buildHostedCouncil({ id: 'CI-CLOUD-CAPPED', budgetCapUsd: 0.002 });
     await store.saveCouncil(capped);
     const capOut = await runner.dispatchForCouncil(capped.id);
     expect(capOut.ranProposers).toBe(0);
@@ -277,7 +277,7 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     await Promise.all([r1.dispatchForCouncil(replicaCouncil.id), r2.dispatchForCouncil(replicaCouncil.id)]);
     expect(replicaCalls).toBe(1);
 
-    // 5. Cross-replica persisted budget reservation: two replicas with tight $0.16 cap cannot both dispatch different seats
+    // 5. Cross-replica persisted budget reservation: two replicas with tight $0.04 cap cannot both dispatch different seats
     let budgetReplicaCalls = 0;
     const budgetReplicaFetch: typeof fetch = async () => {
       budgetReplicaCalls += 1;
@@ -287,7 +287,7 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
         { status: 200 },
       );
     };
-    const tightReplicaCouncil = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT-REPLICAS', budgetCapUsd: 0.16 });
+    const tightReplicaCouncil = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT-REPLICAS', budgetCapUsd: 0.03 });
     await store.saveCouncil(tightReplicaCouncil);
     const br1 = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', geminiApiKey: 'g', fetchImpl: budgetReplicaFetch });
     const br2 = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', geminiApiKey: 'g', fetchImpl: budgetReplicaFetch });

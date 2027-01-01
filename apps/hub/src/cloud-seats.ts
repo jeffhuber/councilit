@@ -9,6 +9,7 @@ import {
   XAI_CEILING_FLOOR,
   assertWithinBudget,
   buildEvidenceManifest,
+  estimateTokenCostUsd,
   getCouncilSpentUsd,
   getVisibleViewForSeat,
   isAssignmentCurrentlyActive,
@@ -35,7 +36,7 @@ import {
 
 export { resolveModelRate };
 import { getPdfPageCount, isVisionImageMime, type StoredAttachmentFile } from './attachments.js';
-import { buildVisionContactSheet } from './image-normalize.js';
+import { buildVisionContactSheet, fitVisionImageMaxDim } from './image-normalize.js';
 import { callAnthropicProvider } from './providers/anthropic.js';
 import { callGatewayProvider } from './providers/gateway.js';
 import { callGeminiProvider } from './providers/gemini.js';
@@ -90,12 +91,14 @@ const HOSTED_MAX_CRITIQUE_ROUNDS = 2; // Round-3 Cliff convergence guard
 const MAX_CONTACT_SHEETS = 4;
 const MAX_TOTAL_TEXT_EVIDENCE_CHARS = 1_200_000;
 const VISION_IMAGE_TOKEN_ESTIMATE = 4096;
+const ANTHROPIC_MANY_IMAGE_THRESHOLD = 20;
+const ANTHROPIC_MANY_IMAGE_MAX_DIM_PX = 1960;
 const PROVIDER_MAX_DIRECT_IMAGES: Record<string, number> = { anthropic: 100, openai: 50, google: 100, xai: 20 };
 const PROVIDER_MAX_MEDIA_BYTES: Record<string, number> = {
   anthropic: 22 * 1024 * 1024, // <= 30 MB after base64 expansion (< 32 MB API request cap)
   openai: 22 * 1024 * 1024,
   google: 14 * 1024 * 1024, // <= 19 MB after base64 expansion (< 20 MB inlineData cap)
-  xai: 18 * 1024 * 1024,
+  xai: 14 * 1024 * 1024, // <= 18.7 MB after base64 expansion (< 20 MB JSON payload cap)
 };
 const PROVIDER_MAX_PDF_PAGES: Record<string, number> = { anthropic: 100, openai: 100, google: 1000, xai: 100 };
 
@@ -190,7 +193,7 @@ function recordSeatEvidenceDelivery(council: Council, seatId: string, next: Seat
 function classifyProviderLimitation(errMsg: string): SeatLimitationCode | null {
   if (!/HTTP 4(00|13|15|22)\b/i.test(errMsg)) return null;
   if (/too many pages|page limit|maximum.*pages/i.test(errMsg)) return 'PROVIDER_PAGE_LIMIT';
-  if (/payload too large|request entity too large|HTTP 413\b|exceeds.*size|too large/i.test(errMsg)) return 'PROVIDER_SIZE_LIMIT';
+  if (/payload too large|request entity too large|HTTP 413\b|exceeds.*size|image dimensions|max allowed size|too large/i.test(errMsg)) return 'PROVIDER_SIZE_LIMIT';
   if (/context_length_exceeded|maximum context length|too many tokens|prompt is too long/i.test(errMsg)) return 'CONTEXT_OVERFLOW';
   if (/unsupported.*(media|mime|file|image|document|type)|HTTP 415\b/i.test(errMsg)) return 'UNSUPPORTED_MEDIA';
   return null;
@@ -203,7 +206,7 @@ function appendSeatLimitation(council: Council, limitation: SeatLimitation): voi
   council.seatLimitations = { ...(council.seatLimitations ?? {}), [limitation.seatId]: [...existing.slice(-7), limitation] };
 }
 
-function estimateMaxCallCostUsd(
+export function estimateMaxCallCostUsd(
   vendor: string,
   modelId: string,
   systemPrompt: string,
@@ -222,17 +225,32 @@ function estimateMaxCallCostUsd(
       : normVendor === 'xai'
         ? XAI_CEILING_FLOOR
         : UNKNOWN_MODEL_CEILING_RATE;
-  const inUsd = rate.known ? Math.max(rate.inUsd, floor.inUsd) : UNKNOWN_MODEL_CEILING_RATE.inUsd;
-  const outUsd = rate.known ? Math.max(rate.outUsd, floor.outUsd) : UNKNOWN_MODEL_CEILING_RATE.outUsd;
+  // Strict worst-case token upper bound: UTF-8 byte count (covers multilingual/CJK/emoji),
+  // 4096 tokens/image, full worst-case PDF pages, and web-search result context tokens.
+  const searchInputTokens = useWebSearch ? (thorough ? 64_000 : 24_000) : 0;
   const worstCaseInputTokens =
-    systemPrompt.length +
-    userPrompt.length +
+    Buffer.byteLength(systemPrompt, 'utf8') +
+    Buffer.byteLength(userPrompt, 'utf8') +
     imageCount * VISION_IMAGE_TOKEN_ESTIMATE +
     estimateDocumentsTokens(documents) +
+    searchInputTokens +
     512;
-  const worstCaseOutputTokens = maxOutputTokens + (thorough && normVendor === 'google' ? 4096 : 0);
+  const extraReasoningOutTokens =
+    normVendor === 'google' && thorough
+      ? 4096
+      : normVendor === 'xai'
+        ? thorough
+          ? 16_384
+          : 8_192
+        : 0;
+  const worstCaseOutputTokens = maxOutputTokens + extraReasoningOutTokens;
   const searchBuffer = useWebSearch ? (thorough ? WEB_SEARCH_FEES_USD.openaiPerCall * 8 : WEB_SEARCH_FEES_USD.costBufferUsd) : 0;
-  return (worstCaseInputTokens * inUsd + worstCaseOutputTokens * outUsd) / 1_000_000 + searchBuffer;
+  // Known catalog models use exact (long-context-aware) pricing without 5x-16x artificial floor inflation;
+  // unknown custom models stay fail-closed at vendor/global ceiling floors.
+  const tokenCostUsd = rate.known
+    ? estimateTokenCostUsd(modelId, worstCaseInputTokens, worstCaseOutputTokens)
+    : (worstCaseInputTokens * Math.max(rate.inUsd, floor.inUsd) + worstCaseOutputTokens * Math.max(rate.outUsd, floor.outUsd)) / 1_000_000;
+  return tokenCostUsd + searchBuffer;
 }
 
 const PROPOSER_ANTHROPIC_TOOL = {
@@ -947,6 +965,35 @@ export class HostedCloudSeatRunner {
         }
       }
     }
+    // Anthropic enforces a strict 2000px per-image max edge when images + PDF pages exceed 20.
+    // Fit oversized images on the fly for Anthropic only; omit if fitting fails or exceeds byte budget so the seat does not fail HTTP 400.
+    if (normVendor === 'anthropic' && images.length + totalInlinePdfPages > ANTHROPIC_MANY_IMAGE_THRESHOLD) {
+      const fittedImages: VisionImagePart[] = [];
+      for (const img of images) {
+        if (img.id.startsWith('sheet_')) {
+          fittedImages.push(img);
+          continue;
+        }
+        const srcFile = byId.get(img.id);
+        if (!srcFile) {
+          fittedImages.push(img);
+          continue;
+        }
+        const fitted = await fitVisionImageMaxDim(srcFile.dataBytes, img.mimeType, ANTHROPIC_MANY_IMAGE_MAX_DIM_PX);
+        const byteDelta = fitted.buffer.length - srcFile.dataBytes.length;
+        if (!fitted.fitsWithinMaxDim || totalMediaBytes + byteDelta > maxMediaBytes) {
+          totalMediaBytes = Math.max(0, totalMediaBytes - srcFile.dataBytes.length);
+          delivery.deliveredDirectly = delivery.deliveredDirectly.filter((id) => id !== img.id);
+          delivery.omitted.push(img.id);
+          delivery.omittedByBudget!.push(img.id);
+          continue;
+        }
+        totalMediaBytes += byteDelta;
+        fittedImages.push(fitted.resized ? { ...img, mimeType: fitted.mimeType, base64: fitted.buffer.toString('base64') } : img);
+      }
+      images.length = 0;
+      images.push(...fittedImages);
+    }
     return { images, documents, textEvidence, manifest, delivery };
   }
 
@@ -1076,7 +1123,7 @@ export class HostedCloudSeatRunner {
     reserveCostUsd: number,
     validateFresh: (fresh: Council) => boolean,
     allowPaidOverride = false,
-  ): Promise<{ claimed: boolean; error?: string }> {
+  ): Promise<{ claimed: boolean; error?: string; permanentBudgetBlock?: boolean }> {
     const snap = await this.store.getCouncil(councilId);
     if (!snap) return { claimed: false };
     const mapKey = `${councilId}:${claimKey}`;
@@ -1098,9 +1145,9 @@ export class HostedCloudSeatRunner {
       };
     }
     this.activeSpendReservations.set(mapKey, reservationId);
-    let res: { claimed: boolean; error?: string } | null = null;
+    let res: { claimed: boolean; error?: string; permanentBudgetBlock?: boolean } | null = null;
     try {
-      res = await this.mutateCas<{ claimed: boolean; error?: string }>(
+      res = await this.mutateCas<{ claimed: boolean; error?: string; permanentBudgetBlock?: boolean }>(
       councilId,
       'council.hosted_claim',
       seatId,
@@ -1121,7 +1168,11 @@ export class HostedCloudSeatRunner {
         } catch (err) {
           return {
             persist: false,
-            value: { claimed: false, error: err instanceof Error ? err.message : String(err) },
+            value: {
+              claimed: false,
+              error: err instanceof Error ? err.message : String(err),
+              permanentBudgetBlock: outstandingReservedUsd === 0,
+            },
           };
         }
         fresh.handoffTrace.push({
@@ -1316,6 +1367,9 @@ export class HostedCloudSeatRunner {
             'council.hosted_seat_error',
             `Hosted seat skipped: ${claim.error}`,
           );
+          if (claim.permanentBudgetBlock) {
+            failedProposerAssignmentIds.push(item.assignment.id);
+          }
         }
       }
 
