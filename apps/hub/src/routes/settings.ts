@@ -2,6 +2,7 @@ import type { Express, Request, Response } from 'express';
 import { MODEL_CATALOG, resolveValidModelIdForVendor, WorkspaceIdSchema, type ModelVendor, type WorkspaceId } from '@councilit/shared';
 import type { HubAuthService, WarRoomUser } from '../auth.js';
 import type { HostedCloudSeatRunner } from '../cloud-seats.js';
+import { HUB_VERSION, MCP_TOOL_CATALOG_VERSION } from '../mcp.js';
 import type { CouncilStore } from '../store.js';
 import type { RunnerBroker } from '../wakes.js';
 
@@ -29,6 +30,43 @@ function validateOptionalVendorModel(raw: unknown, vendor: ModelVendor): { ok: t
     return { ok: false, error: `Unknown or non-${vendor} model '${trimmed}'` };
   }
   return { ok: true, value: resolved };
+}
+
+function normalizeSemver(version: string | null | undefined): string | null {
+  if (typeof version !== 'string') return null;
+  const cleaned = version.trim().replace(/^v/i, '').trim();
+  return cleaned || null;
+}
+
+export function hasRunnerVersionDrift(hubVersion: string, runnerVersion: string | null | undefined): boolean {
+  const hub = normalizeSemver(hubVersion);
+  const runner = normalizeSemver(runnerVersion);
+  return Boolean(hub && runner && hub !== runner);
+}
+
+function resolveMcpEndpointUrl(auth: HubAuthService, req: Request): string {
+  const warRoomBase = auth.getWarRoomBaseUrl?.() ?? '';
+  const rawEnvBase = process.env.PUBLIC_BASE_URL?.trim();
+  if (rawEnvBase) {
+    try {
+      const envUrl = new URL(rawEnvBase);
+      if (envUrl.protocol === 'http:' || envUrl.protocol === 'https:') {
+        if (!warRoomBase) return `${envUrl.origin}/mcp`;
+        const warRoomUrl = new URL(warRoomBase);
+        const envHost = envUrl.hostname.toLowerCase();
+        const warRoomHost = warRoomUrl.hostname.toLowerCase();
+        const exactOrigin = envUrl.origin.toLowerCase() === warRoomUrl.origin.toLowerCase();
+        const mcpSubdomain =
+          envUrl.protocol === 'https:' &&
+          warRoomUrl.protocol === 'https:' &&
+          envHost === `mcp.${warRoomHost}` &&
+          envUrl.port === warRoomUrl.port;
+        if (exactOrigin || mcpSubdomain) return `${envUrl.origin}/mcp`;
+      }
+    } catch { /* fallback below */ }
+  }
+  const validatedOrigin = (auth.getRequestOrigin?.(req) || warRoomBase || 'http://localhost:8787').replace(/\/+$/, '');
+  return `${validatedOrigin}/mcp`;
 }
 
 export function mountSettingsRoutes(app: Express, deps: SettingsRouteDeps): void {
@@ -79,6 +117,12 @@ export function mountSettingsRoutes(app: Express, deps: SettingsRouteDeps): void
         googleSignInEnabled: auth.isGoogleSignInEnabled(),
         masterSecretConfigured,
         schemaVersion,
+      },
+      hubDiagnostics: {
+        hubVersion: HUB_VERSION,
+        mcpCatalogVersion: MCP_TOOL_CATALOG_VERSION,
+        mcpEndpointUrl: resolveMcpEndpointUrl(auth, req),
+        runnerVersionDrift: Boolean(runner.online && hasRunnerVersionDrift(HUB_VERSION, runner.version)),
       },
     });
   });
