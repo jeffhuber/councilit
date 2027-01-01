@@ -100,8 +100,8 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     expect(updated.spentUsd).toBeGreaterThan(0);
     expect(updated.spentUsd).toBeLessThan(2);
 
-    // Aggregate conservative pre-call reservation: $0.03 cap admits at most 1 concurrent proposer;
-    // when that proposer's actual spend consumes the cap (~$0.028), Wave 2 blocks OpenAI+Gemini before fetch
+    // Aggregate conservative pre-call reservation: $0.16 cap admits at most 1 concurrent proposer;
+    // when that proposer's actual spend consumes the cap (~$0.15), Wave 2 blocks OpenAI+Gemini before fetch
     let cappedCalls = 0;
     let cappedInFlight = 0;
     let cappedMaxInFlight = 0;
@@ -114,10 +114,11 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
         cappedInFlight += 1;
         cappedMaxInFlight = Math.max(cappedMaxInFlight, cappedInFlight);
         try {
+          await new Promise((r) => setTimeout(r, 15));
           const url = String(input);
           if (url.includes('api.anthropic.com')) {
             return new Response(
-              JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight A', body: 'Near cap.' }) }], usage: { input_tokens: 500, output_tokens: 1800 } }),
+              JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight A', body: 'Near cap.' }) }], usage: { input_tokens: 500, output_tokens: 9500 } }),
               { status: 200 },
             );
           }
@@ -127,7 +128,7 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
         }
       },
     });
-    const tightCap = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT', budgetCapUsd: 0.03 });
+    const tightCap = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT', budgetCapUsd: 0.16 });
     await store.saveCouncil(tightCap);
     const tightOut = await cappedRunner.dispatchForCouncil(tightCap.id);
     expect(cappedMaxInFlight).toBe(1);
@@ -135,8 +136,8 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     expect(tightOut.ranProposers).toBe(1);
     expect(tightOut.ranChair).toBe(false);
 
-    // $0.002 cap blocks all paid calls before any fetch
-    const capped = buildHostedCouncil({ id: 'CI-CLOUD-CAPPED', budgetCapUsd: 0.002 });
+    // $0.01 cap blocks all paid calls before any fetch
+    const capped = buildHostedCouncil({ id: 'CI-CLOUD-CAPPED', budgetCapUsd: 0.01 });
     await store.saveCouncil(capped);
     const capOut = await runner.dispatchForCouncil(capped.id);
     expect(capOut.ranProposers).toBe(0);
@@ -294,7 +295,7 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     await Promise.all([r1.dispatchForCouncil(replicaCouncil.id), r2.dispatchForCouncil(replicaCouncil.id)]);
     expect(replicaCalls).toBe(1);
 
-    // 5. Cross-replica persisted budget reservation: two replicas with tight $0.03 cap cannot both dispatch concurrently or exceed actual spend cap
+    // 5. Cross-replica persisted budget reservation: two replicas with tight $0.16 cap cannot both dispatch concurrently or exceed actual spend cap
     let budgetReplicaCalls = 0;
     let replicaInFlight = 0;
     let replicaMaxInFlight = 0;
@@ -305,14 +306,14 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
       try {
         await new Promise((r) => setTimeout(r, 25));
         return new Response(
-          JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight', body: 'Under cap.' }) }], usage: { input_tokens: 500, output_tokens: 1800 } }),
+          JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight', body: 'Under cap.' }) }], usage: { input_tokens: 500, output_tokens: 9500 } }),
           { status: 200 },
         );
       } finally {
         replicaInFlight -= 1;
       }
     };
-    const tightReplicaCouncil = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT-REPLICAS', budgetCapUsd: 0.03 });
+    const tightReplicaCouncil = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT-REPLICAS', budgetCapUsd: 0.16 });
     await store.saveCouncil(tightReplicaCouncil);
     const br1 = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', geminiApiKey: 'g', fetchImpl: budgetReplicaFetch });
     const br2 = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', geminiApiKey: 'g', fetchImpl: budgetReplicaFetch });

@@ -9,7 +9,6 @@ import {
   XAI_CEILING_FLOOR,
   assertWithinBudget,
   buildEvidenceManifest,
-  estimateTokenCostUsd,
   getCouncilSpentUsd,
   getVisibleViewForSeat,
   isAssignmentCurrentlyActive,
@@ -90,8 +89,7 @@ const DESIGN_CHAIR_MAX_OUTPUT_TOKENS = 7200;
 const HOSTED_MAX_CRITIQUE_ROUNDS = 2; // Round-3 Cliff convergence guard
 const MAX_CONTACT_SHEETS = 4;
 const MAX_TOTAL_TEXT_EVIDENCE_CHARS = 1_200_000;
-const VISION_IMAGE_TOKEN_ESTIMATE = 16_384; // Strict upper bound for up to 40 MP / 3200px high-detail vision tiles across all vendors
-const PDF_PAGE_TOKEN_ESTIMATE = 4096;
+const VISION_IMAGE_TOKEN_ESTIMATE = 4096;
 const ANTHROPIC_MANY_IMAGE_THRESHOLD = 20;
 const ANTHROPIC_MANY_IMAGE_MAX_DIM_PX = 1960;
 const PROVIDER_MAX_DIRECT_IMAGES: Record<string, number> = { anthropic: 100, openai: 50, google: 100, xai: 20 };
@@ -106,7 +104,7 @@ const PROVIDER_MAX_PDF_PAGES: Record<string, number> = { anthropic: 100, openai:
 function estimateDocumentsTokens(documents: NativeDocumentPart[] = []): number {
   return documents.reduce((sum, doc) => {
     const pages = Math.max(1, doc.pageCount ?? 1);
-    return sum + (doc.truncatedText ? Math.max(pages * 16_384, doc.extractedChars ?? 0) : pages * PDF_PAGE_TOKEN_ESTIMATE + (doc.extractedChars ?? 0));
+    return sum + (doc.truncatedText ? Math.max(pages * 16_384, doc.extractedChars ?? 0) : pages * VISION_IMAGE_TOKEN_ESTIMATE + (doc.extractedChars ?? 0));
   }, 0);
 }
 const WEB_GROUNDING_NOTE =
@@ -226,32 +224,17 @@ export function estimateMaxCallCostUsd(
       : normVendor === 'xai'
         ? XAI_CEILING_FLOOR
         : UNKNOWN_MODEL_CEILING_RATE;
-  // Strict worst-case token upper bound: UTF-8 byte count (covers multilingual/CJK/emoji),
-  // 4096 tokens/image, full worst-case PDF pages, and web-search result context tokens.
-  const searchInputTokens = useWebSearch ? (thorough ? 64_000 : 24_000) : 0;
+  const inUsd = rate.known ? Math.max(rate.inUsd, floor.inUsd) : UNKNOWN_MODEL_CEILING_RATE.inUsd;
+  const outUsd = rate.known ? Math.max(rate.outUsd, floor.outUsd) : UNKNOWN_MODEL_CEILING_RATE.outUsd;
   const worstCaseInputTokens =
-    Buffer.byteLength(systemPrompt, 'utf8') +
-    Buffer.byteLength(userPrompt, 'utf8') +
+    systemPrompt.length +
+    userPrompt.length +
     imageCount * VISION_IMAGE_TOKEN_ESTIMATE +
     estimateDocumentsTokens(documents) +
-    searchInputTokens +
     512;
-  const extraReasoningOutTokens =
-    normVendor === 'google' && thorough
-      ? 4096
-      : normVendor === 'xai'
-        ? thorough
-          ? 16_384
-          : 8_192
-        : 0;
-  const worstCaseOutputTokens = maxOutputTokens + extraReasoningOutTokens;
+  const worstCaseOutputTokens = maxOutputTokens + (thorough && normVendor === 'google' ? 4096 : 0);
   const searchBuffer = useWebSearch ? (thorough ? WEB_SEARCH_FEES_USD.openaiPerCall * 8 : WEB_SEARCH_FEES_USD.costBufferUsd) : 0;
-  // Known catalog models use exact (long-context-aware) pricing without 5x-16x artificial floor inflation;
-  // unknown custom models stay fail-closed at vendor/global ceiling floors.
-  const tokenCostUsd = rate.known
-    ? estimateTokenCostUsd(modelId, worstCaseInputTokens, worstCaseOutputTokens)
-    : (worstCaseInputTokens * Math.max(rate.inUsd, floor.inUsd) + worstCaseOutputTokens * Math.max(rate.outUsd, floor.outUsd)) / 1_000_000;
-  return tokenCostUsd + searchBuffer;
+  return (worstCaseInputTokens * inUsd + worstCaseOutputTokens * outUsd) / 1_000_000 + searchBuffer;
 }
 
 const PROPOSER_ANTHROPIC_TOOL = {
@@ -1139,6 +1122,7 @@ export class HostedCloudSeatRunner {
     if (!reserved.ok) {
       return {
         claimed: false,
+        transientReservationBlock: true,
         error:
           reserved.code === 'daily_cap'
             ? `Global Hub daily hosted spend cap ($${reserved.limitUsd.toFixed(2)}) reached.`
@@ -1332,7 +1316,7 @@ export class HostedCloudSeatRunner {
           delivery: SeatEvidenceDeliveryRecord;
           claimKey: string;
         }> = [];
-        const deferredForNextWave: typeof activeHosted = [];
+        const deferredForNextWave: Array<{ item: (typeof activeHosted)[number]; error: string }> = [];
         for (const item of pendingItems) {
           const view = getVisibleViewForSeat(structuredClone(snapshot), item.seat.seatId, 0);
           const att = await this.loadAttachmentsForSeat(snapshot, item.seat.seatId, item.seat.vendor, cachedFiles);
@@ -1369,7 +1353,7 @@ export class HostedCloudSeatRunner {
           if (claim.claimed) {
             eligible.push({ ...item, usr, images: att.images, documents: att.documents, delivery: att.delivery, claimKey });
           } else if (claim.transientReservationBlock && wave + 1 < activeHosted.length) {
-            deferredForNextWave.push(item);
+            deferredForNextWave.push({ item, error: claim.error ?? 'budget cap exceeded' });
           } else if (claim.error) {
             await this.recordTrace(
               councilId,
@@ -1386,9 +1370,9 @@ export class HostedCloudSeatRunner {
           for (const deferred of deferredForNextWave) {
             await this.recordTrace(
               councilId,
-              deferred.seat.seatId,
+              deferred.item.seat.seatId,
               'council.hosted_seat_error',
-              'Hosted seat skipped: budget cap exceeded while concurrent reservations remained active.',
+              `Hosted seat skipped: ${deferred.error}`,
             );
           }
           break;
@@ -1556,7 +1540,7 @@ export class HostedCloudSeatRunner {
           failedProposerAssignmentIds.push(eligible[i].assignment.id);
         }
       }
-      pendingItems = deferredForNextWave;
+      pendingItems = deferredForNextWave.map((d) => d.item);
       }
 
       if (failedProposerAssignmentIds.length > 0) {
