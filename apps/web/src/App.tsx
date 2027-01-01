@@ -1,7 +1,7 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react';
 import type { AnalyticsScope, AnalyticsWindow, Council, CouncilDeltaSummary, DecisionRoiSummary, HostedProviderSource, LeaderboardRow, ModelVendor, OutcomeRetroRating, ProblemCategory, Project, ProjectColor, SensitiveMatch, WorkspaceId } from '@councilit/shared';
 import { redactSensitiveData } from '@councilit/shared/pii';
-import { Archive, ArchiveRestore, Check, Copy, Download, ExternalLink, FileText, Link2, PanelLeftOpen, PanelRight, Pause, Play, Printer, Send } from 'lucide-react';
+import { Copy, Download, ExternalLink, FileText, Link2, Printer, Send } from 'lucide-react';
 import { BottomSheet } from './components/BottomSheet';
 import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSubTab } from './components/DecisionCanvas';
 import { InspectorDrawer } from './components/InspectorDrawer';
@@ -10,6 +10,7 @@ import { MobileBottomBar } from './components/MobileBottomBar';
 import { NewCouncilComposer, type CapabilitiesInfo, type UserQuotaSummary } from './components/NewCouncilComposer';
 import type { GoogleDocConflict } from './components/ShareExportModal';
 import { Sidebar } from './components/Sidebar';
+import { StudioTopbar, type StudioActiveView } from './components/StudioTopbar';
 
 const AdminAccessModal = React.lazy(() => import('./components/AdminAccessModal').then((m) => ({ default: m.AdminAccessModal })));
 const BootstrapWizard = React.lazy(() => import('./components/BootstrapWizard').then((m) => ({ default: m.BootstrapWizard })));
@@ -54,7 +55,7 @@ type StudioCapabilities = CapabilitiesInfo & {
   hostedProviderSources?: Record<ModelVendor, HostedProviderSource>;
 };
 
-type ActiveView = 'composer' | 'council' | 'analytics' | 'settings';
+type ActiveView = StudioActiveView;
 const viewFromPath = (p: string): ActiveView => (p === '/settings' ? 'settings' : p === '/analytics' ? 'analytics' : 'composer');
 
 interface SessionUser {
@@ -68,20 +69,6 @@ interface SessionUser {
 }
 
 const isCookieAuth = (m: SessionUser['authMethod']) => m === 'google' || m === 'magic_link' || m === 'bootstrap';
-
-const STATUS_BADGE: Record<Council['status'], { label: string; cls: string }> = {
-  briefed: { label: 'Briefed', cls: '' },
-  round1_blind: { label: 'Blind Round 1', cls: 'pill-accent' },
-  synthesizing: { label: 'Synthesizing', cls: 'pill-accent' },
-  critiquing: { label: 'Peer Critique', cls: 'pill-accent' },
-  revising: { label: 'Revising', cls: 'pill-accent' },
-  ready_to_accept: { label: 'Ready to Accept', cls: 'pill-ok' },
-  needs_evidence: { label: 'Needs Evidence', cls: 'pill-warn' },
-  needs_preference: { label: 'Needs Preference', cls: 'pill-warn' },
-  degraded: { label: 'Degraded', cls: 'pill-warn' },
-  accepted: { label: 'Accepted', cls: 'pill-ok' },
-  killed: { label: 'Closed', cls: '' },
-};
 
 export function App() {
   if (window.location.pathname.startsWith('/s/')) {
@@ -1104,8 +1091,6 @@ function StudioApp() {
     );
   }
 
-  const statusMeta = activeCouncil ? STATUS_BADGE[activeCouncil.status] : null;
-
   return (
     <div className="studio-shell">
       {!sidebarCollapsed && <div className="mobile-backdrop" onClick={() => setSidebarCollapsed(true)} />}
@@ -1174,175 +1159,39 @@ function StudioApp() {
       />
 
       <main className="studio-main">
-        <header className="studio-topbar no-print">
-          <div className="topbar-title-group" style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-            {sidebarCollapsed && (
-              <button type="button" className="btn btn-ghost btn-icon" title="Open sidebar" onClick={() => setSidebarCollapsed(false)}>
-                <PanelLeftOpen size={16} />
-              </button>
-            )}
-            <div style={{ minWidth: 0, flex: 1 }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                <span style={{ fontFamily: 'var(--font-serif)', fontSize: 18, fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {activeView === 'composer'
-                    ? 'New Council'
-                    : activeView === 'analytics'
-                      ? 'Model Leaderboard'
-                      : activeView === 'settings'
-                        ? (powerUserMode ? 'Settings & Diagnostics' : 'Settings')
-                        : activeCouncil?.title ?? 'Council It'}
-                </span>
-                {activeView === 'council' && statusMeta && (
-                  <span className={`pill ${statusMeta.cls}`}>{statusMeta.label}</span>
-                )}
-                {activeView === 'council' && activeCouncil?.archived && (
-                  <span className="pill">Archived</span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {activeView === 'council' && activeCouncil && (
-            <div className="topbar-actions" style={{ display: 'flex', alignItems: 'center', gap: 8, position: 'relative' }}>
-              <div style={{ position: 'relative' }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  aria-haspopup="menu"
-                  aria-expanded={exportOpen}
-                  onClick={() => setExportOpen((v) => !v)}
-                >
-                  <Download size={13} />
-                  Export
-                </button>
-                {exportOpen && (
-                  <div className="menu-popover" role="menu">
-                    {displayedDraft?.artifactHtml && (
-                      <button
-                        type="button"
-                        role="menuitem"
-                        className="nav-item"
-                        onClick={async () => {
-                          setExportOpen(false);
-                          try {
-                            const res = await fetch(`/api/councils/${activeCouncil.id}/export.html?draftVersion=${displayedDraft.version}`, {
-                              headers: ownerKey ? { Authorization: `Bearer ${ownerKey}` } : {},
-                              credentials: 'include',
-                            });
-                            if (!res.ok) { setNotice(`HTML export failed (${res.status}).`); return; }
-                            const blob = await res.blob();
-                            const url = URL.createObjectURL(blob);
-                            const a = document.createElement('a');
-                            a.href = url;
-                            a.download = `${activeCouncil.id.toLowerCase()}-draft-v${displayedDraft.version}.html`;
-                            document.body.appendChild(a);
-                            a.click();
-                            a.remove();
-                            URL.revokeObjectURL(url);
-                          } catch {
-                            setNotice('HTML export failed due to a network error.');
-                          }
-                        }}
-                      >
-                        <span className="nav-item-main"><FileText size={14} /> Interactive Prototype (.html)</span>
-                      </button>
-                    )}
-                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('pdf', 'executive')}>
-                      <span className="nav-item-main"><FileText size={14} /> Executive Brief (.pdf)</span>
-                    </button>
-                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('md', 'executive')}>
-                      <span className="nav-item-main"><FileText size={14} /> Executive Brief (.md)</span>
-                    </button>
-                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('pdf', 'dossier')}>
-                      <span className="nav-item-main"><Download size={14} /> Full Dossier (.pdf)</span>
-                    </button>
-                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleDownloadExport('md', 'dossier')}>
-                      <span className="nav-item-main"><Download size={14} /> Full Dossier (.md)</span>
-                    </button>
-                    <button type="button" role="menuitem" className="nav-item" onClick={() => void handleCopyBrief()}>
-                      <span className="nav-item-main"><Copy size={14} /> Copy Brief Markdown</span>
-                    </button>
-                    <button type="button" role="menuitem" className="nav-item" disabled={activeCouncil.dataClass === 'confidential'} title={activeCouncil.dataClass === 'confidential' ? 'Share links are disabled for Confidential councils' : undefined} onClick={() => { setExportOpen(false); setShareModal({ mode: 'share', councilId: activeCouncil.id }); }}>
-                      <span className="nav-item-main"><Link2 size={14} /> Share Read-Only Link...</span>
-                    </button>
-                    <button type="button" role="menuitem" className="nav-item" disabled={gdocBusy} onClick={() => void handleExportGoogleDoc()}>
-                      <span className="nav-item-main"><FileText size={14} /> {gdocBusy ? 'Exporting Google Doc...' : activeCouncil.googleDoc ? 'Update Google Doc' : 'Export to Google Docs'}</span>
-                    </button>
-                    {safeHttpsUrl(activeCouncil.googleDoc?.url) && (
-                      <a href={safeHttpsUrl(activeCouncil.googleDoc?.url)!} target="_blank" rel="noopener noreferrer" role="menuitem" className="nav-item" style={{ textDecoration: 'none' }} onClick={() => setExportOpen(false)}><span className="nav-item-main"><ExternalLink size={14} /> Open Linked Google Doc</span></a>
-                    )}
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="nav-item"
-                      onClick={() => {
-                        setExportOpen(false);
-                        setSubTab('canvas');
-                        window.setTimeout(() => window.print(), 60);
-                      }}
-                    >
-                      <span className="nav-item-main"><Printer size={14} /> Print Brief</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={Boolean(archivingIds[activeCouncil.id])}
-                onClick={() => void handleToggleArchive(activeCouncil.id, !activeCouncil.archived)}
-              >
-                {activeCouncil.archived ? <ArchiveRestore size={13} /> : <Archive size={13} />}
-                {activeCouncil.archived ? 'Unarchive' : 'Archive'}
-              </button>
-
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={async () => {
-                  await fetch(`/api/councils/${activeCouncil.id}/pause`, { method: 'POST', headers: authHeaders, credentials: 'include' });
-                  await loadData();
-                }}
-              >
-                {activeCouncil.paused ? <Play size={13} /> : <Pause size={13} />}
-                {activeCouncil.paused ? 'Resume' : 'Pause'}
-              </button>
-
-              <button
-                type="button"
-                className={`btn btn-sm ${activeCouncil.status === 'accepted' ? 'btn-accepted' : canAcceptActiveDraft ? 'btn-primary' : ''}`}
-                disabled={!canAcceptActiveDraft}
-                title={
-                  !canFinalizeActiveCouncil && activeCouncil.status !== 'accepted'
-                    ? 'Only workspace admins or members with finalize permission can accept drafts'
-                    : displayedDraft && !viewingLatestDraft
-                      ? `Switch to latest draft v${latestDraft?.version} to accept`
-                      : undefined
-                }
-                onClick={() => void handleAccept()}
-              >
-                <Check size={13} />
-                {activeCouncil.status === 'accepted'
-                  ? 'Accepted'
-                  : displayedDraft
-                    ? viewingLatestDraft
-                      ? `Accept v${displayedDraft.version}`
-                      : `Viewing v${displayedDraft.version}`
-                    : 'Pending'}
-              </button>
-
-              <button
-                type="button"
-                className={`btn btn-icon ${inspectorOpen ? 'btn-primary' : 'btn-ghost'}`}
-                title="Toggle Inspector"
-                onClick={() => setInspectorOpen((v) => !v)}
-              >
-                <PanelRight size={16} />
-              </button>
-            </div>
-          )}
-        </header>
+        <StudioTopbar
+          activeView={activeView}
+          activeCouncil={activeCouncil}
+          displayedDraft={displayedDraft}
+          latestDraft={latestDraft}
+          viewingLatestDraft={viewingLatestDraft}
+          canFinalizeActiveCouncil={canFinalizeActiveCouncil}
+          canAcceptActiveDraft={canAcceptActiveDraft}
+          sidebarCollapsed={sidebarCollapsed}
+          onOpenSidebar={() => setSidebarCollapsed(false)}
+          powerUserMode={powerUserMode}
+          exportOpen={exportOpen}
+          onToggleExport={() => setExportOpen((v) => !v)}
+          onCloseExport={() => setExportOpen(false)}
+          ownerKey={ownerKey}
+          onNotice={setNotice}
+          gdocBusy={gdocBusy}
+          archiving={Boolean(activeCouncil && archivingIds[activeCouncil.id])}
+          inspectorOpen={inspectorOpen}
+          onToggleInspector={() => setInspectorOpen((v) => !v)}
+          onDownloadExport={handleDownloadExport}
+          onCopyBrief={handleCopyBrief}
+          onOpenShare={() => { if (activeCouncil) setShareModal({ mode: 'share', councilId: activeCouncil.id }); }}
+          onExportGoogleDoc={() => handleExportGoogleDoc()}
+          onPrintBrief={() => { setSubTab('canvas'); window.setTimeout(() => window.print(), 60); }}
+          onToggleArchive={handleToggleArchive}
+          onTogglePause={async () => {
+            if (!activeCouncil) return;
+            await fetch(`/api/councils/${activeCouncil.id}/pause`, { method: 'POST', headers: authHeaders, credentials: 'include' });
+            await loadData();
+          }}
+          onAccept={handleAccept}
+        />
 
         {notice && (
           <div
