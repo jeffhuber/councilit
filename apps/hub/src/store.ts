@@ -181,6 +181,7 @@ export interface UserAccessOpts {
   actorAllowedWorkspaces?: WorkspaceId[];
   envFallbackWorkspaces?: WorkspaceId[];
   envFallbackFinalizeWorkspaces?: WorkspaceId[];
+  envFallbackIsAdmin?: boolean;
 }
 export interface UserAccessRecord {
   email: string;
@@ -715,7 +716,7 @@ export class MemoryCouncilStore implements CouncilStore {
     const email = record.email.trim().toLowerCase();
     const existing = this.userAccess.get(email);
     const prevWs = existing ? existing.allowedWorkspaces : (opts?.envFallbackWorkspaces ?? []);
-    const prevAdmin = existing ? existing.isAdmin : prevWs.includes('personal');
+    const prevAdmin = existing ? existing.isAdmin : Boolean(opts?.envFallbackIsAdmin);
     const prevFinalize = existing
       ? normalizeFinalizeSubset(existing.finalizeWorkspaces, prevWs)
       : normalizeFinalizeSubset(opts?.envFallbackFinalizeWorkspaces, prevWs);
@@ -1715,7 +1716,7 @@ export class PostgresCouncilStore implements CouncilStore {
       await c.query('SELECT pg_advisory_xact_lock(hashtext($1))', [norm]);
       const cur = await c.query('SELECT allowed_workspaces, finalize_workspaces, is_admin FROM user_workspace_access WHERE email = $1 FOR UPDATE', [norm]);
       const prevWs: WorkspaceId[] = cur.rowCount ? ((cur.rows[0].allowed_workspaces as WorkspaceId[]) ?? []) : (opts?.envFallbackWorkspaces ?? []);
-      const prevAdmin = cur.rowCount ? Boolean(cur.rows[0].is_admin) : prevWs.includes('personal');
+      const prevAdmin = cur.rowCount ? Boolean(cur.rows[0].is_admin) : Boolean(opts?.envFallbackIsAdmin);
       const prevFinalize = cur.rowCount
         ? normalizeFinalizeSubset((cur.rows[0].finalize_workspaces as WorkspaceId[]) ?? [], prevWs)
         : normalizeFinalizeSubset(opts?.envFallbackFinalizeWorkspaces, prevWs);

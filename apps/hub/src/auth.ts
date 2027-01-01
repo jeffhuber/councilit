@@ -105,31 +105,40 @@ function parseCookies(cookieHeader?: string): Record<string, string> {
 interface EnvUserWorkspaceGrant {
   workspaces: WorkspaceId[];
   finalizeWorkspaces: WorkspaceId[];
+  isAdmin: boolean;
 }
 
 function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, EnvUserWorkspaceGrant> {
   const map: Record<string, EnvUserWorkspaceGrant> = {};
-  const applyEntries = (src: Record<string, unknown>) => {
+  const envOwnerEmails = new Set(
+    (process.env.COUNCIL_OWNER_EMAILS ?? '')
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const applyEntries = (src: Record<string, unknown>, ownerEmailSet: Set<string>) => {
     for (const [email, rawEntry] of Object.entries(src)) {
       const normEmail = email.trim().toLowerCase();
       if (!normEmail) continue;
       let rawWs: unknown[] | null = null;
       let rawFinalize: unknown[] | null = null;
+      let explicitAdmin: boolean | undefined;
       if (Array.isArray(rawEntry)) {
         rawWs = rawEntry;
       } else if (rawEntry && typeof rawEntry === 'object' && Array.isArray((rawEntry as { workspaces?: unknown }).workspaces)) {
-        rawWs = (rawEntry as { workspaces: unknown[] }).workspaces;
-        if (Array.isArray((rawEntry as { finalizeWorkspaces?: unknown }).finalizeWorkspaces)) {
-          rawFinalize = (rawEntry as { finalizeWorkspaces: unknown[] }).finalizeWorkspaces;
-        }
+        const obj = rawEntry as { workspaces: unknown[]; finalizeWorkspaces?: unknown; isAdmin?: unknown };
+        rawWs = obj.workspaces;
+        if (Array.isArray(obj.finalizeWorkspaces)) rawFinalize = obj.finalizeWorkspaces;
+        if (typeof obj.isAdmin === 'boolean') explicitAdmin = obj.isAdmin;
       }
       if (!rawWs) continue;
       const valid = normalizeWorkspaces(rawWs);
       if (valid.length > 0) {
-        const finalizeWorkspaces = valid.includes('personal')
+        const isAdmin = explicitAdmin ?? ownerEmailSet.has(normEmail);
+        const finalizeWorkspaces = isAdmin
           ? []
           : normalizeWorkspaces(rawFinalize ?? []).filter((w) => valid.includes(w));
-        map[normEmail] = { workspaces: valid, finalizeWorkspaces };
+        map[normEmail] = { workspaces: valid, finalizeWorkspaces, isAdmin };
       } else {
         delete map[normEmail];
       }
@@ -137,14 +146,14 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, EnvU
   };
 
   if (options?.userWorkspaces) {
-    applyEntries(options.userWorkspaces);
+    applyEntries(options.userWorkspaces, new Set());
     return map;
   }
   if (process.env.COUNCIL_USER_WORKSPACES !== undefined && process.env.COUNCIL_USER_WORKSPACES.trim() !== '') {
     try {
       const parsed = JSON.parse(process.env.COUNCIL_USER_WORKSPACES) as unknown;
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        applyEntries(parsed as Record<string, unknown>);
+        applyEntries(parsed as Record<string, unknown>, envOwnerEmails);
       }
     } catch {
       // Fail closed on malformed COUNCIL_USER_WORKSPACES.
@@ -156,12 +165,8 @@ function buildUserWorkspaceMap(options?: GoogleAuthOptions): Record<string, EnvU
   // Fail closed when unconfigured: require explicit COUNCIL_OWNER_EMAILS or COUNCIL_USER_WORKSPACES.
   const defaultOwnerWs = normalizeWorkspaces((process.env.COUNCIL_DEFAULT_WORKSPACES ?? 'personal').split(','));
   const ownerWs: WorkspaceId[] = defaultOwnerWs.includes('personal') ? defaultOwnerWs : ['personal', ...defaultOwnerWs];
-  const ownerEmails = (process.env.COUNCIL_OWNER_EMAILS ?? '')
-    .split(',')
-    .map((e) => e.trim().toLowerCase())
-    .filter(Boolean);
-  for (const email of ownerEmails) {
-    map[email] = { workspaces: [...ownerWs], finalizeWorkspaces: [] };
+  for (const email of envOwnerEmails) {
+    map[email] = { workspaces: [...ownerWs], finalizeWorkspaces: [], isAdmin: true };
   }
   return map;
 }
@@ -357,7 +362,7 @@ export class HubAuthService {
 
   isEnvSeededOwner(email: string): boolean {
     const entry = this.userWorkspaces[email.trim().toLowerCase()];
-    return Boolean(entry && entry.workspaces.includes('personal'));
+    return Boolean(entry && entry.isAdmin);
   }
 
   async needsBootstrap(): Promise<boolean> {
@@ -393,7 +398,7 @@ export class HubAuthService {
     }
     const envEntry = this.userWorkspaces[normEmail];
     if (!envEntry || envEntry.workspaces.length === 0) return null;
-    const isAdmin = envEntry.workspaces.includes('personal');
+    const isAdmin = envEntry.isAdmin;
     const finalizeWorkspaces = isAdmin
       ? [...envEntry.workspaces]
       : envEntry.finalizeWorkspaces.filter((w) => envEntry.workspaces.includes(w));

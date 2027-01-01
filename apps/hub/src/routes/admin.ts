@@ -53,7 +53,7 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
     const merged = new Map<string, { email: string; displayName: string; allowedWorkspaces: WorkspaceId[]; finalizeWorkspaces: WorkspaceId[]; isAdmin: boolean; source: 'db' | 'env' }>();
     const envFinalize = auth.getEnvUserFinalizeWorkspaces();
     for (const [email, allowedWorkspaces] of Object.entries(auth.getEnvUserWorkspaces())) {
-      const isAdmin = allowedWorkspaces.includes('personal');
+      const isAdmin = auth.isEnvSeededOwner(email);
       merged.set(email, {
         email,
         displayName: '',
@@ -182,7 +182,7 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
       await store.ensureWorkspaces(allowedWorkspaces);
       const revokedSessions = await store.upsertUserAccess(
         { email, displayName, allowedWorkspaces, finalizeWorkspaces: storedFinalizeWorkspaces, isAdmin, createdAt: now, updatedAt: now },
-        { actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces },
+        { actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces, envFallbackIsAdmin: auth.isEnvSeededOwner(email) },
       );
       auth.notifySessionsRevoked(revokedSessions);
       res.json({ user: { email, displayName, allowedWorkspaces, finalizeWorkspaces: effectiveFinalizeWorkspaces, isAdmin, source: 'db' as const }, revokedSessions: revokedSessions.length });
@@ -208,7 +208,7 @@ export function mountAdminRoutes(app: Express, { auth, store, requireWarRoomUser
         const now = new Date().toISOString();
         revokedSessions = await store.upsertUserAccess(
           { email, displayName: existing?.displayName ?? '', allowedWorkspaces: [], finalizeWorkspaces: [], isAdmin: false, createdAt: existing?.createdAt ?? now, updatedAt: now },
-          { revokeSessions: true, actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces },
+          { revokeSessions: true, actorAllowedWorkspaces, envFallbackWorkspaces, envFallbackFinalizeWorkspaces, envFallbackIsAdmin: auth.isEnvSeededOwner(email) },
         );
       } else {
         if (!existing || existing.allowedWorkspaces.length === 0) { res.status(404).json({ error: 'not_found' }); return; }
