@@ -85,10 +85,12 @@ export function AttachmentsStrip({
   council,
   imageUris,
   ownerKey,
+  onOpenAttachment,
 }: {
   council: Council;
   imageUris: Map<string, string>;
   ownerKey: string;
+  onOpenAttachment?: (attachmentId: string) => void;
 }) {
   const atts = council.attachments ?? [];
   if (atts.length === 0) return null;
@@ -110,8 +112,8 @@ export function AttachmentsStrip({
               key={att.id}
               type="button"
               className="attach-thumb-card"
-              onClick={() => void downloadAttachment(att.id, att.filename)}
-              title={`Download ${att.filename}`}
+              onClick={() => (onOpenAttachment ? onOpenAttachment(att.id) : void downloadAttachment(att.id, att.filename))}
+              title={onOpenAttachment ? `Inspect ${att.filename}` : `Download ${att.filename}`}
             >
               {thumb ? (
                 <img src={thumb} alt={att.filename} className="attach-thumb-img" />
