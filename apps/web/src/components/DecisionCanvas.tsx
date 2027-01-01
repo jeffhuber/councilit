@@ -140,7 +140,7 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
       {subTab === 'canvas' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           {((diagnostics && diagnostics.blockerCode !== 'NONE') || council.status === 'degraded') && (
-            <div className="card" style={{ borderLeft: '4px solid var(--warn)', background: 'var(--warn-soft)' }}>
+            <div className="card" style={{ borderLeft: '4px solid var(--warn)', background: 'var(--warn-bg)' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <ShieldAlert size={16} style={{ color: 'var(--warn)' }} />

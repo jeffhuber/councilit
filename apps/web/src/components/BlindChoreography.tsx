@@ -10,6 +10,7 @@ function vendorColor(vendor: string): string {
   if (v.includes('anthropic') || v.includes('claude')) return 'var(--vendor-anthropic)';
   if (v.includes('openai') || v.includes('gpt') || v.includes('codex')) return 'var(--vendor-openai)';
   if (v.includes('google') || v.includes('gemini') || v.includes('antigravity')) return 'var(--vendor-google)';
+  if (v.includes('xai') || v.includes('grok')) return 'var(--vendor-xai)';
   if (v.includes('cognition') || v.includes('devin')) return 'var(--vendor-cognition)';
   return 'var(--muted)';
 }
@@ -137,12 +138,12 @@ export function BlindProposalsView({ council, imageUris, ownerKey, currentUserId
                           : council.anonMap[c.seatId] ?? 'Anonymous Proposal'}
                     </strong>
                     {!c.sealed && c.provenance === 'relayed_by_orchestrator' && (
-                      <span className="pill" style={{ fontSize: 11, background: 'var(--warn-soft)', color: 'var(--warn)' }}>
+                      <span className="pill" style={{ fontSize: 11, background: 'var(--warn-bg)', color: 'var(--warn)' }}>
                         Relayed · Non-Quorum{reveal && c.externalMetadata?.claimedParticipant ? ` (${c.externalMetadata.claimedParticipant})` : ''}
                       </span>
                     )}
                     {!c.sealed && c.provenance !== 'relayed_by_orchestrator' && c.vendorVerified === false && (
-                      <span className="pill" style={{ fontSize: 11, background: 'var(--warn-soft)', color: 'var(--warn)' }}>
+                      <span className="pill" style={{ fontSize: 11, background: 'var(--warn-bg)', color: 'var(--warn)' }}>
                         Unverified · Non-Quorum
                       </span>
                     )}

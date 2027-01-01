@@ -60,7 +60,7 @@ export function DemoShowcaseView() {
 
   if (error) {
     return (
-      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', color: 'var(--err)', fontSize: 14 }}>
+      <div style={{ minHeight: '100vh', display: 'grid', placeItems: 'center', color: 'var(--danger)', fontSize: 14 }}>
         {error}
       </div>
     );
@@ -139,7 +139,7 @@ export function DemoShowcaseView() {
           >
             {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
           </button>
-          <a href="/" className="btn btn-secondary btn-sm" style={{ textDecoration: 'none' }}>
+          <a href="/" className="btn btn-sm" style={{ textDecoration: 'none' }}>
             Sign In <ExternalLink size={12} />
           </a>
         </div>

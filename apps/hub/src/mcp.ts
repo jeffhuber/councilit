@@ -1,5 +1,16 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express, { type Express, type Request, type Response } from 'express';
+
+export const HUB_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8')) as { version?: unknown };
+    if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
+  } catch { /* fallback below */ }
+  return '0.4.0';
+})();
 import {
   acceptDraft,
   askOwner,
@@ -1000,7 +1011,7 @@ export function mountMcpEndpoint(
         const clientVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
         ok({
           protocolVersion: clientVersion,
-          serverInfo: { name: 'councilit-hub', version: '0.4.0' },
+          serverInfo: { name: 'councilit-hub', version: HUB_VERSION },
           capabilities: {
             tools: { listChanged: false },
             experimental: {
@@ -2544,7 +2555,7 @@ export function mountMcpEndpoint(
             hostedProviders: { anthropic: false, openai: false, google: false },
             hostedProviderSources: { anthropic: 'none' as const, openai: 'none' as const, google: 'none' as const },
           };
-          const runtimeCaps = { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(council.workspaceId)) };
+          const runtimeCaps = { runner: cap.runner, hostedProviders: cap.hostedProviders, xaiConfigured: cap.xaiConfigured, xaiAutoEnabled: cap.xaiAutoEnabled, xaiModel: cap.xaiModel, hasDevinWebhook: Boolean(deps.wakes.resolveDevinWebhook(council.workspaceId)) };
           let newChairSeat: CreateCouncilInput['seats'][number] | undefined;
           const allowPaid = Boolean(council.allowPaidCloudSeats) || args.allow_paid_cloud_seats === true;
           if (action === 'reassign_chair') {

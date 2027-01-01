@@ -83,7 +83,7 @@ export function LandingView(props: Props) {
           Get independent second opinions before you decide.
         </h1>
         <p style={{ margin: '0 0 18px', fontSize: 14.5, lineHeight: 1.55, color: 'var(--ink-secondary)' }}>
-          Ask a real question. Three independent AI models think privately first, challenge each other&apos;s blind spots, and deliver one clear recommendation you can refine and save.
+          Ask a real question. Independent AI models think privately first, challenge each other&apos;s blind spots, and deliver one clear recommendation you can refine and save.
         </p>
 
         {validInvite && props.invitePreview?.valid && (
@@ -201,7 +201,7 @@ export function LandingView(props: Props) {
                 className="input"
                 value={props.ownerKey}
                 onChange={(e) => props.onOwnerKeyChange(e.target.value)}
-                placeholder="Paste COUNCIL_OWNER_KEY"
+                placeholder="Paste Owner Token (or legacy COUNCIL_OWNER_KEY)"
               />
             </label>
           </div>

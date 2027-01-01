@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_MAIL_FROM_ADDRESS, resolveMailFromAddress } from '../src/mail.js';
+import { HUB_VERSION } from '../src/mcp.js';
 import { RUNNER_VERSION } from '../../runner/src/index.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../..');
@@ -49,6 +50,26 @@ describe('Repository Hygiene Guardrails', () => {
       expect(entry.version, `${entry.rel} version drift`).toBe(rootVersion);
     }
     expect(RUNNER_VERSION).toBe(rootVersion);
+    expect(HUB_VERSION).toBe(rootVersion);
+  });
+
+  it('defines every CSS custom property referenced in apps/web/src', () => {
+    const stylesCss = readFileSync(join(REPO_ROOT, 'apps/web/src/styles.css'), 'utf8');
+    const defined = new Set<string>();
+    for (const m of stylesCss.matchAll(/(--[a-z0-9-]+)\s*:/g)) {
+      defined.add(m[1]);
+    }
+    const webFiles = execFileSync('git', ['ls-files', 'apps/web/src'], { cwd: REPO_ROOT, encoding: 'utf8' })
+      .split(/\r?\n/)
+      .filter((f) => /\.(css|ts|tsx)$/.test(f));
+    const missing: string[] = [];
+    for (const rel of webFiles) {
+      const text = readFileSync(join(REPO_ROOT, rel), 'utf8');
+      for (const m of text.matchAll(/var\((--[a-z0-9-]+)\)/g)) {
+        if (!defined.has(m[1])) missing.push(`${m[1]} (${rel})`);
+      }
+    }
+    expect(missing).toEqual([]);
   });
 
   it('documents every static process.env.<VAR> reference in .env.example', () => {

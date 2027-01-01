@@ -57,6 +57,9 @@ export function mountSettingsRoutes(app: Express, deps: SettingsRouteDeps): void
       canManage,
       hostedProviders: cloudSeats.getConfiguredProviders(),
       hostedProviderSources: cloudSeats.getProviderSources(),
+      xaiConfigured: cloudSeats.isVendorConfigured?.('xai') ?? false,
+      xaiAutoEnabled: cloudSeats.hasDirectXaiKey?.() ?? false,
+      xaiModel: cloudSeats.getXaiModel?.() ?? 'grok-4',
       defaultModels: cloudSeats.getDefaultModels(),
       workspaceModels: {
         anthropicModel: saved?.anthropicModel ?? null,
