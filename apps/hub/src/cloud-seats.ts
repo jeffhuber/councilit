@@ -90,7 +90,8 @@ const DESIGN_CHAIR_MAX_OUTPUT_TOKENS = 7200;
 const HOSTED_MAX_CRITIQUE_ROUNDS = 2; // Round-3 Cliff convergence guard
 const MAX_CONTACT_SHEETS = 4;
 const MAX_TOTAL_TEXT_EVIDENCE_CHARS = 1_200_000;
-const VISION_IMAGE_TOKEN_ESTIMATE = 4096;
+const VISION_IMAGE_TOKEN_ESTIMATE = 8192; // Safe upper bound for up to 3200px high-detail images across Anthropic/OpenAI/Gemini/xAI
+const PDF_PAGE_TOKEN_ESTIMATE = 4096;
 const ANTHROPIC_MANY_IMAGE_THRESHOLD = 20;
 const ANTHROPIC_MANY_IMAGE_MAX_DIM_PX = 1960;
 const PROVIDER_MAX_DIRECT_IMAGES: Record<string, number> = { anthropic: 100, openai: 50, google: 100, xai: 20 };
@@ -105,7 +106,7 @@ const PROVIDER_MAX_PDF_PAGES: Record<string, number> = { anthropic: 100, openai:
 function estimateDocumentsTokens(documents: NativeDocumentPart[] = []): number {
   return documents.reduce((sum, doc) => {
     const pages = Math.max(1, doc.pageCount ?? 1);
-    return sum + (doc.truncatedText ? Math.max(pages * 16_384, doc.extractedChars ?? 0) : pages * VISION_IMAGE_TOKEN_ESTIMATE + (doc.extractedChars ?? 0));
+    return sum + (doc.truncatedText ? Math.max(pages * 16_384, doc.extractedChars ?? 0) : pages * PDF_PAGE_TOKEN_ESTIMATE + (doc.extractedChars ?? 0));
   }, 0);
 }
 const WEB_GROUNDING_NOTE =

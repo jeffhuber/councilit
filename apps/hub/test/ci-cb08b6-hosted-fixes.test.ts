@@ -38,12 +38,12 @@ describe('CI-CB08B6 Hosted Cloud Fixes: Cost Reservations, Anthropic Many-Image 
     const grokEst = estimateMaxCallCostUsd('xai', 'grok-4', sys, usr, 8192, 19, true, true, []);
     const totalConcurrent = claudeEst + openaiEst + geminiEst + grokEst;
 
-    expect(claudeEst).toBeGreaterThan(1.5);
+    expect(claudeEst).toBeGreaterThan(2.0);
     expect(claudeEst).toBeLessThan(3.5);
-    expect(openaiEst).toBeLessThan(1.5);
-    expect(geminiEst).toBeLessThan(2.0);
+    expect(openaiEst).toBeLessThan(1.6);
+    expect(geminiEst).toBeLessThan(2.2);
     expect(grokEst).toBeLessThan(2.0);
-    expect(totalConcurrent).toBeLessThan(8.0);
+    expect(totalConcurrent).toBeLessThan(8.5);
 
     // Unknown custom models still fail closed at high ceiling rates
     const unknownEst = estimateMaxCallCostUsd('anthropic', 'claude-future-unknown-9', sys, usr, 8192, 19, true, true, docs);
