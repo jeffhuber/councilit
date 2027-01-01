@@ -76,7 +76,8 @@ describe('Hosted Thorough Mode, Round-3 Cliff & Issue #14 Security Hardening', (
       }
       const isCritic = bodyStr.includes('adversarial Round-2 peer critic');
       const reqBody = JSON.parse(bodyStr) as { generationConfig?: { maxOutputTokens?: number; responseSchema?: { required?: string[] } } };
-      expect(reqBody.generationConfig?.maxOutputTokens).toBe(8192);
+      // Thorough Gemini adds thinkingBudget (4096) to maxOutputTokens (8192) so reasoning never truncates JSON.
+      expect(reqBody.generationConfig?.maxOutputTokens).toBe(8192 + 4096);
       expect(reqBody.generationConfig?.responseSchema?.required).toEqual(
         isCritic ? ['summary', 'body', 'signOff', 'findings'] : ['summary', 'body'],
       );
