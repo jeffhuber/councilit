@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { formatWorkspaceLabel, ProtocolError, type AllowedAttachmentMime, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
+import { MemoryAuthStore } from './store-memory-auth.js';
 import {
   CURRENT_SCHEMA_VERSION, classifyChairTokens, isTokenExpired, normalizeFinalizeSubset,
   type BetaInviteRecord, type ChairTokenProbeOptions, type ChairTokenReadiness, type CouncilFileOps,
@@ -162,10 +163,6 @@ export class MemoryCouncilStore implements CouncilStore {
   private councilCreations: Array<{ actorSeatId: string; atMs: number }> = [];
   private projects = new Map<string, Project>();
   private tokens = new Map<string, SeatTokenRecord>();
-  private oauthClients = new Map<string, OAuthClientRecord>();
-  private oauthCodes = new Map<string, OAuthCodeRecord>();
-  private userSessions = new Map<string, UserSessionRecord>();
-  private userAccess = new Map<string, UserAccessRecord>();
   private subscriptions = new Map<string, Sep3415Subscription>();
   private attachmentFiles = new Map<string, StoredAttachmentFile>();
   private runnerPairingCodes = new Map<string, RunnerPairingCodeRecord>();
@@ -176,13 +173,16 @@ export class MemoryCouncilStore implements CouncilStore {
   private workspaceDriveFolders = new Map<WorkspaceId, string | null>();
   private workspaceGoogleAccounts = new Map<WorkspaceId, string | null>();
   private emailIntakeJobs = new Map<string, EmailIntakeJobRecord>();
-  private magicLinkTokens = new Map<string, MagicLinkTokenRecord>();
-  private betaInvites = new Map<string, BetaInviteRecord>();
   private userQuotas = new Map<string, UserQuotaRecord>();
   private hostedSpendEvents = new Map<string, { id: string; workspaceId: WorkspaceId; councilId: string; costUsd: number; status: 'reserved' | 'settled'; atMs: number }>();
   private pushSubscriptions = new Map<string, PushSubscriptionRecord>();
   private workspaces = new Map<WorkspaceId, string>([['personal', 'Personal']]);
-  private bootstrapState: HubBootstrapStateRecord | null = null;
+  private readonly auth = new MemoryAuthStore({
+    hasWorkspaceInUse: (id) => this.hasWorkspaceInUse(id),
+    setWorkspace: (id, displayName) => { this.workspaces.set(id, displayName); },
+    hasUserQuota: (email) => this.userQuotas.has(email),
+    setUserQuota: (record) => { this.userQuotas.set(record.email, record); },
+  });
 
   async init(): Promise<void> {}
   async getSchemaVersion(): Promise<string> {
@@ -204,7 +204,7 @@ export class MemoryCouncilStore implements CouncilStore {
     if (this.workspaces.has(id) || this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return true;
     for (const c of this.councils.values()) if (c.workspaceId === id) return true;
     for (const p of this.projects.values()) if (p.workspaceId === id) return true;
-    for (const u of this.userAccess.values()) if (u.allowedWorkspaces.includes(id)) return true;
+    if (this.auth.hasUserAccessForWorkspace(id)) return true;
     for (const t of this.tokens.values()) if (t.workspaceId === id) return true;
     for (const t of this.runnerTokens.values()) if (t.workspaceId === id) return true;
     for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return true;
@@ -219,21 +219,7 @@ export class MemoryCouncilStore implements CouncilStore {
   ): Promise<boolean> {
     if (this.hasWorkspaceInUse(workspace.id)) return false;
     if (grantToOwner) {
-      const norm = grantToOwner.email.trim().toLowerCase();
-      const existing = this.userAccess.get(norm);
-      if (existing && (!existing.isAdmin || existing.allowedWorkspaces.length === 0)) {
-        throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
-      }
-      const baseWs = existing?.allowedWorkspaces ?? grantToOwner.fallbackWorkspaces;
-      if (baseWs.length === 0) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'admin_revoked');
-      const nextWs = baseWs.includes(workspace.id) ? [...baseWs] : [...baseWs, workspace.id];
-      const now = new Date().toISOString();
-      this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
-      this.userAccess.set(norm, {
-        email: norm, displayName: existing?.displayName ?? grantToOwner.displayName,
-        allowedWorkspaces: nextWs, isAdmin: true,
-        createdAt: existing?.createdAt ?? now, updatedAt: now,
-      });
+      this.auth.grantWorkspaceToOwner(workspace, grantToOwner);
       return true;
     }
     this.workspaces.set(workspace.id, workspace.displayName.trim() || formatWorkspaceLabel(workspace.id));
@@ -245,10 +231,8 @@ export class MemoryCouncilStore implements CouncilStore {
     if (this.workspaceSettings.has(id) || this.workspaceGoogleDocsAuth.has(id)) return 'not_empty';
     for (const c of this.councils.values()) if (c.workspaceId === id) return 'not_empty';
     for (const p of this.projects.values()) if (p.workspaceId === id) return 'not_empty';
-    for (const u of this.userAccess.values()) if (u.allowedWorkspaces.includes(id)) return 'not_empty';
-    for (const s of this.userSessions.values()) if (s.allowedWorkspaces.includes(id)) return 'not_empty';
+    if (this.auth.hasWorkspaceReference(id)) return 'not_empty';
     for (const t of this.tokens.values()) if (t.workspaceId === id) return 'not_empty';
-    for (const o of this.oauthCodes.values()) if (o.workspaceId === id) return 'not_empty';
     for (const s of this.subscriptions.values()) if (s.workspaceId === id) return 'not_empty';
     for (const r of this.runnerTokens.values()) if (r.workspaceId === id) return 'not_empty';
     for (const r of this.runnerPairingCodes.values()) if (r.workspaceId === id) return 'not_empty';
@@ -449,196 +433,29 @@ export class MemoryCouncilStore implements CouncilStore {
     }
   }
 
-  async saveOAuthClient(client: OAuthClientRecord): Promise<void> {
-    this.oauthClients.set(client.clientId, { ...client, redirectUris: [...client.redirectUris] });
-  }
-
-  async findOAuthClient(clientId: string): Promise<OAuthClientRecord | null> {
-    const c = this.oauthClients.get(clientId);
-    return c ? { ...c, redirectUris: [...c.redirectUris] } : null;
-  }
-
-  async saveOAuthCode(code: OAuthCodeRecord): Promise<void> {
-    const now = Date.now();
-    for (const [key, existing] of this.oauthCodes.entries()) {
-      if (Date.parse(existing.expiresAt) <= now) this.oauthCodes.delete(key);
-    }
-    this.oauthCodes.set(code.code, { ...code, scopes: [...code.scopes] });
-  }
-
-  async consumeOAuthCode(
-    code: string,
-    expected?: { clientId: string; redirectUri: string; codeChallenge: string },
-  ): Promise<OAuthCodeRecord | null> {
-    const entry = this.oauthCodes.get(code);
-    if (!entry) return null;
-    if (Date.parse(entry.expiresAt) <= Date.now()) {
-      this.oauthCodes.delete(code);
-      return null;
-    }
-    if (expected) {
-      if (
-        entry.clientId !== expected.clientId ||
-        entry.redirectUri !== expected.redirectUri ||
-        !entry.codeChallenge ||
-        entry.codeChallenge !== expected.codeChallenge
-      ) {
-        return null;
-      }
-    }
-    this.oauthCodes.delete(code);
-    return { ...entry, scopes: [...entry.scopes] };
-  }
-
-  async saveUserSession(session: UserSessionRecord): Promise<void> {
-    const now = Date.now();
-    for (const [key, existing] of this.userSessions.entries()) {
-      if (Date.parse(existing.expiresAt) <= now) this.userSessions.delete(key);
-    }
-    this.userSessions.set(session.id, { ...session, authMethod: session.authMethod ?? 'google', allowedWorkspaces: [...session.allowedWorkspaces] });
-  }
-
-  async findUserSession(id: string): Promise<UserSessionRecord | null> {
-    const s = this.userSessions.get(id);
-    if (!s) return null;
-    if (Date.parse(s.expiresAt) <= Date.now()) {
-      this.userSessions.delete(id);
-      return null;
-    }
-    return { ...s, authMethod: s.authMethod ?? 'google', allowedWorkspaces: [...s.allowedWorkspaces] };
-  }
-
-  async deleteUserSession(id: string): Promise<void> { this.userSessions.delete(id); }
-  async addWorkspaceToActiveSession(sessionId: string, workspaceId: WorkspaceId): Promise<void> {
-    const s = this.userSessions.get(sessionId);
-    if (!s || Date.parse(s.expiresAt) <= Date.now() || s.allowedWorkspaces.includes(workspaceId)) return;
-    s.allowedWorkspaces = [...s.allowedWorkspaces, workspaceId];
-  }
-  async deleteUserSessionsByEmail(email: string): Promise<string[]> {
-    const norm = email.trim().toLowerCase();
-    const deleted: string[] = [];
-    for (const [id, s] of this.userSessions.entries()) {
-      if (s.email.trim().toLowerCase() === norm) { this.userSessions.delete(id); deleted.push(id); }
-    }
-    return deleted;
-  }
-  async listUserAccess(): Promise<UserAccessRecord[]> {
-    return [...this.userAccess.values()].sort((a, b) => a.email.localeCompare(b.email)).map((u) => ({
-      ...u,
-      allowedWorkspaces: [...u.allowedWorkspaces],
-      finalizeWorkspaces: normalizeFinalizeSubset(u.finalizeWorkspaces, u.allowedWorkspaces),
-    }));
-  }
-  async countUserAccess(): Promise<number> { return this.userAccess.size; }
-  async getUserAccess(email: string): Promise<UserAccessRecord | null> {
-    const u = this.userAccess.get(email.trim().toLowerCase());
-    return u ? { ...u, allowedWorkspaces: [...u.allowedWorkspaces], finalizeWorkspaces: normalizeFinalizeSubset(u.finalizeWorkspaces, u.allowedWorkspaces) } : null;
-  }
-  async upsertUserAccess(record: UserAccessRecord, opts?: UserAccessOpts): Promise<string[]> {
-    const email = record.email.trim().toLowerCase();
-    const existing = this.userAccess.get(email);
-    const prevWs = existing ? existing.allowedWorkspaces : (opts?.envFallbackWorkspaces ?? []);
-    const prevAdmin = existing ? existing.isAdmin : Boolean(opts?.envFallbackIsAdmin);
-    const prevFinalize = existing
-      ? normalizeFinalizeSubset(existing.finalizeWorkspaces, prevWs)
-      : normalizeFinalizeSubset(opts?.envFallbackFinalizeWorkspaces, prevWs);
-    if (opts?.actorAllowedWorkspaces && prevWs.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
-    const nextFinalize = normalizeFinalizeSubset(record.finalizeWorkspaces, record.allowedWorkspaces);
-    const narrowed = Boolean(
-      opts?.revokeSessions ||
-      prevWs.some((w) => !record.allowedWorkspaces.includes(w)) ||
-      prevFinalize.some((w) => !nextFinalize.includes(w)) ||
-      (prevAdmin && !record.isAdmin),
-    );
-    this.userAccess.set(email, { ...record, email, allowedWorkspaces: [...record.allowedWorkspaces], finalizeWorkspaces: nextFinalize, createdAt: existing?.createdAt ?? record.createdAt });
-    return narrowed ? this.deleteUserSessionsByEmail(email) : [];
-  }
-  async deleteUserAccess(email: string, opts?: UserAccessOpts): Promise<{ deleted: boolean; revokedSessionIds: string[] }> {
-    const norm = email.trim().toLowerCase();
-    const existing = this.userAccess.get(norm);
-    if (existing && opts?.actorAllowedWorkspaces && existing.allowedWorkspaces.some((w) => !opts.actorAllowedWorkspaces!.includes(w))) throw new ProtocolError('FORBIDDEN_WORKSPACE', 'forbidden_workspace');
-    const deleted = this.userAccess.delete(norm);
-    return { deleted, revokedSessionIds: deleted && opts?.revokeSessions ? await this.deleteUserSessionsByEmail(norm) : [] };
-  }
-  async getBootstrapState(): Promise<HubBootstrapStateRecord | null> { return this.bootstrapState ? { ...this.bootstrapState } : null; }
-  async completeBootstrapOnce(input: { ownerEmail: string; ownerName: string }): Promise<HubBootstrapStateRecord | null> {
-    if (this.bootstrapState || this.userAccess.size > 0) return null;
-    const now = new Date().toISOString(), email = input.ownerEmail.trim().toLowerCase(), name = input.ownerName.trim();
-    this.bootstrapState = { ownerEmail: email, ownerName: name, bootstrappedAt: now };
-    this.userAccess.set(email, { email, displayName: name, allowedWorkspaces: ['personal'], finalizeWorkspaces: [], isAdmin: true, createdAt: now, updatedAt: now });
-    return { ...this.bootstrapState };
-  }
-  async saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void> {
-    const now = Date.now();
-    for (const [k, v] of this.magicLinkTokens.entries()) if (Date.parse(v.expiresAt) <= now) this.magicLinkTokens.delete(k);
-    this.magicLinkTokens.set(record.tokenHash, { ...record, inviteCodeHash: record.inviteCodeHash ?? null });
-  }
-  async consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null> {
-    const e = this.magicLinkTokens.get(tokenHash);
-    if (!e) return null;
-    this.magicLinkTokens.delete(tokenHash);
-    return Date.parse(e.expiresAt) <= Date.now() ? null : { ...e };
-  }
-  async createBetaInvite(record: BetaInviteRecord): Promise<void> { this.betaInvites.set(record.id, { ...record }); }
-  async listBetaInvites(): Promise<BetaInviteRecord[]> {
-    return [...this.betaInvites.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((i) => ({ ...i }));
-  }
-  async revokeBetaInvite(id: string): Promise<boolean> {
-    const inv = this.betaInvites.get(id);
-    if (!inv || inv.revokedAt) return false;
-    inv.revokedAt = new Date().toISOString();
-    return true;
-  }
-  async findActiveBetaInviteByCodeHash(codeHash: string): Promise<BetaInviteRecord | null> {
-    const now = Date.now();
-    for (const inv of this.betaInvites.values()) {
-      if (inv.codeHash !== codeHash) continue;
-      if (inv.revokedAt || inv.usedCount >= inv.maxUses) return null;
-      if (inv.expiresAt && (!Number.isFinite(Date.parse(inv.expiresAt)) || Date.parse(inv.expiresAt) <= now)) return null;
-      return { ...inv };
-    }
-    return null;
-  }
-  async provisionInvitedOrOpenUser(input: ProvisionUserInput): Promise<UserAccessRecord | null> {
-    const email = input.email.trim().toLowerCase();
-    if (!email) return null;
-    const existing = this.userAccess.get(email);
-    if (existing) {
-      return existing.allowedWorkspaces.length > 0
-        ? { ...existing, allowedWorkspaces: [...existing.allowedWorkspaces], finalizeWorkspaces: normalizeFinalizeSubset(existing.finalizeWorkspaces, existing.allowedWorkspaces) }
-        : null;
-    }
-    // Fail closed if this email was previously provisioned and subsequently revoked.
-    if (this.userQuotas.has(email)) return null;
-    let inviteId: string | null = null;
-    let quotaCfg = input.defaultQuota;
-    const nowMs = Date.now();
-    const activeInv = input.inviteCodeHash
-      ? [...this.betaInvites.values()].find((i) => i.codeHash === input.inviteCodeHash && !i.revokedAt && i.usedCount < i.maxUses && (!i.expiresAt || Date.parse(i.expiresAt) > nowMs))
-      : undefined;
-    if (activeInv) {
-      activeInv.usedCount += 1;
-      inviteId = activeInv.id;
-      quotaCfg = { maxCouncils: activeInv.maxCouncils, creditCapUsd: activeInv.creditCapUsd, perCouncilCapUsd: activeInv.perCouncilCapUsd };
-    } else if (!input.allowOpenBeta) {
-      return null;
-    }
-    let wsId: WorkspaceId = `u_${randomBytes(6).toString('hex')}`;
-    for (let i = 0; i < 5 && this.hasWorkspaceInUse(wsId); i += 1) wsId = `u_${randomBytes(6).toString('hex')}`;
-    if (this.hasWorkspaceInUse(wsId)) return null;
-    const now = new Date().toISOString();
-    this.workspaces.set(wsId, 'Personal');
-    const access: UserAccessRecord = {
-      email, displayName: input.displayName.trim().slice(0, 120),
-      allowedWorkspaces: [wsId], finalizeWorkspaces: [wsId], isAdmin: false, createdAt: now, updatedAt: now,
-    };
-    this.userAccess.set(email, access);
-    this.userQuotas.set(email, {
-      email, workspaceId: wsId, inviteId, maxCouncils: quotaCfg.maxCouncils, creditCapUsd: quotaCfg.creditCapUsd,
-      perCouncilCapUsd: quotaCfg.perCouncilCapUsd, councilsUsed: 0, spendUsd: 0, createdAt: now, updatedAt: now,
-    });
-    return { ...access, allowedWorkspaces: [...access.allowedWorkspaces], finalizeWorkspaces: [...(access.finalizeWorkspaces ?? [])] };
-  }
+  saveOAuthClient(client: OAuthClientRecord): Promise<void> { return this.auth.saveOAuthClient(client); }
+  findOAuthClient(clientId: string): Promise<OAuthClientRecord | null> { return this.auth.findOAuthClient(clientId); }
+  saveOAuthCode(code: OAuthCodeRecord): Promise<void> { return this.auth.saveOAuthCode(code); }
+  consumeOAuthCode(code: string, expected?: { clientId: string; redirectUri: string; codeChallenge: string }): Promise<OAuthCodeRecord | null> { return this.auth.consumeOAuthCode(code, expected); }
+  saveUserSession(session: UserSessionRecord): Promise<void> { return this.auth.saveUserSession(session); }
+  findUserSession(id: string): Promise<UserSessionRecord | null> { return this.auth.findUserSession(id); }
+  deleteUserSession(id: string): Promise<void> { return this.auth.deleteUserSession(id); }
+  addWorkspaceToActiveSession(sessionId: string, workspaceId: WorkspaceId): Promise<void> { return this.auth.addWorkspaceToActiveSession(sessionId, workspaceId); }
+  deleteUserSessionsByEmail(email: string): Promise<string[]> { return this.auth.deleteUserSessionsByEmail(email); }
+  listUserAccess(): Promise<UserAccessRecord[]> { return this.auth.listUserAccess(); }
+  countUserAccess(): Promise<number> { return this.auth.countUserAccess(); }
+  getUserAccess(email: string): Promise<UserAccessRecord | null> { return this.auth.getUserAccess(email); }
+  upsertUserAccess(record: UserAccessRecord, opts?: UserAccessOpts): Promise<string[]> { return this.auth.upsertUserAccess(record, opts); }
+  deleteUserAccess(email: string, opts?: UserAccessOpts): Promise<{ deleted: boolean; revokedSessionIds: string[] }> { return this.auth.deleteUserAccess(email, opts); }
+  getBootstrapState(): Promise<HubBootstrapStateRecord | null> { return this.auth.getBootstrapState(); }
+  completeBootstrapOnce(input: { ownerEmail: string; ownerName: string }): Promise<HubBootstrapStateRecord | null> { return this.auth.completeBootstrapOnce(input); }
+  saveMagicLinkToken(record: MagicLinkTokenRecord): Promise<void> { return this.auth.saveMagicLinkToken(record); }
+  consumeMagicLinkToken(tokenHash: string): Promise<MagicLinkTokenRecord | null> { return this.auth.consumeMagicLinkToken(tokenHash); }
+  createBetaInvite(record: BetaInviteRecord): Promise<void> { return this.auth.createBetaInvite(record); }
+  listBetaInvites(): Promise<BetaInviteRecord[]> { return this.auth.listBetaInvites(); }
+  revokeBetaInvite(id: string): Promise<boolean> { return this.auth.revokeBetaInvite(id); }
+  findActiveBetaInviteByCodeHash(codeHash: string): Promise<BetaInviteRecord | null> { return this.auth.findActiveBetaInviteByCodeHash(codeHash); }
+  provisionInvitedOrOpenUser(input: ProvisionUserInput): Promise<UserAccessRecord | null> { return this.auth.provisionInvitedOrOpenUser(input); }
 
   async saveSubscription(sub: Sep3415Subscription): Promise<void> {
     this.subscriptions.set(sub.id, { ...sub });
