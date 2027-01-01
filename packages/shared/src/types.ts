@@ -451,6 +451,44 @@ export const RubricJudgeResponseSchema = z
   })
   .strict();
 
+export type AnalyticsWindow = '7d' | '30d' | 'all';
+export type AnalyticsScope = 'me' | 'workspace' | 'global';
+
+export interface CouncilParticipantScore {
+  seatId: string;
+  vendor: string;
+  modelId: string;
+  role: string;
+  rubricOverall: number | null;
+  rubricAccuracy: number | null;
+  rubricAlpha: number | null;
+  rubricCritique: number | null;
+  rubricDiscipline: number | null;
+  p0p1Raised: number;
+  p0p1Accepted: number;
+  soloCatches: number;
+  blindWinner: boolean;
+  costUsd: number;
+  contributionScore: number;
+}
+
+export interface CouncilDeltaSummary {
+  verdict: 'material_improvement' | 'corroborated' | 'single_perspective' | 'in_progress';
+  headline: string;
+  highlights: string[];
+  distinctVendors: number;
+  proposalsCount: number;
+  critiqueCount: number;
+  p0p1Caught: number;
+  p0p1Accepted: number;
+  soloCatches: number;
+  draftRevisions: number;
+  dissentPreservedCount: number;
+  blindWinnerSeatId: string | null;
+  topContributorSeatId: string | null;
+  participantScores: CouncilParticipantScore[];
+}
+
 export interface LeaderboardRow {
   seatId: string;
   vendor: string;

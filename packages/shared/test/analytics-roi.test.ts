@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  acceptDraft, closeBlindRound, computeDecisionRoiSummary, createCouncil, proposeDraft,
+  acceptDraft, closeBlindRound, computeAnalyticsLeaderboard, computeCouncilDelta, computeDecisionRoiSummary, createCouncil, proposeDraft,
   ProtocolError, recordOutcomeRetro, steerCouncil, submitContribution, type OutcomeRetroRating,
 } from '../src/index.js';
 
@@ -86,5 +86,37 @@ describe('Decision ROI summary & outcome retro', () => {
     expect(stratOnly.acceptedCouncils).toBe(1);
     expect(stratOnly.avgCostPerVerifiedDecisionUsd).toBe(1);
     expect(stratOnly.retro).toEqual({ totalRated: 1, heldUp: 1, mixed: 0, reversed: 0, heldUpRate: 100 });
+  });
+
+  it('computes blind-safe CouncilDeltaSummary, filters by 7d/30d window, and canonicalizes anonymized global leaderboard entries', () => {
+    const now = ts('2026-12-31T12:00:00Z');
+    const recent = createCouncil({ workspaceId: 'personal', title: 'Recent', problem: 'Compare A and B', chairSeatId: 'chair', seats }, ts('2026-12-29T12:00:00Z'));
+    expect(computeCouncilDelta(recent).verdict).toBe('in_progress');
+    expect(computeCouncilDelta(recent).participantScores).toEqual([]);
+    submitContribution(recent, { seatId: 'seat-a', kind: 'proposal', summary: 'Pick A', body: 'Body A', expectedBriefRevision: 1 }, ts('2026-12-29T12:01:00Z'));
+    submitContribution(recent, { seatId: 'seat-b', kind: 'proposal', summary: 'Pick B', body: 'Body B', expectedBriefRevision: 1 }, ts('2026-12-29T12:02:00Z'));
+    proposeDraft(recent, { chairSeatId: 'chair', expectedBriefRevision: 1, markdown: '# Draft v1', whatCouldChange: 'None', versionNote: 'v1', dispositions: [], openCritiqueRound: true }, ts('2026-12-29T12:03:00Z'));
+    const d1 = recent.drafts[0]!.draftHash;
+    submitContribution(recent, { seatId: 'seat-a', kind: 'critique', summary: 'Fix flaw', body: 'Details', expectedBriefRevision: 1, expectedDraftHash: d1, findings: [{ severity: 'P1', summary: 'Critical catch', evidence: 'Spec', proposedFix: 'Fix' }] }, ts('2026-12-29T12:04:00Z'));
+    submitContribution(recent, { seatId: 'seat-b', kind: 'sign_off', summary: 'Concur', body: 'Agree', expectedBriefRevision: 1, expectedDraftHash: d1 }, ts('2026-12-29T12:05:00Z'));
+    proposeDraft(recent, { chairSeatId: 'chair', expectedBriefRevision: 1, expectedDraftHash: d1, markdown: '# Draft v2', whatCouldChange: 'None', versionNote: 'v2', dispositions: [{ findingId: recent.findings[0]!.id, decision: 'accepted', reason: 'Fixed' }] }, ts('2026-12-29T12:06:00Z'));
+
+    const delta = computeCouncilDelta(recent);
+    expect(delta.verdict).toBe('material_improvement');
+    expect(delta.p0p1Accepted).toBe(1);
+    expect(delta.highlights.some((h) => h.includes('Critical catch'))).toBe(true);
+    expect(computeCouncilDelta(recent, { includePeerSummaries: false }).highlights.some((h) => h.includes('Critical catch'))).toBe(false);
+
+    const old = createCouncil({
+      workspaceId: 'personal', title: 'Old', problem: 'Compare X and Y', chairSeatId: 'chair',
+      seats: [
+        { seatId: 'chair', displayName: 'Chair', vendor: 'anthropic', modelId: 'claude-secret-custom', wakeMode: 'manual', role: 'chair' },
+        { seatId: 'secret-seat', displayName: 'Custom', vendor: 'openai', modelId: 'gpt-secret-client', wakeMode: 'manual', role: 'proposer' },
+      ],
+    }, ts('2026-11-01T12:00:00Z'));
+    expect(computeDecisionRoiSummary([recent, old], { window: '7d', now }).totalCouncils).toBe(1);
+    expect(computeDecisionRoiSummary([recent, old], { window: 'all', now }).totalCouncils).toBe(2);
+    const anon = computeAnalyticsLeaderboard([old], { anonymizeSeats: true, now });
+    expect(anon.every((r) => r.seatId !== 'secret-seat' && r.modelId === 'other')).toBe(true);
   });
 });
