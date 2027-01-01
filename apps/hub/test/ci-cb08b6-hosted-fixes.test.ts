@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { createCouncil } from '@councilit/shared';
 import { estimateMaxCallCostUsd, HostedCloudSeatRunner } from '../src/cloud-seats.js';
@@ -58,22 +58,29 @@ describe('CI-CB08B6 Hosted Cloud Fixes: Cost Reservations, Anthropic Many-Image 
     expect(cjkEst).toBeGreaterThan(asciiEst);
   });
 
-  it('skips ffmpeg resize when image dimensions are already <= 1960px and resizes oversized >2000px images via ffmpeg', async () => {
+  it('skips ffmpeg resize when image dimensions are already <= 1960px and handles oversized >2000px images safely', async () => {
     const smallPng = makeSolidPng(1200, 900);
     const res = await fitVisionImageMaxDim(smallPng, 'image/png', 1960);
     expect(res.resized).toBe(false);
     expect(res.fitsWithinMaxDim).toBe(true);
     expect(res.buffer).toBe(smallPng);
 
-    // Generate a real 2400x1200 JPEG and verify fitVisionImageMaxDim downscales it to <= 1960px
-    const bigJpg = execFileSync('ffmpeg', [
-      '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=2400x1200',
-      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
-    ]);
-    const fitted = await fitVisionImageMaxDim(bigJpg, 'image/jpeg', 1960);
-    expect(fitted.resized).toBe(true);
-    expect(fitted.fitsWithinMaxDim).toBe(true);
-    expect(fitted.mimeType).toBe('image/jpeg');
+    // Oversized image that cannot be decoded/resized fails closed (fitsWithinMaxDim=false) instead of passing >2000px to Anthropic
+    const invalidBigPng = makeSolidPng(2400, 1200);
+    const failClosed = await fitVisionImageMaxDim(invalidBigPng, 'image/png', 1960);
+    expect(failClosed.fitsWithinMaxDim).toBe(false);
+
+    // When ffmpeg is installed (local/Docker/Railway), verify real 2400x1200 JPEG downscales cleanly to <= 1960px
+    if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0) {
+      const bigJpg = execFileSync('ffmpeg', [
+        '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=2400x1200',
+        '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+      ]);
+      const fitted = await fitVisionImageMaxDim(bigJpg, 'image/jpeg', 1960);
+      expect(fitted.resized).toBe(true);
+      expect(fitted.fitsWithinMaxDim).toBe(true);
+      expect(fitted.mimeType).toBe('image/jpeg');
+    }
   });
 
   it('does not waste a second Anthropic call dropping web search on image-dimension HTTP 400 errors', async () => {
