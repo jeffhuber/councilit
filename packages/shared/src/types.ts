@@ -385,6 +385,7 @@ export interface CouncilAttachment {
   transcript?: string;
   pageImagePaths: string[];
   exifStripped: boolean;
+  piiScreened?: boolean;
   createdAt: string;
 }
 

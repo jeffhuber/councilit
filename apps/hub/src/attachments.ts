@@ -185,6 +185,47 @@ export function formatPdfPagesWithMarkers(rawText: string): { text: string; page
   return { text: combined, pageCount };
 }
 
+export function parsePdfInfoPageCount(stdout: string): number | undefined {
+  // Take the last exact `Pages: <N>` line (Poppler prints Info dictionary fields before the real trailing Pages field).
+  const matches = [...stdout.matchAll(/^Pages:\s+(\d+)\s*$/gm)];
+  const last = matches[matches.length - 1];
+  const n = last ? Number.parseInt(last[1]!, 10) : NaN;
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+}
+
+export async function getPdfPageCount(buf: Buffer): Promise<number | undefined> {
+  if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') return undefined;
+  if (activePdfExtracts >= MAX_CONCURRENT_PDF_EXTRACTS) return undefined;
+  activePdfExtracts += 1;
+  try {
+    return await new Promise<number | undefined>((resolve) => {
+      const child = spawn('pdfinfo', ['-'], { stdio: ['pipe', 'pipe', 'ignore'] });
+      let out = '';
+      let settled = false;
+      const done = (v: number | undefined) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+      const timer = setTimeout(() => { child.kill('SIGKILL'); done(undefined); }, 5_000);
+      // Keep a bounded rolling tail so oversized PDF Info metadata (Title/Subject) cannot evict Poppler's trailing Pages line.
+      child.stdout.on('data', (c: Buffer) => {
+        out += c.toString('utf8');
+        if (out.length > 32_768) out = out.slice(-16_384);
+      });
+      child.on('error', () => done(undefined));
+      child.on('close', (code) => {
+        if (code !== 0) { done(undefined); return; }
+        done(parsePdfInfoPageCount(out));
+      });
+      child.stdin.on('error', () => undefined);
+      child.stdin.end(buf);
+    });
+  } finally {
+    activePdfExtracts = Math.max(0, activePdfExtracts - 1);
+  }
+}
+
+export function isTruncatedPdfText(extractedText?: string): boolean {
+  return /truncated at \d+ (?:chars|pages)\]$/.test(extractedText ?? '');
+}
+
 export async function extractPdfTextWithMeta(buf: Buffer): Promise<{ text: string; pageCount: number; truncated: boolean }> {
   if (buf.length < 5 || buf.subarray(0, 5).toString('ascii') !== '%PDF-') {
     throw new ProtocolError('INVALID_ATTACHMENT', 'File bytes do not match application/pdf (%PDF- header required).');
@@ -710,6 +751,7 @@ export async function prepareAttachmentUpload(params: {
         const text = await params.pdfExtractImpl(dataBytes);
         if (text.trim()) {
           extractedText = text;
+          pageCount = formatPdfPagesWithMarkers(text).pageCount;
           if (text.includes(`[truncated at ${MAX_EXTRACTED_TEXT_CHARS} chars]`)) evidenceStatus = 'truncated';
         } else {
           needsVisionFallback = true;
@@ -718,7 +760,7 @@ export async function prepareAttachmentUpload(params: {
         const res = await extractPdfTextWithMeta(dataBytes);
         if (res.text.trim()) {
           extractedText = res.text;
-          pageCount = res.pageCount;
+          pageCount = (await getPdfPageCount(dataBytes)) ?? res.pageCount;
           if (res.truncated) evidenceStatus = 'truncated';
         } else {
           needsVisionFallback = true;

@@ -8,6 +8,17 @@ export interface VisionImagePart {
   base64: string;
 }
 
+export interface NativeDocumentPart {
+  id: string;
+  filename: string;
+  mimeType: 'application/pdf';
+  base64: string;
+  sizeBytes: number;
+  pageCount?: number;
+  extractedChars?: number;
+  truncatedText?: boolean;
+}
+
 export interface LlmCallResult {
   text: string;
   modelId: string;
@@ -24,6 +35,7 @@ export interface ProviderCallContext {
   maxOutputTokens: number;
   fallbackInputTokens: number;
   images: VisionImagePart[];
+  documents?: NativeDocumentPart[];
   useWebSearch: boolean;
   thorough?: boolean;
   signal: AbortSignal;

@@ -6,6 +6,7 @@ export async function callGeminiProvider(
 ): Promise<LlmCallResult> {
   if (!ctx.apiKey) throw new Error('GEMINI_API_KEY not configured');
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${ctx.modelId}:generateContent?key=${encodeURIComponent(ctx.apiKey)}`;
+  const docs = ctx.documents ?? [];
   const sendGemini = (withSearch: boolean) => {
     const promptText = withSearch ? ctx.userPrompt : ctx.stripWebGroundingNote(ctx.userPrompt);
     // Bound thorough thinking tokens so reasoning never starves structured JSON output or escapes spend ceilings.
@@ -19,7 +20,14 @@ export async function callGeminiProvider(
       signal: ctx.signal,
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: ctx.systemPrompt }] },
-        contents: [{ role: 'user', parts: [...ctx.images.map((img) => ({ inlineData: { mimeType: img.mimeType, data: img.base64 } })), { text: promptText }] }],
+        contents: [{
+          role: 'user',
+          parts: [
+            ...docs.map((doc) => ({ inlineData: { mimeType: 'application/pdf', data: doc.base64 } })),
+            ...ctx.images.map((img) => ({ inlineData: { mimeType: img.mimeType, data: img.base64 } })),
+            { text: promptText },
+          ],
+        }],
         generationConfig,
         ...(withSearch ? { tools: [{ google_search: {} }] } : {}),
       }),

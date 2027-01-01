@@ -36,7 +36,7 @@ import {
   type SensitiveMatch,
   type WorkspaceId,
 } from '@councilit/shared';
-import { isVisionImageMime, MAX_EXTRACTED_TEXT_CHARS, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
+import { isTruncatedPdfText, isVisionImageMime, MAX_EXTRACTED_TEXT_CHARS, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
 import { HubAuthService, isCookieSessionAuth, type GoogleAuthOptions, type WarRoomUser } from './auth.js';
 import { assessChairReadiness, buildChairSeatForSelector, buildCouncilCompletionContract } from './byoo.js';
 import { HostedCloudSeatRunner, type CloudProviderConfig } from './cloud-seats.js';
@@ -100,7 +100,7 @@ export interface HubInstance {
 
 export interface MaskedSensitiveFieldMatch {
   field: string;
-  kind: SensitiveMatch['kind'] | 'unscanned_truncated_pdf';
+  kind: SensitiveMatch['kind'] | 'unscanned_truncated_pdf' | 'unscanned_visual_pdf';
   label: string;
   preview: string;
 }
@@ -794,20 +794,20 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       ];
       const sensitiveMatches = scanFieldsForSensitiveData(scanTargets);
       // Fail closed when PDF text or scanned-page rendering was truncated: unscanned tail remains in downloadable PDF bytes.
-      preparedAttachments.forEach((item, idx) => {
-        if (
-          sensitiveMatches.length < MAX_SENSITIVE_MATCHES &&
-          item.file.mimeType === 'application/pdf' &&
-          /truncated at \d+ (?:chars|pages)\]$/.test(item.file.extractedText ?? '')
-        ) {
+      for (let idx = 0; idx < preparedAttachments.length && sensitiveMatches.length < MAX_SENSITIVE_MATCHES; idx += 1) {
+        const f = preparedAttachments[idx]!.file;
+        if (f.mimeType === 'application/pdf' && isTruncatedPdfText(f.extractedText)) {
+          const isPageCap = /truncated at \d+ pages\]$/.test(f.extractedText ?? '');
           sensitiveMatches.push({
             field: `Attachment #${idx + 1}`,
             kind: 'unscanned_truncated_pdf',
             label: 'Truncated PDF (Unscanned Tail)',
-            preview: `PDF exceeded scan/page cap (${MAX_EXTRACTED_TEXT_CHARS.toLocaleString('en-US')} chars / 12 pages)`,
+            preview: isPageCap
+              ? 'Scanned PDF exceeded the page rendering cap; unscanned pages remain.'
+              : `PDF exceeded text scan cap (${MAX_EXTRACTED_TEXT_CHARS.toLocaleString('en-US')} chars)`,
           });
         }
-      });
+      }
       if (sensitiveMatches.length > 0) {
         const expectedAckHash = `sha256:${sha256(
           JSON.stringify({
@@ -829,6 +829,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
           return;
         }
       }
+      for (const item of preparedAttachments) item.meta.piiScreened = true;
       let quotaReserved = false;
       if (!user.isAdmin && userQuota) {
         const reserved = await store.reserveUserCouncilQuota({ email: user.email, workspaceId: resolvedWs, isPaidCloud: Boolean(council.allowPaidCloudSeats), maxActiveCouncils: 2, maxPerHour: 5 });
