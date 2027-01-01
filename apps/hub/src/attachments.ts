@@ -796,13 +796,15 @@ export async function prepareAttachmentUpload(params: {
       if (err instanceof ProtocolError && err.code === 'PDF_NO_TEXT') needsVisionFallback = true;
       else throw err;
     }
-    if (needsVisionFallback) {
+    if (needsVisionFallback && !params.pdfRenderPagesImpl) {
+      // Store scanned/image-only PDFs natively without artificial 12-page pdftoppm rasterization so multimodal providers read all pages directly.
+      pageCount = await getPdfPageCount(dataBytes);
+      extractedText = `[Scanned / image-only PDF${pageCount ? ` (${pageCount} page${pageCount === 1 ? '' : 's'})` : ''} — stored natively for direct multimodal PDF analysis]`;
+    } else if (needsVisionFallback) {
       if (params.existingCount + 1 >= MAX_ATTACHMENTS_PER_COUNCIL) {
         throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
       }
-      const rendered = params.pdfRenderPagesImpl
-        ? { pages: await params.pdfRenderPagesImpl(dataBytes), truncated: false }
-        : await renderScannedPdfPagesWithMeta(dataBytes);
+      const rendered = { pages: await params.pdfRenderPagesImpl!(dataBytes), truncated: false };
       const rawPages = rendered.pages;
       if (!Array.isArray(rawPages) || rawPages.length === 0) {
         throw new ProtocolError('INVALID_ATTACHMENT', 'Scanned PDF rendering produced no valid page images.');

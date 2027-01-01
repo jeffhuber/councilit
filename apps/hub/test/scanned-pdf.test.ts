@@ -133,11 +133,11 @@ describe('Milestone 7: Scanned-PDF pdftoppm Vision Fallback', () => {
     })).rejects.toMatchObject({ code: 'ATTACHMENT_TOTAL_TOO_LARGE' });
   });
 
-  it('persists derived scanned-PDF page JPEGs on POST /api/councils and serves them with ACL enforcement', async () => {
+  it('stores scanned PDFs natively on POST /api/councils without 12-page rasterization and enforces ACLs (M12.5a-2)', async () => {
     const scannedPdf = await buildImageOnlyPdf(2);
     const hub = createHubApp({
       publicBaseUrl: 'http://127.0.0.1:0', ownerAdminKey: 'owner-secret',
-      ...(hasPoppler ? {} : { pdfExtractImpl: async () => '', pdfRenderPagesImpl: async () => [buildJpeg(true), buildJpeg(true)] }),
+      ...(hasPoppler ? {} : { pdfExtractImpl: async () => '' }),
     });
     const base = await listen(hub);
     const createRes = await fetch(`${base}/api/councils`, {
@@ -153,29 +153,27 @@ describe('Milestone 7: Scanned-PDF pdftoppm Vision Fallback', () => {
       }),
     });
     expect(createRes.status).toBe(201);
-    const { council } = (await createRes.json()) as { council: { id: string; attachments: Array<{ id: string; filename: string; mimeType: string; pageImagePaths: string[]; exifStripped: boolean }> } };
-    expect(council.attachments).toHaveLength(3);
-    const [pdfAtt, p1, p2] = council.attachments;
-    expect(pdfAtt).toMatchObject({ mimeType: 'application/pdf', pageImagePaths: [p1.id, p2.id] });
-    expect(p1).toMatchObject({ filename: 'invoice-page-1.jpg', mimeType: 'image/jpeg', exifStripped: true });
-    expect(p2).toMatchObject({ filename: 'invoice-page-2.jpg', mimeType: 'image/jpeg', exifStripped: true });
+    const { council } = (await createRes.json()) as { council: { id: string; attachments: Array<{ id: string; filename: string; mimeType: string; pageImagePaths: string[]; pageCount?: number; evidenceStatus?: string }> } };
+    expect(council.attachments).toHaveLength(1);
+    const [pdfAtt] = council.attachments;
+    expect(pdfAtt).toMatchObject({ mimeType: 'application/pdf', pageImagePaths: [], evidenceStatus: 'ready' });
+    if (hasPoppler) expect(pdfAtt.pageCount).toBe(2);
 
     const textRes = await fetch(`${base}/api/councils/${council.id}/attachments/${pdfAtt.id}?format=text`, { headers: { Authorization: 'Bearer owner-secret' } });
     expect(textRes.status).toBe(200);
-    expect(await textRes.text()).toBe('[Scanned PDF: rendered 2 page image(s) for vision analysis]');
+    expect(await textRes.text()).toContain('stored natively for direct multimodal PDF analysis');
 
-    const pageRes = await fetch(`${base}/api/councils/${council.id}/attachments/${p1.id}`, { headers: { Authorization: 'Bearer owner-secret' } });
-    expect(pageRes.status).toBe(200);
-    expect(pageRes.headers.get('content-type')).toContain('image/jpeg');
-    expect(pageRes.headers.get('content-disposition')).toMatch(/^inline;/);
-    const pageBuf = Buffer.from(await pageRes.arrayBuffer());
-    expect([pageBuf[0], pageBuf[1]]).toEqual([0xff, 0xd8]);
+    const rawRes = await fetch(`${base}/api/councils/${council.id}/attachments/${pdfAtt.id}`, { headers: { Authorization: 'Bearer owner-secret' } });
+    expect(rawRes.status).toBe(200);
+    expect(rawRes.headers.get('content-type')).toContain('application/pdf');
+    const rawBuf = Buffer.from(await rawRes.arrayBuffer());
+    expect(rawBuf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
 
     const seatBToken = await hub.auth.issueSeatToken({
       workspaceId: 'personal', councilId: council.id, seatId: 'seat-b', vendor: 'google', modelId: 'gemini',
       assignmentId: 'asgn-b', expiresAt: new Date(Date.now() + 60_000).toISOString(), scopes: ['council:read'],
     });
-    expect((await fetch(`${base}/api/councils/${council.id}/attachments/${p1.id}`, { headers: { Authorization: `Bearer ${seatBToken.rawToken}` } })).status).toBe(403);
+    expect((await fetch(`${base}/api/councils/${council.id}/attachments/${pdfAtt.id}`, { headers: { Authorization: `Bearer ${seatBToken.rawToken}` } })).status).toBe(403);
   });
 
   it('fails closed on scanned PDFs in email intake (HTTP 202 blocked: sensitive_data_detected)', async () => {
