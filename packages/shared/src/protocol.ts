@@ -1634,7 +1634,13 @@ export function proposeDraft(council: Council, input: ProposeDraftInput, now?: D
   }
 
   const critics = council.seats.filter((s) => s.seatId !== council.chairSeatId);
-  if (input.gateOutcomeHint === 'needs_evidence' || input.gateOutcomeHint === 'needs_preference') {
+  // Thorough councils must complete mandatory Round-2 adversarial critique on Draft v1 before honoring needs_evidence/needs_preference.
+  const mustOpenThoroughCritique =
+    council.deliberationDepth === 'thorough' &&
+    Boolean(input.openCritiqueRound) &&
+    council.round < council.maxRounds &&
+    critics.length > 0;
+  if (!mustOpenThoroughCritique && (input.gateOutcomeHint === 'needs_evidence' || input.gateOutcomeHint === 'needs_preference')) {
     council.status = input.gateOutcomeHint;
   } else if (input.openCritiqueRound && council.round < council.maxRounds && critics.length > 0) {
     council.round += 1;
@@ -2147,6 +2153,102 @@ export function recoverFailedProposers(
   };
 }
 
+export function openThoroughCritiqueRound(
+  council: Council,
+  opts: { expectedBriefRevision?: number } = {},
+  now?: Date,
+): {
+  councilStatus: Council['status'];
+  briefRevision: number;
+  round: number;
+  draftHash: string;
+  criticSeatIds: string[];
+  assignmentIds: string[];
+} {
+  const ts = nowIso(now);
+  if (council.status === 'accepted' || council.status === 'killed') {
+    throw new ProtocolError('COUNCIL_CLOSED', `Council ${council.id} is already ${council.status}.`);
+  }
+  if (council.status === 'briefed') {
+    throw new ProtocolError('COUNCIL_NOT_LAUNCHED', `Council ${council.id} is still in briefed state.`);
+  }
+  if (council.paused) {
+    throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
+  }
+  if (opts.expectedBriefRevision !== undefined && opts.expectedBriefRevision !== council.briefRevision) {
+    throw new ProtocolError('STALE_BRIEF_REVISION', `Recovery targets brief_revision ${opts.expectedBriefRevision}, current is ${council.briefRevision}.`);
+  }
+  if (council.deliberationDepth !== 'thorough') {
+    throw new ProtocolError('INVALID_PHASE', 'open_critique is only valid for thorough councils.');
+  }
+  if (council.status !== 'needs_evidence' && council.status !== 'needs_preference') {
+    throw new ProtocolError('INVALID_PHASE', `open_critique requires status needs_evidence or needs_preference (current: '${council.status}').`);
+  }
+  const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
+  if (!latestDraft || latestDraft.briefRevision !== council.briefRevision) {
+    throw new ProtocolError('NO_CURRENT_DRAFT', 'Cannot open critique without a current-revision draft.');
+  }
+  const maxCritiqueRound = Math.min(council.maxRounds, 2);
+  if (council.round >= maxCritiqueRound) {
+    throw new ProtocolError('MAX_ROUNDS_REACHED', `Council ${council.id} has already reached critique round limit (${maxCritiqueRound}).`);
+  }
+  const existingCritiques = council.assignments.some(
+    (a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision && a.draftHash === latestDraft.draftHash,
+  );
+  if (existingCritiques) {
+    throw new ProtocolError('CRITIQUE_ALREADY_OPENED', `Critique round was already opened for draft ${latestDraft.draftHash}.`);
+  }
+  const critics = council.seats.filter((s) => s.seatId !== council.chairSeatId);
+  if (critics.length === 0) {
+    throw new ProtocolError('NO_CRITIC_SEATS', 'No non-chair critic seats are configured on this council.');
+  }
+
+  council.round += 1;
+  council.status = 'critiquing';
+  council.statusCursor = council.nextCursor++;
+  const nowMs = (now ?? new Date()).getTime();
+  const assignmentIds: string[] = [];
+  const criticSeatIds: string[] = [];
+  for (const critic of critics) {
+    const asgn: Assignment = {
+      id: nextId('asgn'),
+      councilId: council.id,
+      seatId: critic.seatId,
+      round: council.round,
+      phase: 'critiquing',
+      briefRevision: council.briefRevision,
+      draftHash: latestDraft.draftHash,
+      attemptId: nextId('att'),
+      status: 'active',
+      leaseExpiresAt: new Date(nowMs + seatLeaseMs(council.deliberationDepth, critic.leaseSeconds)).toISOString(),
+      createdAt: ts,
+      cursor: council.nextCursor++,
+    };
+    council.assignments.push(asgn);
+    assignmentIds.push(asgn.id);
+    criticSeatIds.push(critic.seatId);
+    if (council.seatMetrics[critic.seatId]) council.seatMetrics[critic.seatId].timedOut = false;
+  }
+  council.handoffTrace.push({
+    id: nextId('tr'),
+    councilId: council.id,
+    seatId: 'owner',
+    round: council.round,
+    stage: 'posted',
+    detail: `Opened Round-${council.round} peer critique for Draft v${latestDraft.version} (${latestDraft.draftHash}) across [${criticSeatIds.join(', ')}].`,
+    createdAt: ts,
+  });
+  council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
+  return {
+    councilStatus: council.status,
+    briefRevision: council.briefRevision,
+    round: council.round,
+    draftHash: latestDraft.draftHash,
+    criticSeatIds,
+    assignmentIds,
+  };
+}
+
 export interface RecordHandoffInput {
   idempotencyKey: string;
   expectedBriefRevision: number;
@@ -2297,6 +2399,10 @@ export function evaluateGate(council: Council): {
 
   const reasons: string[] = [];
 
+  if (openP0 > 0 || openP1 > 0) {
+    reasons.push(`Blocking findings open: P0=${openP0}, P1=${openP1} (lone P0 always blocks).`);
+    return { outcome: 'revising', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
+  }
   if (latestDraft?.gateOutcomeHint === 'needs_evidence') {
     reasons.push('Chair flagged missing decisive evidence.');
     return { outcome: 'needs_evidence', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
@@ -2304,10 +2410,6 @@ export function evaluateGate(council: Council): {
   if (latestDraft?.gateOutcomeHint === 'needs_preference') {
     reasons.push('Chair escalated irreducible owner preference trade-off.');
     return { outcome: 'needs_preference', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
-  }
-  if (openP0 > 0 || openP1 > 0) {
-    reasons.push(`Blocking findings open: P0=${openP0}, P1=${openP1} (lone P0 always blocks).`);
-    return { outcome: 'revising', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
   }
   if (participatingVendors.size < 2) {
     reasons.push(`Only ${participatingVendors.size} distinct ${allOllama ? 'local Ollama model family' : 'vendor'} participated (minimum 2 required for clean pass).`);

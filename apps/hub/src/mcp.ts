@@ -32,6 +32,7 @@ import {
   MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
+  openThoroughCritiqueRound,
   proposeDraft,
   ProtocolError,
   recallDecisionMemory,
@@ -533,7 +534,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         council_id: { type: 'string' },
-        action: { type: 'string', enum: ['retry_assignment', 'reassign_chair', 'retry_proposers'] },
+        action: { type: 'string', enum: ['retry_assignment', 'reassign_chair', 'retry_proposers', 'open_critique'] },
         chair: { type: 'string', description: 'Target Chair when action=reassign_chair: hub-chair, runner_cli, ollama, or explicit seat ID.' },
         seat_ids: { type: 'array', items: { type: 'string' }, description: 'Optional subset of failed Round 1 proposer seat IDs to retry when action=retry_proposers (defaults to all failed/timed-out proposers).' },
         expected_brief_revision: { type: 'number' },
@@ -2547,11 +2548,37 @@ export function mountMcpEndpoint(
         if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can recover a council.');
         const councilId = String(args.council_id ?? '');
         const action = String(args.action ?? '');
-        if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers') {
-          throw new ProtocolError('INVALID_INPUT', 'action must be retry_assignment, reassign_chair, or retry_proposers.');
+        if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers' && action !== 'open_critique') {
+          throw new ProtocolError('INVALID_INPUT', 'action must be retry_assignment, reassign_chair, retry_proposers, or open_critique.');
         }
         if (args.expected_brief_revision !== undefined && (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1)) {
           throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
+        }
+        if (action === 'open_critique') {
+          const outcome = await mutateCouncilCas(councilId, 'council.critique_opened', authCtx.seatId, (council) => {
+            checkRoomScope(authCtx, council, 'owner_control');
+            if (args.budget_cap_usd !== undefined) {
+              const reqCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : Number.NaN;
+              if (!council.allowPaidCloudSeats) {
+                throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budget_cap_usd on open_critique when allowPaidCloudSeats is false.');
+              }
+              if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
+                throw new ProtocolError('INVALID_INPUT', `budget_cap_usd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`);
+              }
+              council.budgetCapUsd = reqCap;
+            }
+            return openThoroughCritiqueRound(council, { expectedBriefRevision: args.expected_brief_revision as number | undefined });
+          });
+          const wakes = await safeDispatchWake({
+            eventType: 'council.round_opened',
+            council: outcome.council,
+            targetSeats: outcome.value.criticSeatIds,
+            detail: `Opened Round-${outcome.value.round} peer critique for ${outcome.council.id} (${outcome.value.draftHash}).`,
+            idempotencySalt: `open_critique:${outcome.value.assignmentIds.join(',')}`,
+          });
+          deps.onHostedCloudTrigger?.(outcome.council);
+          toolResult({ recovered: true, action, ...outcome.value, wakes });
+          return;
         }
         if (action === 'retry_proposers') {
           let seatIds: string[] | undefined;

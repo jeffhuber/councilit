@@ -20,6 +20,7 @@ import {
   MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
   normalizeVendor,
+  openThoroughCritiqueRound,
   OutcomeRetroRatingSchema,
   ProtocolError,
   recallDecisionMemory,
@@ -1256,11 +1257,45 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     if (!user) return;
     const councilId = String(req.params.id);
     const action = req.body?.action;
-    if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers') {
-      res.status(400).json({ error: 'action must be retry_assignment, reassign_chair, or retry_proposers' });
+    if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers' && action !== 'open_critique') {
+      res.status(400).json({ error: 'action must be retry_assignment, reassign_chair, retry_proposers, or open_critique' });
       return;
     }
     try {
+      if (action === 'open_critique') {
+        const rawRev = req.body?.expectedBriefRevision;
+        if (rawRev !== undefined && (!Number.isInteger(rawRev) || Number(rawRev) < 1)) {
+          throw new ProtocolError('INVALID_INPUT', 'expectedBriefRevision must be a positive integer.');
+        }
+        const locked = await mutateAuthorizedCouncilCas(user, councilId, 'council.critique_opened', (council) => {
+          if (!user.isAdmin) throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins can open a critique round.');
+          if (req.body?.budgetCapUsd !== undefined) {
+            const reqCap = typeof req.body.budgetCapUsd === 'number' ? req.body.budgetCapUsd : Number.NaN;
+            if (!council.allowPaidCloudSeats) {
+              throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budgetCapUsd on open_critique when allowPaidCloudSeats is false.');
+            }
+            if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
+              throw new ProtocolError('INVALID_INPUT', `budgetCapUsd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`);
+            }
+            council.budgetCapUsd = reqCap;
+          }
+          return openThoroughCritiqueRound(council, { expectedBriefRevision: rawRev as number | undefined });
+        });
+        if (!locked) { res.status(404).json({ error: 'not_found' }); return; }
+        let wakeResults: Awaited<ReturnType<typeof wakes.dispatch>> = [];
+        try {
+          wakeResults = await wakes.dispatch({
+            eventType: 'council.round_opened',
+            council: locked.council,
+            targetSeats: locked.value.criticSeatIds,
+            detail: `Opened Round-${locked.value.round} peer critique for ${locked.council.id} (${locked.value.draftHash}).`,
+            idempotencySalt: `open_critique:${locked.value.assignmentIds.join(',')}`,
+          });
+        } catch { wakeResults = []; }
+        void cloudSeats.dispatchForCouncil(locked.council.id).catch(() => {});
+        res.json({ council: locked.council, recovery: locked.value, wakes: wakeResults });
+        return;
+      }
       if (action === 'retry_proposers') {
         const rawRev = req.body?.expectedBriefRevision;
         if (rawRev !== undefined && (!Number.isInteger(rawRev) || Number(rawRev) < 1)) {
