@@ -147,15 +147,15 @@ interface OpenAiCompatibleSmokeResponse {
 function assertOpenAiCompatibleSmokeOk(json: OpenAiCompatibleSmokeResponse): void {
   const choice = json.choices?.[0];
   if (
+    !choice ||
     json.error ||
-    choice?.error ||
-    choice?.finish_reason === 'error' ||
-    choice?.finish_reason === 'content_filter' ||
-    (typeof choice?.message?.refusal === 'string' && choice.message.refusal.trim().length > 0)
+    choice.error ||
+    (choice.finish_reason != null && choice.finish_reason !== 'stop') ||
+    (choice.message?.refusal != null && String(choice.message.refusal).trim().length > 0)
   ) {
     throw new Error('Provider returned completion error');
   }
-  assertValidSmokeJson(typeof choice?.message?.content === 'string' ? choice.message.content : '');
+  assertValidSmokeJson(typeof choice.message?.content === 'string' ? choice.message.content : '');
 }
 
 function isValidHttpUrl(val: unknown): boolean {

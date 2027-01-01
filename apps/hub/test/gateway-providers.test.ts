@@ -242,7 +242,7 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
       models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
       fetchImpl: async () =>
         new Response(
-          JSON.stringify({ choices: [{ finish_reason: 'error', message: { content: '{"ok":true,"summary":"ok"}' } }] }),
+          JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '{"ok":true,"summary":"ok"}' } }] }),
           { status: 200 },
         ),
     });

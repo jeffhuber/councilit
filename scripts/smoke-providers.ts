@@ -160,17 +160,17 @@ async function probeXai(apiKey: string, model: string, grounding: boolean, secre
   )) as { error?: unknown; choices?: Array<{ error?: unknown; finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }> };
   const choice = json.choices?.[0];
   if (
+    !choice ||
     json.error ||
-    choice?.error ||
-    choice?.finish_reason === 'error' ||
-    choice?.finish_reason === 'content_filter' ||
-    (typeof choice?.message?.refusal === 'string' && choice.message.refusal.trim().length > 0)
+    choice.error ||
+    (choice.finish_reason != null && choice.finish_reason !== 'stop') ||
+    (choice.message?.refusal != null && String(choice.message.refusal).trim().length > 0)
   ) {
     throw new Error('Provider returned completion error');
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(typeof choice?.message?.content === 'string' ? choice.message.content.trim() : '');
+    parsed = JSON.parse(typeof choice.message?.content === 'string' ? choice.message.content.trim() : '');
   } catch {
     throw new Error('Invalid structured JSON output');
   }
