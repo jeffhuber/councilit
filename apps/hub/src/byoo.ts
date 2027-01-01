@@ -896,7 +896,7 @@ export function buildCouncilCompletionContract(params: {
     openOwnerQuestionsCount === 0 &&
     assurance.assuranceLevel !== 'advisory_insufficient_quorum' &&
     openBlockingFindingsCount === 0 &&
-    (critiqueVerification.requiredCount === 0 || critiqueVerification.missingCritics.length === 0) &&
+    (critiqueVerification.requiredCount === 0 || missingCritics.length === 0) &&
     (!critiqueRequired || critiqueVerification.allParticipatingVendorsCritiqued);
   return {
     councilId: council.id,

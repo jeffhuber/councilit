@@ -119,7 +119,7 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
       council: forceAccepted,
       warRoomBaseUrl: 'https://councilit.ai',
       capabilities: HOSTED_CAPS,
-      includeChairDiagnostics: true,
+      includeChairDiagnostics: false,
     });
     expect(forceContract.protocolComplete).toBe(false);
 
