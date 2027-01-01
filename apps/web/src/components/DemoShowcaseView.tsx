@@ -2,18 +2,23 @@ import React, { useEffect, useState } from 'react';
 import type { Council, DecisionRoiSummary, LeaderboardRow, ProblemCategory } from '@councilit/shared';
 import { BarChart3, ExternalLink, Moon, PanelRight, Sparkles, Sun } from 'lucide-react';
 import { AnalyticsView, DecisionCanvas, type CouncilSubTab } from './DecisionCanvas';
-import { InspectorDrawer } from './InspectorDrawer';
+import { InspectorDrawer, VendorBadge } from './InspectorDrawer';
+import { getVendorTheme } from './vendorColors';
 
-interface DemoData {
+export interface DemoData {
   councils: Council[];
   leaderboard: LeaderboardRow[];
   roiSummary: DecisionRoiSummary;
 }
 
+export interface DemoShowcaseViewProps {
+  initialData?: DemoData;
+}
+
 const noop = async () => undefined;
 
-export function DemoShowcaseView() {
-  const params = new URLSearchParams(window.location.search);
+export function DemoShowcaseView({ initialData }: DemoShowcaseViewProps = {}) {
+  const params = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
   const initialView = params.get('view') === 'analytics' ? 'analytics' : 'council';
   const initialTab = (['canvas', 'proposals', 'dispositions', 'ledger'].includes(params.get('tab') ?? '')
     ? params.get('tab')
@@ -22,10 +27,12 @@ export function DemoShowcaseView() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     params.get('theme') === 'dark' ? 'dark' : 'light',
   );
-  const [data, setData] = useState<DemoData | null>(null);
+  const [data, setData] = useState<DemoData | null>(initialData ?? null);
   const [error, setError] = useState<string | null>(null);
   const [view, setView] = useState<'council' | 'analytics'>(initialView);
-  const [selectedId, setSelectedId] = useState<string>(params.get('council') || 'CI-DEMO-ARCH');
+  const [selectedId, setSelectedId] = useState<string>(
+    params.get('council') || initialData?.councils[0]?.id || 'CI-DEMO-ARCH',
+  );
   const [subTab, setSubTab] = useState<CouncilSubTab>(initialTab);
   const [selectedDraftIdx, setSelectedDraftIdx] = useState<number | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(
@@ -38,6 +45,10 @@ export function DemoShowcaseView() {
   }, [theme]);
 
   useEffect(() => {
+    if (initialData && !categoryFilter) {
+      setData(initialData);
+      return;
+    }
     let active = true;
     const qs = categoryFilter ? `?category=${encodeURIComponent(categoryFilter)}` : '';
     void fetch(`/api/demo/councils${qs}`)
@@ -74,6 +85,7 @@ export function DemoShowcaseView() {
   }
 
   const activeCouncil = data.councils.find((c) => c.id === selectedId) ?? data.councils[0];
+  const activeCouncilSealed = Boolean(activeCouncil?.contributions.some((c) => !c.stale && c.sealed));
 
   return (
     <div style={{ minHeight: '100dvh', display: 'flex', flexDirection: 'column', background: 'var(--bg)' }}>
@@ -144,6 +156,24 @@ export function DemoShowcaseView() {
           </a>
         </div>
       </header>
+
+      {view === 'council' && activeCouncil && activeCouncil.seats.length > 0 && !activeCouncilSealed && (
+        <div
+          aria-label="Demo council panel vendors"
+          style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', padding: '8px 18px', borderBottom: '1px solid var(--border)', background: 'var(--surface-subtle)' }}
+        >
+          <span style={{ fontSize: 11, fontWeight: 600, letterSpacing: '0.05em', textTransform: 'uppercase', color: 'var(--muted)', marginRight: 4 }}>
+            Panel
+          </span>
+          {activeCouncil.seats.map((seat) => {
+            const vendorTheme = getVendorTheme(seat.vendor);
+            const label = seat.seatId === activeCouncil.chairSeatId ? `${seat.displayName} · Chair` : seat.displayName;
+            return (
+              <VendorBadge key={seat.seatId} vendor={seat.vendor} label={label} title={`${seat.displayName} · ${vendorTheme.label} (${seat.modelId})`} />
+            );
+          })}
+        </div>
+      )}
 
       <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
         <main style={{ flex: 1, overflowY: 'auto', padding: '24px 28px 48px' }}>
