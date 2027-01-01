@@ -610,6 +610,7 @@ export interface Council {
       manifestRevision: number;
       deliveredDirectly: string[];
       deliveredViaContactSheet: string[];
+      deliveredAsExtractedText?: string[];
       omitted: string[];
     }
   >;

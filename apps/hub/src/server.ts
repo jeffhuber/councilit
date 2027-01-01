@@ -1275,6 +1275,19 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         }
         const locked = await mutateAuthorizedCouncilCas(user, councilId, 'council.proposers_retried', (council) => {
           if (!user.isAdmin) throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins can retry failed proposers.');
+          if (req.body?.budgetCapUsd !== undefined) {
+            const reqCap = typeof req.body.budgetCapUsd === 'number' ? req.body.budgetCapUsd : Number.NaN;
+            if (!council.allowPaidCloudSeats) {
+              throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budgetCapUsd on retry_proposers when allowPaidCloudSeats is false.');
+            }
+            if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
+              throw new ProtocolError(
+                'INVALID_INPUT',
+                `budgetCapUsd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`,
+              );
+            }
+            council.budgetCapUsd = reqCap;
+          }
           return recoverFailedProposers(council, { seatIds, expectedBriefRevision: rawRev as number | undefined });
         });
         if (!locked) { res.status(404).json({ error: 'not_found' }); return; }
@@ -1317,6 +1330,18 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
             council.allowPaidCloudSeats = true;
             council.budgetCapUsd = effectiveCap;
           }
+        } else if (req.body?.budgetCapUsd !== undefined) {
+          const reqCap = typeof req.body.budgetCapUsd === 'number' ? req.body.budgetCapUsd : Number.NaN;
+          if (!council.allowPaidCloudSeats) {
+            throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budgetCapUsd on retry_assignment when allowPaidCloudSeats is false.');
+          }
+          if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
+            throw new ProtocolError(
+              'INVALID_INPUT',
+              `budgetCapUsd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`,
+            );
+          }
+          council.budgetCapUsd = reqCap;
         }
         const rawRev = req.body?.expectedBriefRevision;
         if (rawRev !== undefined && (!Number.isInteger(rawRev) || Number(rawRev) < 1)) {

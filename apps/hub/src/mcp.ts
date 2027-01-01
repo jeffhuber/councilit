@@ -538,7 +538,7 @@ const MCP_TOOLS = [
         seat_ids: { type: 'array', items: { type: 'string' }, description: 'Optional subset of failed Round 1 proposer seat IDs to retry when action=retry_proposers (defaults to all failed/timed-out proposers).' },
         expected_brief_revision: { type: 'number' },
         allow_paid_cloud_seats: { type: 'boolean', description: 'Explicit opt-in when switching a non-paid council to hub-chair.' },
-        budget_cap_usd: { type: 'number', description: 'Explicit positive USD spend cap required when enabling hub-chair on a $0 budget council.' },
+        budget_cap_usd: { type: 'number', description: 'Optional positive USD spend cap (<= $20) to set when enabling hub-chair or to raise an existing paid council cap during retry_assignment / retry_proposers.' },
       },
       required: ['council_id', 'action'],
       additionalProperties: false,
@@ -2563,6 +2563,19 @@ export function mountMcpEndpoint(
           }
           const outcome = await mutateCouncilCas(councilId, 'council.proposers_retried', authCtx.seatId, (council) => {
             checkRoomScope(authCtx, council, 'owner_control');
+            if (args.budget_cap_usd !== undefined) {
+              const reqCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : Number.NaN;
+              if (!council.allowPaidCloudSeats) {
+                throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budget_cap_usd on retry_proposers when allowPaidCloudSeats is false.');
+              }
+              if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
+                throw new ProtocolError(
+                  'INVALID_INPUT',
+                  `budget_cap_usd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`,
+                );
+              }
+              council.budgetCapUsd = reqCap;
+            }
             return recoverFailedProposers(council, {
               seatIds,
               expectedBriefRevision: args.expected_brief_revision as number | undefined,
@@ -2606,6 +2619,18 @@ export function mountMcpEndpoint(
               council.allowPaidCloudSeats = true;
               council.budgetCapUsd = effectiveCap;
             }
+          } else if (args.budget_cap_usd !== undefined) {
+            const reqCap = typeof args.budget_cap_usd === 'number' ? args.budget_cap_usd : Number.NaN;
+            if (!council.allowPaidCloudSeats) {
+              throw new ProtocolError('PAID_SEATS_NOT_OPTED_IN', 'Cannot set budget_cap_usd on retry_assignment when allowPaidCloudSeats is false.');
+            }
+            if (!Number.isFinite(reqCap) || reqCap <= 0 || reqCap > MAX_HOSTED_CLOUD_BUDGET_CAP_USD || reqCap < council.budgetCapUsd) {
+              throw new ProtocolError(
+                'INVALID_INPUT',
+                `budget_cap_usd must be >= current cap ($${council.budgetCapUsd.toFixed(2)}) and <= $${MAX_HOSTED_CLOUD_BUDGET_CAP_USD.toFixed(2)}.`,
+              );
+            }
+            council.budgetCapUsd = reqCap;
           }
           if (args.expected_brief_revision !== undefined && (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1)) {
             throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
