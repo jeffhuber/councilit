@@ -30,7 +30,7 @@ export type { CapabilitiesInfo, HostedProviderSource };
 
 const MAX_ATTACHMENTS_PER_COUNCIL = 200;
 const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
-const MAX_VIDEO_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_COUNCIL_ATTACHMENTS_BYTES = 250 * 1024 * 1024;
 const VIDEO_MIME_SET = new Set<string>(['video/mp4', 'video/webm', 'video/quicktime']);
 const VISION_MIME_SET = new Set<string>(['image/jpeg', 'image/png', 'image/webp']);

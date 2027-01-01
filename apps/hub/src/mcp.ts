@@ -579,7 +579,7 @@ const MCP_TOOLS = [
         },
         attachment_id: { type: 'string', description: 'Target attachment ID for action="read" or action="remove".' },
         offset: { type: 'number', minimum: 0, description: 'Character offset for paginated action="read" (default 0).' },
-        limit: { type: 'number', minimum: 1, maximum: 16000, description: 'Max characters to return for action="read" (default 12000, max 16000).' },
+        limit: { type: 'number', minimum: 1, maximum: 64000, description: 'Max characters to return for action="read" (default 12000, max 64000).' },
         acknowledgment_hash: { type: 'string', description: 'Exact SHA-256 acknowledgmentHash returned by a prior SENSITIVE_DATA_DETECTED error.' },
       },
       required: ['council_id', 'action'],
@@ -867,7 +867,7 @@ export function mountMcpEndpoint(
     pdfRenderPagesImpl?: (buf: Buffer) => Promise<Buffer[]>;
   },
 ): void {
-  const mcpJsonParser = express.json({ limit: '18mb' });
+  const mcpJsonParser = express.json({ limit: '72mb' });
   const parseMcpJson = (req: Request, res: Response): Promise<boolean> =>
     new Promise((resolve) => {
       if (req.body !== undefined) { resolve(true); return; }
@@ -2320,7 +2320,7 @@ export function mountMcpEndpoint(
             throw new ProtocolError('INVALID_INPUT', 'limit must be a positive integer.');
           }
           const offset = typeof args.offset === 'number' ? args.offset : 0;
-          const limit = typeof args.limit === 'number' ? Math.min(args.limit, 16_000) : 12_000;
+          const limit = typeof args.limit === 'number' ? Math.min(args.limit, 64_000) : 12_000;
           const slice = rawText.slice(offset, offset + limit);
           toolResult({
             councilId: council.id,
