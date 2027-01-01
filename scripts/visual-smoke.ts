@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
 import { createHubApp, type HubInstance } from '../apps/hub/src/server.js';
 import { MemoryCouncilStore } from '../apps/hub/src/store.js';
 
@@ -98,23 +99,26 @@ export function redactUrlForLog(rawUrl: string): string {
   try { const u = new URL(rawUrl); return `${u.protocol}//${u.host}`; } catch { return '[invalid-url]'; }
 }
 
+const SMOKE_API_SCHEMAS: Record<string, z.ZodTypeAny> = {
+  '/auth/me': z.object({ authenticated: z.literal(false), needsBootstrap: z.literal(false), user: z.null() }),
+  '/api/capabilities': z.object({ needsBootstrap: z.literal(false), googleSignInEnabled: z.boolean(), magicLinkEnabled: z.boolean() }),
+  '/api/demo/councils': z.object({
+    councils: z.array(z.object({ id: z.string().min(1), title: z.string().min(1), status: z.string().min(1), drafts: z.array(z.unknown()) })).min(1),
+    leaderboard: z.array(z.object({
+      seatId: z.string().min(1), vendor: z.string().min(1), modelId: z.string().min(1),
+      councilsParticipated: z.number().finite().min(0), blindWins: z.number().finite().min(0), totalCostUsd: z.number().finite().min(0),
+    })).min(1),
+    roiSummary: z.object({
+      totalCouncils: z.number().int().min(1), acceptedCouncils: z.number().int().min(0),
+      critiquedCouncils: z.number().int().min(0), totalSpendUsd: z.number().finite().min(0),
+      retro: z.object({ totalRated: z.number().int().min(0), heldUp: z.number().int().min(0), mixed: z.number().int().min(0), reversed: z.number().int().min(0) }),
+    }),
+  }),
+};
+
 export function isValidSmokeApiPayload(apiPath: string, payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
-  const obj = payload as Record<string, unknown>;
-  if (apiPath === '/auth/me') {
-    return typeof obj.authenticated === 'boolean' && typeof obj.needsBootstrap === 'boolean'
-      && (obj.user === null || obj.user === undefined || (typeof obj.user === 'object' && !Array.isArray(obj.user)));
-  }
-  if (apiPath === '/api/capabilities') {
-    return typeof obj.needsBootstrap === 'boolean' && typeof obj.googleSignInEnabled === 'boolean' && typeof obj.magicLinkEnabled === 'boolean';
-  }
-  if (apiPath === '/api/demo/councils') {
-    const validCouncils = Array.isArray(obj.councils) && obj.councils.length > 0 && obj.councils.every(
-      (c) => Boolean(c) && typeof c === 'object' && typeof (c as Record<string, unknown>).id === 'string' && typeof (c as Record<string, unknown>).title === 'string',
-    );
-    return validCouncils && Array.isArray(obj.leaderboard) && Boolean(obj.roiSummary) && typeof obj.roiSummary === 'object';
-  }
-  return false;
+  const schema = SMOKE_API_SCHEMAS[apiPath];
+  return schema ? schema.safeParse(payload).success : false;
 }
 
 export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): string {

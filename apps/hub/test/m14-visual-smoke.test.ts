@@ -54,13 +54,20 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
     expect(redactUrlForLog('not a url')).toBe('[invalid-url]');
   });
 
-  it('validates smoke API JSON payloads and fails closed on malformed responses', () => {
+  it('validates smoke API JSON payloads via Zod schemas and fails closed on malformed responses', () => {
     expect(isValidSmokeApiPayload('/auth/me', { authenticated: false, needsBootstrap: false, user: null })).toBe(true);
-    expect(isValidSmokeApiPayload('/auth/me', { ok: true })).toBe(false);
+    expect(isValidSmokeApiPayload('/auth/me', { authenticated: true, needsBootstrap: false, user: null })).toBe(false);
+    expect(isValidSmokeApiPayload('/auth/me', { authenticated: false, needsBootstrap: true, user: null })).toBe(false);
     expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false, googleSignInEnabled: false, magicLinkEnabled: false })).toBe(true);
-    expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false })).toBe(false);
-    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [{ id: 'CI-DEMO-ARCH', title: 'Demo' }], leaderboard: [], roiSummary: {} })).toBe(true);
-    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [{ id: 'CI-DEMO-ARCH' }] })).toBe(false);
+    expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: true, googleSignInEnabled: false, magicLinkEnabled: false })).toBe(false);
+    const validDemo = {
+      councils: [{ id: 'CI-DEMO-ARCH', title: 'Demo', status: 'accepted', drafts: [] }],
+      leaderboard: [{ seatId: 'claude', vendor: 'anthropic', modelId: 'claude-sonnet', councilsParticipated: 3, blindWins: 1, totalCostUsd: 0.42 }],
+      roiSummary: { totalCouncils: 3, acceptedCouncils: 2, critiquedCouncils: 2, totalSpendUsd: 1.2, retro: { totalRated: 1, heldUp: 1, mixed: 0, reversed: 0 } },
+    };
+    expect(isValidSmokeApiPayload('/api/demo/councils', validDemo)).toBe(true);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { ...validDemo, leaderboard: [] })).toBe(false);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { ...validDemo, roiSummary: { totalCouncils: 0 } })).toBe(false);
     expect(isValidSmokeApiPayload('/api/unknown', { ok: true })).toBe(false);
   });
 
