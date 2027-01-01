@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { HubInstance } from '../src/server.js';
 import {
@@ -39,6 +39,7 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
     expect(() => assertSafeSmokeBaseUrl('file:///etc/passwd', true)).toThrow(/Unsupported URL protocol/i);
     expect(() => assertSafeSmokeBaseUrl('javascript:alert(1)', true)).toThrow(/Unsupported URL protocol/i);
     expect(() => assertSafeSmokeBaseUrl('http://user:pass@127.0.0.1:8787', false)).toThrow(/credentials/i);
+    expect(() => assertSafeSmokeBaseUrl('http://user:supersecret@bad host:8787', false)).not.toThrow(/supersecret/);
     expect(() => assertSafeSmokeBaseUrl('http://127.0.0.1:8787/?foo=bar', false)).toThrow(/query parameters/i);
 
     expect(isAllowedSmokeRequestUrl('http://127.0.0.1:8787/demo', false, true)).toBe(true);
@@ -58,23 +59,14 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
   });
 
   describe('startEphemeralHub visual smoke routes', () => {
-    let tmpRoot: string;
-    let hub: HubInstance;
-    let baseUrl: string;
-
+    let tmpRoot: string, hub: HubInstance, baseUrl: string;
     beforeAll(async () => {
       tmpRoot = mkdtempSync(join(tmpdir(), 'councilit-visual-smoke-'));
       mkdirSync(join(tmpRoot, 'apps', 'web', 'dist'), { recursive: true });
       writeFileSync(join(tmpRoot, 'apps', 'web', 'dist', 'index.html'), '<!doctype html><html><body>ok</body></html>');
-      const booted = await startEphemeralHub(tmpRoot);
-      hub = booted.hub;
-      baseUrl = booted.baseUrl;
+      ({ hub, baseUrl } = await startEphemeralHub(tmpRoot));
     });
-
-    afterAll(async () => {
-      await hub.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    });
+    afterAll(async () => { await hub.close(); rmSync(tmpRoot, { recursive: true, force: true }); });
 
     it('boots pre-bootstrapped so / renders LandingView and serves core routes with HTTP 200', async () => {
       const healthRes = await fetch(`${baseUrl}/health`);
@@ -83,6 +75,8 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
 
       const authMe = (await (await fetch(`${baseUrl}/auth/me`)).json()) as { authenticated: boolean; needsBootstrap: boolean };
       expect(authMe).toMatchObject({ authenticated: false, needsBootstrap: false });
+      const caps = (await (await fetch(`${baseUrl}/api/capabilities`)).json()) as { needsBootstrap: boolean };
+      expect(caps.needsBootstrap).toBe(false);
 
       const demoRes = await fetch(`${baseUrl}/api/demo/councils`);
       expect(demoRes.status).toBe(200);
@@ -90,6 +84,11 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
 
       expect((await fetch(`${baseUrl}/privacy`)).status).toBe(200);
       expect((await fetch(`${baseUrl}/terms`)).status).toBe(200);
+      if (existsSync(resolve(import.meta.dirname, '../../web/dist/index.html'))) {
+        const landingRes = await fetch(`${baseUrl}/`);
+        expect(landingRes.status).toBe(200);
+        expect(await landingRes.text()).toContain('<div id="root">');
+      }
     });
 
     it('fails with a clear build hint when apps/web/dist/index.html is missing', async () => {

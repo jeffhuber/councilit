@@ -18,7 +18,7 @@ export interface VisualSmokeCheckSpec {
   path: string;
   viewports: readonly SmokeViewportName[];
   captureScreenshot: boolean;
-  waitForApiPath?: string;
+  waitForApiPaths?: readonly string[];
   requiredSelectors: readonly string[];
   requiredBrandText?: string;
   requiredHeadingPattern?: RegExp;
@@ -26,10 +26,10 @@ export interface VisualSmokeCheckSpec {
 }
 
 export const CORE_CONSUMER_CHECKS: readonly VisualSmokeCheckSpec[] = [
-  { id: 'landing', path: '/', viewports: ['desktop', 'mobile'], captureScreenshot: true, requiredSelectors: ['.brand-mark', 'h1', 'textarea'], requiredBrandText: 'Council It' },
+  { id: 'landing', path: '/', viewports: ['desktop', 'mobile'], captureScreenshot: true, waitForApiPaths: ['/auth/me', '/api/capabilities'], requiredSelectors: ['.brand-mark', 'h1', 'textarea'], requiredBrandText: 'Council It' },
   {
     id: 'demo', path: '/demo', viewports: ['desktop', 'mobile'], captureScreenshot: true,
-    waitForApiPath: '/api/demo/councils', requiredSelectors: ['.brand-mark', 'main', 'main h1, main h2'],
+    waitForApiPaths: ['/api/demo/councils'], requiredSelectors: ['.brand-mark', 'main', 'main h1, main h2'],
     requiredBrandText: 'Council It', forbiddenText: ['Unable to load interactive demo.', 'Loading Council It Interactive Demo...'],
   },
   { id: 'privacy', path: '/privacy', viewports: ['desktop'], captureScreenshot: false, requiredSelectors: ['main', 'h1'], requiredHeadingPattern: /Privacy Policy/i },
@@ -94,11 +94,15 @@ export function parseVisualSmokeArgs(argv: readonly string[]): VisualSmokeArgs {
   return args;
 }
 
+function redactUrlForLog(rawUrl: string): string {
+  try { const u = new URL(rawUrl); return `${u.protocol}//${u.host}${u.pathname}`; } catch { return '[invalid-url]'; }
+}
+
 export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) throw new Error('Base URL cannot be empty');
   let parsed: URL;
-  try { parsed = new URL(trimmed); } catch { throw new Error(`Invalid base URL: ${rawUrl}`); }
+  try { parsed = new URL(trimmed); } catch { throw new Error('Invalid base URL syntax'); }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error(`Unsupported URL protocol "${parsed.protocol}"; expected http: or https:`);
   if (parsed.username || parsed.password) throw new Error('Base URL must not contain embedded credentials');
   if (parsed.search || parsed.hash) throw new Error('Base URL must not include query parameters or fragments');
@@ -152,20 +156,16 @@ interface PwResp { url(): string; status(): number }
 interface PwFetchResp { status(): number; headers(): Record<string, string> }
 interface PwRoute {
   request(): { url(): string; isNavigationRequest(): boolean };
-  fetch(opts: { maxRedirects: number }): Promise<PwFetchResp>;
+  fetch(opts: { maxRedirects: number; timeout?: number }): Promise<PwFetchResp>;
   fulfill(opts: { response: PwFetchResp }): Promise<void>;
-  continue(): Promise<void>;
-  abort(code?: string): Promise<void>;
+  continue(): Promise<void>; abort(code?: string): Promise<void>;
 }
 interface PwLocator { first(): PwLocator; waitFor(opts: { state: 'visible'; timeout: number }): Promise<void>; textContent(opts?: { timeout: number }): Promise<string | null> }
 interface PwPage {
-  url(): string;
-  on(event: 'pageerror', cb: (err: Error) => void): void;
-  on(event: 'response', cb: (res: PwResp) => void): void;
+  url(): string; locator(selector: string): PwLocator; evaluate<T>(fn: () => T): Promise<T>;
+  on(event: 'pageerror', cb: (err: Error) => void): void; on(event: 'response', cb: (res: PwResp) => void): void;
   goto(url: string, opts: { waitUntil: 'domcontentloaded'; timeout: number }): Promise<PwResp | null>;
   waitForResponse(pred: (res: PwResp) => boolean, opts: { timeout: number }): Promise<PwResp>;
-  locator(selector: string): PwLocator;
-  evaluate<T>(fn: () => T): Promise<T>;
   screenshot(opts: { path: string; fullPage: boolean; timeout: number }): Promise<Buffer>;
 }
 interface PwContext { route(pattern: string, handler: (route: PwRoute) => Promise<void> | void): Promise<void>; newPage(): Promise<PwPage>; close(): Promise<void> }
@@ -193,64 +193,61 @@ async function runSingleCheck(
     if (left <= 0) throw new Error(`Check timed out after ${timeoutMs}ms`);
     return left;
   };
-  const context = await browser.newContext({ viewport: SMOKE_VIEWPORTS[viewport] });
-  const pageErrors: string[] = [];
-  const serverErrors: string[] = [];
-  const blockedNavs: string[] = [];
+  let context: PwContext | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let status: number | null = null;
   let overflowPx = 0;
   let screenshotPath: string | null = null;
 
-  try {
+  const work = (async (): Promise<VisualSmokeResult> => {
+    context = await browser.newContext({ viewport: SMOKE_VIEWPORTS[viewport] });
+    const pageErrors: string[] = [];
+    const serverErrors: string[] = [];
+    const blockedNavs: string[] = [];
     if (!allowRemote) {
       await context.route('**/*', async (route) => {
-        const req = route.request();
-        const isNav = req.isNavigationRequest();
+        const req = route.request(), isNav = req.isNavigationRequest();
         if (!isAllowedSmokeRequestUrl(req.url(), false, isNav)) {
-          if (isNav) blockedNavs.push(req.url());
-          await route.abort('blockedbyclient');
-          return;
+          if (isNav) blockedNavs.push(redactUrlForLog(req.url()));
+          await route.abort('blockedbyclient'); return;
         }
         if (!/^https?:/i.test(req.url())) { await route.continue(); return; }
         try {
-          const res = await route.fetch({ maxRedirects: 0 });
+          const res = await route.fetch({ maxRedirects: 0, timeout: Math.max(1, deadline - Date.now()) });
           const loc = res.headers()['location'];
           if (res.status() >= 300 && res.status() < 400 && loc) {
             const target = new URL(loc, req.url()).toString();
             if (!isAllowedSmokeRequestUrl(target, false, isNav)) {
-              if (isNav) blockedNavs.push(target);
-              await route.abort('blockedbyclient');
-              return;
+              if (isNav) blockedNavs.push(redactUrlForLog(target));
+              await route.abort('blockedbyclient'); return;
             }
           }
           await route.fulfill({ response: res });
-        } catch {
-          await route.abort('failed');
-        }
+        } catch { await route.abort('failed'); }
       });
     }
     const page = await context.newPage();
     page.on('pageerror', (err) => pageErrors.push(err.message || String(err)));
-    page.on('response', (res) => { if (res.status() >= 500) serverErrors.push(`${res.status()} ${res.url()}`); });
+    page.on('response', (res) => { if (res.status() >= 500) serverErrors.push(`${res.status()} ${redactUrlForLog(res.url())}`); });
     const assertNoRuntimeErrors = () => {
       if (blockedNavs.length > 0) throw new Error(`Blocked non-loopback navigation: ${blockedNavs[0]}`);
       if (pageErrors.length > 0) throw new Error(`Page errors: ${pageErrors.slice(0, 2).join('; ')}`);
       if (serverErrors.length > 0) throw new Error(`HTTP 5xx responses: ${serverErrors.slice(0, 2).join('; ')}`);
     };
 
-    let apiError: unknown = null;
-    const expectedApiPath = spec.waitForApiPath ? new URL(spec.waitForApiPath, `${baseUrl}/`).pathname : null;
-    const apiPromise = expectedApiPath
-      ? page.waitForResponse((r) => {
-          try { return new URL(r.url()).pathname === expectedApiPath && r.status() === 200; } catch { return false; }
-        }, { timeout: remainingMs() }).catch((err) => { apiError = err; return null; })
-      : null;
+    const apiErrors: unknown[] = [];
+    const apiPromises = (spec.waitForApiPaths ?? []).map((p) => {
+      const expectedPath = new URL(p, `${baseUrl}/`).pathname;
+      return page.waitForResponse((r) => {
+        try { return new URL(r.url()).pathname === expectedPath && r.status() === 200; } catch { return false; }
+      }, { timeout: remainingMs() }).catch((err) => { apiErrors.push(err); return null; });
+    });
 
     const response = await page.goto(`${baseUrl}${spec.path}`, { waitUntil: 'domcontentloaded', timeout: remainingMs() });
-    if (!isAllowedSmokeRequestUrl(page.url(), allowRemote, true)) throw new Error(`Redirected to disallowed URL: ${page.url()}`);
+    if (!isAllowedSmokeRequestUrl(page.url(), allowRemote, true)) throw new Error(`Redirected to disallowed URL: ${redactUrlForLog(page.url())}`);
     status = response?.status() ?? null;
     if (status === null || status >= 400) throw new Error(`Expected HTTP 2xx/3xx, got ${status ?? 'no response'}`);
-    if (apiPromise) { await apiPromise; if (apiError) throw apiError; }
+    if (apiPromises.length > 0) { await Promise.all(apiPromises); if (apiErrors.length > 0) throw apiErrors[0]; }
 
     for (const selector of spec.requiredSelectors) {
       await page.locator(selector).first().waitFor({ state: 'visible', timeout: remainingMs() });
@@ -282,10 +279,19 @@ async function runSingleCheck(
       assertNoRuntimeErrors();
     }
     return { checkId: spec.id, viewport, path: spec.path, ok: true, status, overflowPx, latencyMs: Date.now() - started, screenshotPath, detail: 'ok' };
+  })();
+  work.catch(() => undefined);
+
+  try {
+    const timeoutGuard = new Promise<never>((_, rej) => {
+      timer = setTimeout(() => rej(new Error(`Check timed out after ${timeoutMs}ms`)), timeoutMs);
+    });
+    return await Promise.race([work, timeoutGuard]);
   } catch (err) {
     return { checkId: spec.id, viewport, path: spec.path, ok: false, status, overflowPx, latencyMs: Date.now() - started, screenshotPath, detail: err instanceof Error ? err.message : String(err) };
   } finally {
-    await context.close().catch(() => undefined);
+    if (timer) clearTimeout(timer);
+    await (context as PwContext | null)?.close().catch(() => undefined);
   }
 }
 
@@ -309,15 +315,12 @@ export async function runVisualSmoke(argv: readonly string[]): Promise<number> {
   const outDir = args.outDir ? resolve(args.outDir) : null;
   const pw = await loadPlaywright();
 
-  let ephemeralHub: HubInstance | null = null;
-  let browser: PwBrowser | null = null;
+  let ephemeralHub: HubInstance | null = null, browser: PwBrowser | null = null;
   try {
     if (!baseUrl) { const booted = await startEphemeralHub(); ephemeralHub = booted.hub; baseUrl = booted.baseUrl; }
     browser = await pw.chromium.launch({ headless: true });
     const results: VisualSmokeResult[] = [];
-    for (const { spec, viewport } of targets) {
-      results.push(await runSingleCheck(browser, baseUrl, spec, viewport, args.timeoutMs, outDir, args.allowRemote));
-    }
+    for (const { spec, viewport } of targets) results.push(await runSingleCheck(browser, baseUrl, spec, viewport, args.timeoutMs, outDir, args.allowRemote));
     console.log(formatSummaryTable(results));
     const passed = results.filter((r) => r.ok).length;
     console.log(JSON.stringify({ baseUrl, passed, failed: results.length - passed, total: results.length, outDir }));
