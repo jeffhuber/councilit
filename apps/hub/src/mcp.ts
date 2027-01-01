@@ -37,6 +37,7 @@ import {
   recallDecisionMemory,
   recordOrchestratorHandoff,
   recoverChairAssignment,
+  recoverFailedProposers,
   retireExpiredAssignments,
   scanSensitiveData,
   sha256,
@@ -526,14 +527,15 @@ const MCP_TOOLS = [
   },
   {
     name: 'council_recover',
-    title: 'Recover Stalled Chair Assignment (Owner)',
-    description: 'Owner-only non-destructive Chair recovery: retries or reassigns the Chair without incrementing brief_revision or invalidating Round 1 proposals.',
+    title: 'Recover Stalled Chair or Failed Proposers (Owner)',
+    description: 'Owner-only non-destructive recovery: retries/reassigns the Chair or retries failed Round 1 proposers without incrementing brief_revision, duplicating spend, or discarding sealed proposals.',
     inputSchema: {
       type: 'object',
       properties: {
         council_id: { type: 'string' },
-        action: { type: 'string', enum: ['retry_assignment', 'reassign_chair'] },
+        action: { type: 'string', enum: ['retry_assignment', 'reassign_chair', 'retry_proposers'] },
         chair: { type: 'string', description: 'Target Chair when action=reassign_chair: hub-chair, runner_cli, ollama, or explicit seat ID.' },
+        seat_ids: { type: 'array', items: { type: 'string' }, description: 'Optional subset of failed Round 1 proposer seat IDs to retry when action=retry_proposers (defaults to all failed/timed-out proposers).' },
         expected_brief_revision: { type: 'number' },
         allow_paid_cloud_seats: { type: 'boolean', description: 'Explicit opt-in when switching a non-paid council to hub-chair.' },
         budget_cap_usd: { type: 'number', description: 'Explicit positive USD spend cap required when enabling hub-chair on a $0 budget council.' },
@@ -2542,11 +2544,40 @@ export function mountMcpEndpoint(
       }
 
       if (toolName === 'council_recover') {
-        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can recover a council Chair.');
+        if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', 'Only the owner can recover a council.');
         const councilId = String(args.council_id ?? '');
         const action = String(args.action ?? '');
-        if (action !== 'retry_assignment' && action !== 'reassign_chair') {
-          throw new ProtocolError('INVALID_INPUT', 'action must be retry_assignment or reassign_chair.');
+        if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers') {
+          throw new ProtocolError('INVALID_INPUT', 'action must be retry_assignment, reassign_chair, or retry_proposers.');
+        }
+        if (args.expected_brief_revision !== undefined && (!Number.isInteger(args.expected_brief_revision) || Number(args.expected_brief_revision) < 1)) {
+          throw new ProtocolError('INVALID_INPUT', 'expected_brief_revision must be a positive integer.');
+        }
+        if (action === 'retry_proposers') {
+          let seatIds: string[] | undefined;
+          if (args.seat_ids !== undefined) {
+            if (!Array.isArray(args.seat_ids) || args.seat_ids.length === 0 || !args.seat_ids.every((s) => typeof s === 'string' && s.trim().length > 0)) {
+              throw new ProtocolError('INVALID_INPUT', 'seat_ids must be a non-empty array of proposer seat IDs.');
+            }
+            seatIds = args.seat_ids.map((s) => s.trim());
+          }
+          const outcome = await mutateCouncilCas(councilId, 'council.proposers_retried', authCtx.seatId, (council) => {
+            checkRoomScope(authCtx, council, 'owner_control');
+            return recoverFailedProposers(council, {
+              seatIds,
+              expectedBriefRevision: args.expected_brief_revision as number | undefined,
+            });
+          });
+          const wakes = await safeDispatchWake({
+            eventType: 'council.round_opened',
+            council: outcome.council,
+            targetSeats: outcome.value.retriedSeatIds,
+            detail: `Retried failed Round 1 proposer(s) [${outcome.value.retriedSeatIds.join(', ')}] on ${outcome.council.id} (brief_rev=${outcome.council.briefRevision}).`,
+            idempotencySalt: `retry_proposers:${outcome.value.assignmentIds.join(',')}`,
+          });
+          deps.onHostedCloudTrigger?.(outcome.council);
+          toolResult({ recovered: true, action, ...outcome.value, wakes });
+          return;
         }
         const outcome = await mutateCouncilCas(councilId, 'council.recovered', authCtx.seatId, (council) => {
           checkRoomScope(authCtx, council, 'owner_control');
