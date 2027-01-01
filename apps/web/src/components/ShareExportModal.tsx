@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { Council } from '@councilit/shared';
 import { AlertTriangle, Check, Copy, ExternalLink, Link2, Trash2, X } from 'lucide-react';
+import { DecisionCardPreview } from './DecisionCard';
 
 export interface GoogleDocConflict { message?: string; docUrl?: string; docId?: string; diffSummary?: string; }
 interface ShareLinkRow { id: string; mode?: 'executive' | 'dossier'; scope?: 'executive' | 'dossier'; expiresAt: string; revokedAt?: string | null; }
@@ -117,6 +118,9 @@ export function ShareExportModal({ open, mode, council, authHeaders, conflict, o
                     <button type="button" className="btn btn-sm" disabled={busyKey === `rev:${l.id}`} onClick={() => void mutateLink(`rev:${l.id}`, `/${encodeURIComponent(l.id)}`, 'DELETE')}><Trash2 size={12} /> {busyKey === `rev:${l.id}` ? 'Revoking...' : 'Revoke'}</button>
                   </div>
                 ))}
+            </div>
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+              <DecisionCardPreview council={council} />
             </div>
           </>
         )) : (
