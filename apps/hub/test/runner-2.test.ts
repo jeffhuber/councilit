@@ -4,7 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
-import { isExecutableInPath, probeLocalCapabilities, resolveJobToken, RUNNER_VERSION } from '../../runner/src/index.js';
+import {
+  buildClaudeVisionStreamInput,
+  buildSeatCliArgs,
+  compactAttachmentText,
+  downloadCouncilAttachments,
+  isExecutableInPath,
+  probeLocalCapabilities,
+  resolveJobToken,
+  RUNNER_VERSION,
+} from '../../runner/src/index.js';
 import { createHubApp, type HubInstance } from '../src/server.js';
 import { MemoryCouncilStore } from '../src/store.js';
 
@@ -203,5 +212,46 @@ describe('Milestone 5a Runner 2.0: Ephemeral Per-Turn Tokens & Capability Handsh
     expect(caps).toEqual({ claude: true, agy: false, codex: false, ollama: true, ollamaModels: ['qwen2.5:14b', 'llama3.3:70b'] });
     const unreachable = await probeLocalCapabilities({ pathEnv: binDir, ollamaHost: 'http://127.0.0.1:11434', fetchTagsImpl: async () => { throw new Error('ECONNREFUSED'); } });
     expect(unreachable).toEqual({ claude: true, agy: false, codex: false, ollama: false, ollamaModels: [] });
+  });
+
+  it('unlocks read-only web search & thorough flags on local CLIs, preserves >30k text, and stages raw PDFs for claude/agy (M12.5d-1)', async () => {
+    const claudeWeb = buildSeatCliArgs('claude', { hasRichMedia: true, allowWebGrounding: true, thorough: true });
+    expect(claudeWeb[claudeWeb.indexOf('--tools') + 1]).toBe('WebSearch');
+    expect(claudeWeb).toContain('--allowedTools');
+    expect(claudeWeb).not.toContain('Read');
+    expect(claudeWeb).not.toContain('WebFetch');
+
+    const claudeConf = buildSeatCliArgs('claude', { hasRichMedia: false, allowWebGrounding: false });
+    expect(claudeConf[claudeConf.indexOf('--tools') + 1]).toBe('');
+    expect(claudeConf).not.toContain('--allowedTools');
+
+    const codexWeb = buildSeatCliArgs('codex', { allowWebGrounding: true, isolatedCwd: '/tmp/x' });
+    expect(codexWeb).toContain('web_search="live"');
+    const codexConf = buildSeatCliArgs('codex', { allowWebGrounding: false, isolatedCwd: '/tmp/x' });
+    expect(codexConf).toContain('web_search="disabled"');
+
+    const agyThorough = buildSeatCliArgs('agy', { hasStagedFiles: true, thorough: true });
+    expect(agyThorough[agyThorough.indexOf('--effort') + 1]).toBe('high');
+
+    // Text attachments up to 500k are preserved (no 30k truncation)
+    const bigText = Buffer.from('X'.repeat(60_000), 'utf8');
+    expect(compactAttachmentText(bigText).length).toBe(60_000);
+
+    // Raw PDF downloaded only when preferRawPdf=true AND Hub explicitly marks allowRawPdf=true (never email-intake)
+    const fetchedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (url) => {
+      fetchedUrls.push(String(url));
+      return new Response(Buffer.from('%PDF-1.4\nbody'), { status: 200 });
+    };
+    const rawStaged = await downloadCouncilAttachments('tok', 'CI-1', [{ id: 'att_1234abcd', filename: 'spec.pdf', mimeType: 'application/pdf', placeholder: 'attachment:att_1234abcd', allowRawPdf: true }], mockFetch, 'http://localhost:8787', true);
+    expect(fetchedUrls[0]).toBe('http://localhost:8787/api/councils/CI-1/attachments/att_1234abcd');
+    expect(rawStaged.documents?.length).toBe(1);
+    const streamPayload = JSON.parse(buildClaudeVisionStreamInput('Analyze', [], rawStaged.documents)) as { message: { content: Array<{ type: string }> } };
+    expect(streamPayload.message.content.some((b) => b.type === 'document')).toBe(true);
+
+    const emailPdfStaged = await downloadCouncilAttachments('tok', 'CI-1', [{ id: 'att_1234abcd', filename: 'email.pdf', mimeType: 'application/pdf', placeholder: 'attachment:att_1234abcd', allowRawPdf: false }], mockFetch, 'http://localhost:8787', true);
+    expect(fetchedUrls[1]).toBe('http://localhost:8787/api/councils/CI-1/attachments/att_1234abcd?format=text');
+    expect(emailPdfStaged.documents?.length).toBe(0);
+    expect(emailPdfStaged.textEvidence.length).toBe(1);
   });
 });
