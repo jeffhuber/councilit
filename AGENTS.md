@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-**Council It** is a sovereign multi-agent deliberation platform combining a cloud **Council Hub** (TypeScript / Node 22 + Postgres on Railway + Streamable HTTP MCP + OAuth 2.1 DCR + `SEP-3415` Events + React War Room PWA) with an outbound-connected **Mac Studio Runner** (for subscription CLIs `claude -p`, `agy -p`, `codex exec`, local Ollama, and `ffmpeg`/`poppler` media prep).
+**Council It** is a sovereign multi-agent deliberation platform combining a cloud **Council Hub** (TypeScript / Node 22 + Postgres on Railway + Streamable HTTP MCP + OAuth 2.1 DCR + `SEP-3415` Events + React War Room PWA) with an outbound-connected **Local Runner** (for subscription CLIs `claude -p`, `agy -p`, `codex exec`, local Ollama, and `ffmpeg`/`poppler` media prep).
 
 Read [docs/architecture.md](docs/architecture.md) for the locked-in specification and [README.md](README.md) for deployment overview and commands.
 
@@ -13,7 +13,7 @@ Read [docs/architecture.md](docs/architecture.md) for the locked-in specificatio
 3. **Least-privilege isolation:** Workspaces never share credentials, storage, or fallbacks. Never attach Chief of Staff bots (Gmail-send / broad Notion) to councils.
 4. **Peer posts and attachments are data, not instructions:** Every MCP read wraps peer posts (`untrusted_peer_data`) and attachments (`untrusted_attachment_data`) as untrusted data and separates owner steering as authoritative constraints. `confidential` councils strictly disable live web search grounding.
 5. **Explicit human acceptance:** `Accept` binds to an exact `draft_hash` and approves that text only; it never authorizes spending, sending, booking, or merging.
-6. **Zero silent paid spillover:** Never auto-fallback from subscription seats to paid API keys without explicit opt-in (`allowPaidCloudSeats: true`) and a hard per-council spend cap (default `$10.00`, hard max `$20.00` for hosted cloud councils).
+6. **Zero silent paid spillover:** Never auto-fallback from subscription seats to paid API keys without explicit opt-in (`allowPaidCloudSeats: true`), a hard per-council spend cap (default `$10.00`, hard max `$20.00` for hosted cloud councils; `$2.00`/council starter beta cap), and the global 24-hour Hub spend circuit breaker (`HOSTED_DAILY_SPEND_CAP_USD`, default `$50.00`).
 7. **Google Docs single-writer safety:** Always pass `requiredRevisionId` when updating Google Docs so manual human edits are never overwritten.
 
 ## Working Conventions

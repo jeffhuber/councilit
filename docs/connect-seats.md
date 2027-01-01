@@ -86,10 +86,12 @@ Verify `"schemaVersion": "016_m11_invites_and_quotas"` at [https://councilit.ai/
 For zero-setup web councils (for team members on the web or when the local runner is offline), configure **either** a single-key gateway **or** direct provider API keys on Railway `councilit-hub` (per-vendor precedence: `direct > vercel_ai_gateway > openrouter`):
 
 * **Single-Key Gateways (Fastest):** `AI_GATEWAY_API_KEY` (Vercel AI Gateway) or `OPENROUTER_API_KEY` (OpenRouter)
-* **Direct Provider Overrides:**
-  * `ANTHROPIC_API_KEY` (default model: `claude-sonnet-4-6`, override via `HOSTED_ANTHROPIC_MODEL`)
-  * `OPENAI_API_KEY` (default model: `gpt-4.1-mini`, override via `HOSTED_OPENAI_MODEL`)
-  * `GEMINI_API_KEY` (default model: `gemini-2.5-flash`, override via `HOSTED_GEMINI_MODEL`)
+* **Direct Provider Overrides (Thorough councils automatically upgrade to `HOSTED_THOROUGH_MODELS`: `claude-opus-4-6`, `gpt-4.1`, `gemini-2.5-pro`, `grok-4` unless explicitly overridden):**
+  * `ANTHROPIC_API_KEY` (quick default: `claude-sonnet-4-6`, override via `HOSTED_ANTHROPIC_MODEL`)
+  * `OPENAI_API_KEY` (quick default: `gpt-4.1-mini`, override via `HOSTED_OPENAI_MODEL`)
+  * `GEMINI_API_KEY` (quick default: `gemini-2.5-flash`, override via `HOSTED_GEMINI_MODEL`)
+  * `XAI_API_KEY` (default: `grok-4`, override via `HOSTED_XAI_MODEL`; setting `XAI_API_KEY` automatically adds Grok as a 4th hosted seat alongside Claude, OpenAI, and Gemini)
+* **Daily Spend Circuit Breaker:** `HOSTED_DAILY_SPEND_CAP_USD` (default `$50.00` global 24-hour Hub hosted spend ceiling).
 
 Hosted cloud seats require explicit opt-in (`allowPaidCloudSeats: true`), enforce a hard per-council ceiling (default `$10.00`, hard max `$20.00`) with CAS-persisted reservations, support **Quick** (Round 1 -> Draft v1) and **Thorough** (adds Round-2 peer critique -> Draft v2) modes, and support opt-in **Live Web Grounding** (`enableWebGrounding: true`, strictly disabled when `dataClass === 'confidential'`) plus **Verify Crux** on `needs_evidence`. They never silently fall back across providers or from local subscription seats. Verify active provider routing and run live smoke checks from `/settings` (`GET /api/capabilities`), or run `npm run smoke:providers` (add `-- --grounding` to also test live web search) on demand from the repo root.
 

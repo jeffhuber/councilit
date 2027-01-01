@@ -36,10 +36,11 @@ Leave `COUNCIL_OWNER_EMAILS` empty on first deploy to use the interactive browse
 Hosted cloud seats let you convene multi-vendor councils from the browser without running a local machine. Configure **either** a single-key gateway **or** direct provider keys in Railway Variables / `.env.local`:
 
 * **Single-Key Gateways (Fastest Setup):**
-  * `AI_GATEWAY_API_KEY` — Routes Anthropic, OpenAI, and Gemini seats through **Vercel AI Gateway** (`ai-gateway.vercel.sh`).
-  * `OPENROUTER_API_KEY` — Routes Anthropic, OpenAI, and Gemini seats through **OpenRouter** (`openrouter.ai`), including optional live web grounding (`plugins: web`) with automatic HTTP 400 fallback.
+  * `AI_GATEWAY_API_KEY` — Routes Anthropic, OpenAI, Gemini, and xAI seats through **Vercel AI Gateway** (`ai-gateway.vercel.sh`).
+  * `OPENROUTER_API_KEY` — Routes Anthropic, OpenAI, Gemini, and xAI seats through **OpenRouter** (`openrouter.ai`), including optional live web grounding (`plugins: web`) with automatic HTTP 400 fallback.
 * **Direct Provider Keys (Optional Overrides):**
-  * `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` (with optional `HOSTED_ANTHROPIC_MODEL`, `HOSTED_OPENAI_MODEL`, `HOSTED_GEMINI_MODEL` overrides).
+  * `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and `XAI_API_KEY` (with optional `HOSTED_ANTHROPIC_MODEL`, `HOSTED_OPENAI_MODEL`, `HOSTED_GEMINI_MODEL`, `HOSTED_XAI_MODEL` overrides; setting `XAI_API_KEY` auto-enables Grok as a 4th hosted seat).
+  * `HOSTED_DAILY_SPEND_CAP_USD` — Global 24-hour hosted spend circuit breaker (default `$50.00`).
 
 ### Precedence & Budget Cap Invariants
 
