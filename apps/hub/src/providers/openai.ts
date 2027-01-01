@@ -69,6 +69,8 @@ export async function callOpenAiProvider(
 ): Promise<LlmCallResult> {
   if (!ctx.apiKey) throw new Error('OPENAI_API_KEY not configured');
   const isReasoningModel = /^(o\d|gpt-5)/i.test(ctx.modelId);
+  const reasoningEffort = ctx.thorough ? (ctx.maxOutputTokens >= 6000 ? 'medium' : 'low') : 'minimal';
+  const maxSearchCalls = ctx.thorough ? 8 : 3;
   if (ctx.useWebSearch && ctx.images.length === 0) {
     const respRes = await ctx.fetchImpl('https://api.openai.com/v1/responses', {
       method: 'POST',
@@ -77,9 +79,9 @@ export async function callOpenAiProvider(
       body: JSON.stringify({
         model: ctx.modelId,
         max_output_tokens: ctx.maxOutputTokens,
-        ...(isReasoningModel ? { reasoning: { effort: 'minimal' } } : {}),
+        ...(isReasoningModel ? { reasoning: { effort: reasoningEffort } } : {}),
         tools: [{ type: 'web_search_preview' }],
-        max_tool_calls: 3,
+        max_tool_calls: maxSearchCalls,
         instructions: ctx.systemPrompt,
         input: ctx.userPrompt,
         text: { format: { type: 'json_schema', ...ctx.responseFormat.json_schema } },
@@ -123,7 +125,7 @@ export async function callOpenAiProvider(
       model: ctx.modelId,
       max_completion_tokens: ctx.maxOutputTokens,
       response_format: ctx.responseFormat,
-      ...(isReasoningModel ? { reasoning_effort: 'minimal' } : {}),
+      ...(isReasoningModel ? { reasoning_effort: reasoningEffort } : {}),
       messages: [
         { role: 'system', content: ctx.systemPrompt },
         {

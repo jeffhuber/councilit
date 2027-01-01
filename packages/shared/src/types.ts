@@ -504,6 +504,25 @@ export interface DecisionRoiSummary {
   };
 }
 
+export type SeatLimitationCode =
+  | 'PROVIDER_PAGE_LIMIT'
+  | 'PROVIDER_SIZE_LIMIT'
+  | 'PROVIDER_MEDIA_CAP'
+  | 'UNSUPPORTED_MEDIA'
+  | 'CONTEXT_OVERFLOW';
+
+export interface SeatLimitation {
+  seatId: string;
+  vendor: string;
+  code: SeatLimitationCode;
+  disposition: 'degraded_fallback' | 'declined_participation';
+  attachmentIds: string[];
+  message: string;
+  briefRevision?: number;
+  manifestRevision?: number;
+  recordedAt: string;
+}
+
 export interface Council {
   id: string;
   workspaceId: WorkspaceId;
@@ -554,6 +573,7 @@ export interface Council {
       omitted: string[];
     }
   >;
+  seatLimitations?: Record<string, SeatLimitation[]>;
   seatCursors: Record<string, number>;
   seatMetrics: Record<string, SeatRunMetrics>;
   evaluations: SeatEvaluation[];
