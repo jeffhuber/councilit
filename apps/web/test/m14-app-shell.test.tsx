@@ -1,8 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { StudioTopbar } from '../src/components/StudioTopbar';
 
 const APP_TSX_PATH = resolve(import.meta.dirname, '../src/App.tsx');
+const TOPBAR_TSX_PATH = resolve(import.meta.dirname, '../src/components/StudioTopbar.tsx');
 const LAZY_COMPONENTS = [
   'AdminAccessModal',
   'BootstrapWizard',
@@ -56,7 +60,8 @@ describe('App.tsx Lazy Splitting, Mobile Shell & Sign-Out Cleanup (M14.3m + M14.
     expect(src).toContain("from './components/BottomSheet'");
     expect(src).toContain('user.isAdmin || Boolean(user.finalizeWorkspaces?.includes(activeCouncil.workspaceId))');
     expect(src).toContain("activeCouncil.status !== 'accepted'");
-    expect(src).toContain('disabled={!canAcceptActiveDraft}');
+    expect(src).toContain('canAcceptActiveDraft={canAcceptActiveDraft}');
+    expect(readFileSync(TOPBAR_TSX_PATH, 'utf8')).toContain('disabled={!canAcceptActiveDraft}');
     expect(src).toMatch(/\{sidebarCollapsed\s*&&\s*\(\s*<MobileBottomBar/);
     expect(src).toContain('canAccept={canAcceptActiveDraft}');
     expect(src).toContain('onOpenExport={() => setMobileExportSheetOpen(true)}');
@@ -72,5 +77,22 @@ describe('App.tsx Lazy Splitting, Mobile Shell & Sign-Out Cleanup (M14.3m + M14.
     expect(src).toContain("action: 'retry_assignment' | 'reassign_chair' | 'open_critique'");
     expect(src).toContain('budgetCapUsd?: number');
     expect(src).not.toMatch(/import\s+(?!type\b)[^;]*\s+from\s+['"]@councilit\/shared['"]/);
+  });
+
+  it('renders StudioTopbar status, export menu, and safe Google Doc links', () => {
+    const noop = () => {};
+    const council = { id: 'CI-TOP1', title: 'Topbar Test', status: 'ready_to_accept', archived: true, paused: false, dataClass: 'confidential', googleDoc: { url: 'javascript:alert(1)' }, drafts: [{ version: 2, artifactHtml: '<p>hi</p>' }] } as never;
+    const html = renderToStaticMarkup(React.createElement(StudioTopbar, {
+      activeView: 'council', activeCouncil: council, displayedDraft: (council as { drafts: never[] }).drafts[0], latestDraft: (council as { drafts: never[] }).drafts[0],
+      viewingLatestDraft: true, canFinalizeActiveCouncil: false, canAcceptActiveDraft: false, sidebarCollapsed: true, onOpenSidebar: noop, powerUserMode: true,
+      exportOpen: true, onToggleExport: noop, onCloseExport: noop, ownerKey: '', onNotice: noop, gdocBusy: false, archiving: false, inspectorOpen: false, onToggleInspector: noop,
+      onDownloadExport: noop, onCopyBrief: noop, onOpenShare: noop, onExportGoogleDoc: noop, onPrintBrief: noop, onToggleArchive: noop, onTogglePause: noop, onAccept: noop,
+    }));
+    expect(html).toContain('Topbar Test');
+    expect(html).toContain('Ready to Accept');
+    expect(html).toContain('Archived');
+    expect(html).toContain('Interactive Prototype (.html)');
+    expect(html).toContain('Accept v2');
+    expect(html).not.toContain('Open Linked Google Doc');
   });
 });
