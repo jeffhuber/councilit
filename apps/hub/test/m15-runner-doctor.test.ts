@@ -89,6 +89,18 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     }).deps);
     expect(rEnvPrecedence.workspaceId).toBe('personal');
     expect(rEnvPrecedence.hubHttpUrl).toBe('http://localhost:8787');
+
+    // Empty/whitespace COUNCIL_RUNNER_SECRET must fail instead of falling back to paired config
+    const rEmptySecret = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: '   ' } }).deps);
+    expect(rEmptySecret.exitCode).toBe(1);
+    expect(rEmptySecret.checks.find((c) => c.id === 'credentials')?.status).toBe('fail');
+
+    // Invalid or plaintext non-loopback COUNCIL_HUB_WS_URL fails even when COUNCIL_HUB_HTTP_URL is valid
+    const rBadWs = await runRunnerDoctor([], makeDeps({
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'ws://mcp.councilit.ai/ws/runner' },
+    }).deps);
+    expect(rBadWs.exitCode).toBe(1);
+    expect(rBadWs.checks.find((c) => c.id === 'hub_health')?.status).toBe('fail');
   });
 
   it('fails when COUNCIL_OLLAMA_HOST is non-loopback without probing it', async () => {

@@ -117,15 +117,27 @@ function parseDoctorArgs(argv: string[]): { json: boolean; workspace?: string; h
 async function checkHubHealth(
   parsedHubUrl: URL | null,
   sanitizedHubHttpUrl: string,
+  rawHubWs: string,
+  hasHubFlagOverride: boolean,
   runnerVersion: string,
   fetchImpl: typeof fetch,
 ): Promise<RunnerDoctorCheck> {
   const make = (status: RunnerDoctorStatus, summary: string, detail?: string): RunnerDoctorCheck =>
     ({ id: 'hub_health', label: 'Hub reachability', status, summary, ...(detail ? { detail } : {}) });
+  let parsedWsUrl: URL | null = null;
+  try { parsedWsUrl = rawHubWs ? new URL(rawHubWs) : null; } catch { parsedWsUrl = null; }
+  if (!parsedWsUrl) return make('fail', 'Invalid Hub WebSocket URL (COUNCIL_HUB_WS_URL / paired hubWsUrl).');
+  if (parsedWsUrl.username || parsedWsUrl.password) return make('fail', 'Hub WebSocket URL must not contain embedded credentials.');
+  if (parsedWsUrl.protocol !== 'wss:' && !(parsedWsUrl.protocol === 'ws:' && isLoopbackHost(parsedWsUrl.hostname))) {
+    return make('fail', `Refusing insecure or non-WebSocket Hub WS URL '${parsedWsUrl.protocol}//${parsedWsUrl.host}' (use wss:// or loopback ws://).`);
+  }
   if (!parsedHubUrl) return make('fail', 'Invalid Hub HTTP URL.');
   if (parsedHubUrl.username || parsedHubUrl.password) return make('fail', 'Hub HTTP URL must not contain embedded credentials.');
   if (parsedHubUrl.protocol !== 'https:' && !(parsedHubUrl.protocol === 'http:' && isLoopbackHost(parsedHubUrl.hostname))) {
     return make('fail', `Refusing plaintext http:// Hub URL for non-loopback host '${parsedHubUrl.hostname}' (use https://).`);
+  }
+  if (!hasHubFlagOverride && parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase()) {
+    return make('fail', `Hub WS host '${parsedWsUrl.host}' does not match Hub HTTP host '${parsedHubUrl.host}'.`);
   }
   try {
     const res = await fetchImpl(`${sanitizedHubHttpUrl}/health`, {
@@ -198,16 +210,24 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   const pairedConfig = configExists ? loadPaired(configPath) : null;
   const fileMode = configExists && platform !== 'win32' ? statMode(configPath) : null;
   const insecureMode = fileMode !== null && (fileMode & 0o077) !== 0;
+  const envSecretDefined = env.COUNCIL_RUNNER_SECRET !== undefined;
   const hasEnvSecret = Boolean(env.COUNCIL_RUNNER_SECRET?.trim());
-  // Mirror apps/runner/src/index.ts: COUNCIL_RUNNER_SECRET disables paired-config fallback for Hub URL & workspace.
-  const activePaired = hasEnvSecret ? null : pairedConfig;
+  const hasEmptyEnvSecret = envSecretDefined && !hasEnvSecret;
+  // Mirror apps/runner/src/index.ts: any defined COUNCIL_RUNNER_SECRET disables paired-config fallback.
+  const activePaired = envSecretDefined ? null : pairedConfig;
   const workspaceId = requestedWorkspace || activePaired?.workspaceId?.trim().toLowerCase() || 'personal';
 
+  const rawHubWs =
+    env.COUNCIL_HUB_WS_URL !== undefined
+      ? env.COUNCIL_HUB_WS_URL.trim()
+      : activePaired?.hubWsUrl ?? 'ws://localhost:8787/ws/runner';
   const rawHubHttp =
-    args.hub || env.COUNCIL_HUB_HTTP_URL?.trim() ||
-    (env.COUNCIL_HUB_WS_URL?.trim() ? deriveHubHttpFromWs(env.COUNCIL_HUB_WS_URL.trim()) : '') ||
-    activePaired?.hubHttpUrl || (activePaired?.hubWsUrl ? deriveHubHttpFromWs(activePaired.hubWsUrl) : '') ||
-    'http://localhost:8787';
+    args.hub ||
+    (env.COUNCIL_HUB_HTTP_URL !== undefined
+      ? env.COUNCIL_HUB_HTTP_URL.trim()
+      : env.COUNCIL_HUB_WS_URL !== undefined
+        ? (env.COUNCIL_HUB_WS_URL.trim() ? deriveHubHttpFromWs(env.COUNCIL_HUB_WS_URL.trim()) : '')
+        : activePaired?.hubHttpUrl || (activePaired?.hubWsUrl ? deriveHubHttpFromWs(activePaired.hubWsUrl) : '') || 'http://localhost:8787');
 
   let parsedHubUrl: URL | null = null;
   try { parsedHubUrl = new URL(rawHubHttp); } catch { parsedHubUrl = null; }
@@ -218,14 +238,18 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   const envHttpOrigin = safeOrigin(env.COUNCIL_HUB_HTTP_URL?.trim());
   const hubArgOrigin = safeOrigin(args.hub);
   const octalMode = fileMode !== null ? `0${fileMode.toString(8).padStart(3, '0')}` : null;
-  const wsMismatch = Boolean(!hasEnvSecret && pairedConfig && requestedWorkspace && pairedConfig.workspaceId.trim().toLowerCase() !== requestedWorkspace);
-  const originMismatch = Boolean(!hasEnvSecret && pairedConfig && (
-    (env.COUNCIL_HUB_WS_URL?.trim() && (!envWsOrigin || envWsOrigin !== pairedWsOrigin)) ||
-    (env.COUNCIL_HUB_HTTP_URL?.trim() && (!envHttpOrigin || envHttpOrigin !== pairedHttpOrigin)) ||
+  const wsMismatch = Boolean(!envSecretDefined && pairedConfig && requestedWorkspace && pairedConfig.workspaceId.trim().toLowerCase() !== requestedWorkspace);
+  const originMismatch = Boolean(!envSecretDefined && pairedConfig && (
+    (env.COUNCIL_HUB_WS_URL !== undefined && (!envWsOrigin || envWsOrigin !== pairedWsOrigin)) ||
+    (env.COUNCIL_HUB_HTTP_URL !== undefined && (!envHttpOrigin || envHttpOrigin !== pairedHttpOrigin)) ||
     (args.hub && (!hubArgOrigin || hubArgOrigin !== pairedHttpOrigin))
   ));
 
-  if (!hasEnvSecret && !pairedConfig) {
+  if (hasEmptyEnvSecret) {
+    add('credentials', 'Runner credentials', 'fail',
+      'COUNCIL_RUNNER_SECRET is set in environment but empty/whitespace (runner will send an empty Bearer token).',
+      'Unset COUNCIL_RUNNER_SECRET to use paired config, or set it to a non-empty secret.');
+  } else if (!hasEnvSecret && !pairedConfig) {
     add('credentials', 'Runner credentials', 'fail',
       configExists
         ? `Paired config at ${configPath} is invalid or unreadable, and COUNCIL_RUNNER_SECRET is unset.`
@@ -253,8 +277,8 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
         : `COUNCIL_RUNNER_SECRET configured via environment (workspace=${workspaceId}).`);
   }
 
-  // 3. Hub HTTP reachability & version drift
-  checks.push(await checkHubHealth(parsedHubUrl, sanitizedHubHttpUrl, runnerVersion, fetchImpl));
+  // 3. Hub WS validation + HTTP reachability & version drift
+  checks.push(await checkHubHealth(parsedHubUrl, sanitizedHubHttpUrl, rawHubWs, Boolean(args.hub), runnerVersion, fetchImpl));
 
   // 4 & 5. Loopback Ollama validation + local CLI & Ollama probe
   const rawOllamaHost = env.COUNCIL_OLLAMA_HOST?.trim() || 'http://127.0.0.1:11434';
