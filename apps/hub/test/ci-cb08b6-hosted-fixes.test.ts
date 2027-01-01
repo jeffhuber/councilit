@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { createCouncil } from '@councilit/shared';
 import { estimateMaxCallCostUsd, HostedCloudSeatRunner } from '../src/cloud-seats.js';
@@ -38,12 +39,14 @@ describe('CI-CB08B6 Hosted Cloud Fixes: Cost Reservations, Anthropic Many-Image 
     const grokEst = estimateMaxCallCostUsd('xai', 'grok-4', sys, usr, 8192, 19, true, true, []);
     const totalConcurrent = claudeEst + openaiEst + geminiEst + grokEst;
 
-    expect(claudeEst).toBeGreaterThan(2.0);
-    expect(claudeEst).toBeLessThan(3.5);
-    expect(openaiEst).toBeLessThan(1.6);
-    expect(geminiEst).toBeLessThan(2.2);
-    expect(grokEst).toBeLessThan(2.0);
-    expect(totalConcurrent).toBeLessThan(8.5);
+    expect(claudeEst).toBeGreaterThan(2.5);
+    expect(claudeEst).toBeLessThan(4.5);
+    expect(openaiEst).toBeLessThan(2.0);
+    expect(geminiEst).toBeLessThan(2.8);
+    expect(grokEst).toBeLessThan(2.5);
+    // Individual seats stay comfortably under $10 and multi-wave dispatch handles any transient reservation overlap
+    expect(Math.max(claudeEst, openaiEst, geminiEst, grokEst)).toBeLessThan(4.5);
+    expect(totalConcurrent).toBeLessThan(12.0);
 
     // Unknown custom models still fail closed at high ceiling rates
     const unknownEst = estimateMaxCallCostUsd('anthropic', 'claude-future-unknown-9', sys, usr, 8192, 19, true, true, docs);
@@ -55,11 +58,22 @@ describe('CI-CB08B6 Hosted Cloud Fixes: Cost Reservations, Anthropic Many-Image 
     expect(cjkEst).toBeGreaterThan(asciiEst);
   });
 
-  it('skips ffmpeg resize when image dimensions are already <= 1960px', async () => {
+  it('skips ffmpeg resize when image dimensions are already <= 1960px and resizes oversized >2000px images via ffmpeg', async () => {
     const smallPng = makeSolidPng(1200, 900);
     const res = await fitVisionImageMaxDim(smallPng, 'image/png', 1960);
     expect(res.resized).toBe(false);
+    expect(res.fitsWithinMaxDim).toBe(true);
     expect(res.buffer).toBe(smallPng);
+
+    // Generate a real 2400x1200 JPEG and verify fitVisionImageMaxDim downscales it to <= 1960px
+    const bigJpg = execFileSync('ffmpeg', [
+      '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=2400x1200',
+      '-frames:v', '1', '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    ]);
+    const fitted = await fitVisionImageMaxDim(bigJpg, 'image/jpeg', 1960);
+    expect(fitted.resized).toBe(true);
+    expect(fitted.fitsWithinMaxDim).toBe(true);
+    expect(fitted.mimeType).toBe('image/jpeg');
   });
 
   it('does not waste a second Anthropic call dropping web search on image-dimension HTTP 400 errors', async () => {
@@ -131,5 +145,49 @@ describe('CI-CB08B6 Hosted Cloud Fixes: Cost Reservations, Anthropic Many-Image 
     expect(updated?.status).toBe('degraded');
     expect(updated?.assignments.filter((a) => a.phase === 'round1_blind').every((a) => a.status === 'timed_out')).toBe(true);
     expect(updated?.handoffTrace.some((t) => /budget cap exceeded/i.test(t.detail))).toBe(true);
+  });
+
+  it('staggers proposers across waves instead of starving seats when concurrent reservations temporarily exceed cap', async () => {
+    const store = new MemoryCouncilStore();
+    const council = createCouncil({
+      id: 'CI-WAVE-STAGGER',
+      workspaceId: 'personal',
+      title: 'Wave Stagger Test',
+      problem: 'Compare options.',
+      category: 'general',
+      dataClass: 'personal_nonsensitive',
+      mode: 'live',
+      deliberationDepth: 'quick',
+      quorumCount: 2,
+      budgetCapUsd: 0.03,
+      allowPaidCloudSeats: true,
+      chairSeatId: 'hub-chair',
+      seats: [
+        { seatId: 'hub-chair', displayName: 'Hub Chair', vendor: 'anthropic', modelId: 'claude-sonnet-4-6', wakeMode: 'byok_api', role: 'chair', leaseSeconds: 600 },
+        { seatId: 'claude-cloud', displayName: 'Claude', vendor: 'anthropic', modelId: 'claude-sonnet-4-6', wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 600 },
+        { seatId: 'openai-cloud', displayName: 'OpenAI', vendor: 'openai', modelId: 'gpt-4.1-mini', wakeMode: 'byok_api', role: 'proposer', leaseSeconds: 600 },
+      ],
+    });
+    await store.saveCouncil(council);
+    const seenUrls: string[] = [];
+    const fetchMock = (async (input: string | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes('api.anthropic.com')) {
+        return new Response(
+          JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Claude wave 1', body: 'Wave 1 body' }) }], usage: { input_tokens: 100, output_tokens: 50 } }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: JSON.stringify({ summary: 'OpenAI wave 2', body: 'Wave 2 body' }) } }], usage: { prompt_tokens: 100, completion_tokens: 50 } }),
+        { status: 200 },
+      );
+    }) as unknown as typeof fetch;
+    const runner = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', fetchImpl: fetchMock });
+    const out = await runner.dispatchForCouncil('CI-WAVE-STAGGER');
+    expect(out.ranProposers).toBe(2);
+    expect(seenUrls.some((u) => u.includes('api.anthropic.com'))).toBe(true);
+    expect(seenUrls.some((u) => u.includes('api.openai.com'))).toBe(true);
   });
 });

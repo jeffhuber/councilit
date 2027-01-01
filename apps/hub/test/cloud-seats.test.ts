@@ -100,20 +100,37 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     expect(updated.spentUsd).toBeGreaterThan(0);
     expect(updated.spentUsd).toBeLessThan(2);
 
-    // Aggregate conservative pre-call reservation: $0.04 cap admits 1 proposer (Anthropic ~$0.036 reserve), blocking OpenAI+Gemini before fetch
+    // Aggregate conservative pre-call reservation: $0.03 cap admits at most 1 concurrent proposer;
+    // when that proposer's actual spend consumes the cap (~$0.028), Wave 2 blocks OpenAI+Gemini before fetch
     let cappedCalls = 0;
+    let cappedInFlight = 0;
+    let cappedMaxInFlight = 0;
     const cappedRunner = new HostedCloudSeatRunner(store, () => {}, {
       anthropicApiKey: 'test-a',
       openaiApiKey: 'test-o',
       geminiApiKey: 'test-g',
       fetchImpl: async (input, init) => {
         cappedCalls += 1;
-        return mockFetch(input, init);
+        cappedInFlight += 1;
+        cappedMaxInFlight = Math.max(cappedMaxInFlight, cappedInFlight);
+        try {
+          const url = String(input);
+          if (url.includes('api.anthropic.com')) {
+            return new Response(
+              JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight A', body: 'Near cap.' }) }], usage: { input_tokens: 500, output_tokens: 1800 } }),
+              { status: 200 },
+            );
+          }
+          return mockFetch(input, init);
+        } finally {
+          cappedInFlight -= 1;
+        }
       },
     });
     const tightCap = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT', budgetCapUsd: 0.03 });
     await store.saveCouncil(tightCap);
     const tightOut = await cappedRunner.dispatchForCouncil(tightCap.id);
+    expect(cappedMaxInFlight).toBe(1);
     expect(cappedCalls).toBe(1);
     expect(tightOut.ranProposers).toBe(1);
     expect(tightOut.ranChair).toBe(false);
@@ -277,21 +294,30 @@ describe('Hosted Cloud Seats & Built-in Hub Chair (Hard $2 Cap, Zero Silent Spil
     await Promise.all([r1.dispatchForCouncil(replicaCouncil.id), r2.dispatchForCouncil(replicaCouncil.id)]);
     expect(replicaCalls).toBe(1);
 
-    // 5. Cross-replica persisted budget reservation: two replicas with tight $0.04 cap cannot both dispatch different seats
+    // 5. Cross-replica persisted budget reservation: two replicas with tight $0.03 cap cannot both dispatch concurrently or exceed actual spend cap
     let budgetReplicaCalls = 0;
+    let replicaInFlight = 0;
+    let replicaMaxInFlight = 0;
     const budgetReplicaFetch: typeof fetch = async () => {
       budgetReplicaCalls += 1;
-      await new Promise((r) => setTimeout(r, 25));
-      return new Response(
-        JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight', body: 'Under cap.' }) }], usage: { input_tokens: 500, output_tokens: 100 } }),
-        { status: 200 },
-      );
+      replicaInFlight += 1;
+      replicaMaxInFlight = Math.max(replicaMaxInFlight, replicaInFlight);
+      try {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({ content: [{ text: JSON.stringify({ summary: 'Tight', body: 'Under cap.' }) }], usage: { input_tokens: 500, output_tokens: 1800 } }),
+          { status: 200 },
+        );
+      } finally {
+        replicaInFlight -= 1;
+      }
     };
     const tightReplicaCouncil = buildHostedCouncil({ id: 'CI-CLOUD-TIGHT-REPLICAS', budgetCapUsd: 0.03 });
     await store.saveCouncil(tightReplicaCouncil);
     const br1 = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', geminiApiKey: 'g', fetchImpl: budgetReplicaFetch });
     const br2 = new HostedCloudSeatRunner(store, () => {}, { anthropicApiKey: 'a', openaiApiKey: 'o', geminiApiKey: 'g', fetchImpl: budgetReplicaFetch });
     await Promise.all([br1.dispatchForCouncil(tightReplicaCouncil.id), br2.dispatchForCouncil(tightReplicaCouncil.id)]);
+    expect(replicaMaxInFlight).toBe(1);
     expect(budgetReplicaCalls).toBe(1);
 
     // 6. Structured JSON enforcement: Anthropic tool_use response, OpenAI gpt-4.1-mini strict json_schema (no reasoning_effort), Gemini responseMimeType
