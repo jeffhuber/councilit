@@ -22,7 +22,7 @@
    leases, `brief_revision` rejection, `Quorate` merge checks, `draft_hash`-
    bound human `Accept` (zero external actions), `confidential` mode (no web
    grounding or public share links), and CAS-backed spend caps (no silent paid
-   spillover; opt-in `allowPaidCloudSeats: true`, default `$10` / max `$20`)
+   spillover; opt-in `allowPaidCloudSeats: true`, default `$10` / max `$50`)
    are enforced deterministically in `packages/shared` + `apps/hub`.
 4. **PII egress & doc safety:** Fail-closed PII/secret guard
    (`@councilit/shared/pii`) on REST, MCP, and email intake (override only via

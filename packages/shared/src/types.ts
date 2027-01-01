@@ -641,7 +641,7 @@ export interface Council {
 }
 
 export const DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD = 10;
-export const MAX_HOSTED_CLOUD_BUDGET_CAP_USD = 20;
+export const MAX_HOSTED_CLOUD_BUDGET_CAP_USD = 50;
 
 export const CreateCouncilInputSchema = z
   .object({

@@ -5,7 +5,7 @@ import { lstat, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import type { AllowedAttachmentMime, Council, DeliberationDepth, EvidenceSourceRef, EvidenceTier, ProblemCategory, SeatConfig, WorkspaceId } from '@councilit/shared';
+import { MAX_HOSTED_CLOUD_BUDGET_CAP_USD, type AllowedAttachmentMime, type Council, type DeliberationDepth, type EvidenceSourceRef, type EvidenceTier, type ProblemCategory, type SeatConfig, type WorkspaceId } from '@councilit/shared';
 
 export interface CliDeps {
   env?: Record<string, string | undefined>;
@@ -256,7 +256,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
       if (category !== undefined && !CATEGORIES.has(category)) { err(`Invalid --category "${category}".`); return 1; }
       const allowPaidCloudSeats = Boolean(v.paid);
       const budgetCapUsd = v.budget !== undefined ? Number(v.budget) : (allowPaidCloudSeats ? 10 : 0);
-      if (!Number.isFinite(budgetCapUsd) || budgetCapUsd < 0 || (allowPaidCloudSeats && budgetCapUsd > 20)) { err('Invalid --budget (must be 0..20 for hosted cloud seats).'); return 1; }
+      if (!Number.isFinite(budgetCapUsd) || budgetCapUsd < 0 || (allowPaidCloudSeats && budgetCapUsd > MAX_HOSTED_CLOUD_BUDGET_CAP_USD)) { err(`Invalid --budget (must be 0..${MAX_HOSTED_CLOUD_BUDGET_CAP_USD} for hosted cloud seats).`); return 1; }
       let hostedProviders: { anthropic?: boolean; openai?: boolean; google?: boolean; xaiAutoEnabled?: boolean } | undefined;
       if (allowPaidCloudSeats) {
         const capRes = await apiRequest(fetchImpl, `${hubUrl}/api/capabilities?workspace=${encodeURIComponent(workspaceId)}`, token);

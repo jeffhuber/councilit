@@ -241,7 +241,7 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     expect(contract.evidenceVerification.requiredEvidenceDeliveredToAll).toBe(true);
   });
 
-  it('allows owner-authorized budget_cap_usd increase on council_recover(retry_assignment) while enforcing hard $20 max and preserving proposals', async () => {
+  it('allows owner-authorized budget_cap_usd increase on council_recover(retry_assignment) while enforcing hard $50 max and preserving proposals', async () => {
     const store = new MemoryCouncilStore();
     hub = createHubApp({ store, publicBaseUrl: 'https://mcp.councilit.ai', ownerAdminKey: 'owner-secret' });
     await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
@@ -253,10 +253,10 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     c.status = 'degraded';
     await store.saveCouncil(c, 'test.setup', 'owner');
 
-    // Reject cap > $20 hard max
+    // Reject cap > $50 hard max
     const tooHigh = await mcpCall(baseUrl, 'owner-secret', 'tools/call', {
       name: 'council_recover',
-      arguments: { council_id: c.id, action: 'retry_assignment', expected_brief_revision: 1, budget_cap_usd: 25 },
+      arguments: { council_id: c.id, action: 'retry_assignment', expected_brief_revision: 1, budget_cap_usd: 55 },
     });
     expect(tooHigh.error?.data?.code).toBe('INVALID_INPUT');
 
@@ -274,10 +274,10 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     });
     expect(badType.error?.data?.code).toBe('INVALID_INPUT');
 
-    // Valid cap increase to $20 preserves all 4 proposals and briefRevision=1
+    // Valid cap increase to $50 preserves all 4 proposals and briefRevision=1
     const okRes = await mcpCall(baseUrl, 'owner-secret', 'tools/call', {
       name: 'council_recover',
-      arguments: { council_id: c.id, action: 'retry_assignment', expected_brief_revision: 1, budget_cap_usd: 20 },
+      arguments: { council_id: c.id, action: 'retry_assignment', expected_brief_revision: 1, budget_cap_usd: 50 },
     });
     expect(okRes.error).toBeUndefined();
     const parsed = JSON.parse(okRes.result!.content![0].text);
@@ -286,7 +286,7 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     expect(parsed.councilStatus).toBe('synthesizing');
 
     const saved = (await store.getCouncil(c.id))!;
-    expect(saved.budgetCapUsd).toBe(20);
+    expect(saved.budgetCapUsd).toBe(50);
     expect(saved.briefRevision).toBe(1);
     expect(saved.contributions.filter((x) => x.kind === 'proposal' && !x.stale)).toHaveLength(4);
   });

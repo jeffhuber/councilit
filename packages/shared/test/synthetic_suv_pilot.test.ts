@@ -1309,30 +1309,30 @@ describe('Council It Protocol Engine — Codex 5-Listing Synthetic SUV Pilot & I
     expect(freeCouncil.allowPaidCloudSeats).toBe(false);
     expect(() => assertWithinBudget(freeCouncil, 0.01)).toThrow(/allowPaidCloudSeats=false/);
 
-    // Reject explicit budgetCapUsd > $20 when allowPaidCloudSeats=true
+    // Reject explicit budgetCapUsd > $50 when allowPaidCloudSeats=true
     expect(() =>
       createCouncil({
         workspaceId: 'angel',
         title: 'Over Cap',
-        problem: 'Reject cap above $20 for hosted cloud seats.',
+        problem: 'Reject cap above $50 for hosted cloud seats.',
         allowPaidCloudSeats: true,
-        budgetCapUsd: 25,
+        budgetCapUsd: 55,
         chairSeatId: 'chair',
         seats: paidSeats,
       }),
-    ).toThrow(/cannot exceed \$20\.00/);
+    ).toThrow(/cannot exceed \$50\.00/);
 
     // Omitting budgetCapUsd with allowPaidCloudSeats=true defaults to $10
     const paidCouncil = createCouncil({
       workspaceId: 'angel',
       title: 'Angel Hosted Council',
-      problem: 'Verify default $10 cap, hard $20 ceiling, and cost accounting.',
+      problem: 'Verify default $10 cap, hard $50 ceiling, and cost accounting.',
       allowPaidCloudSeats: true,
       chairSeatId: 'chair',
       seats: paidSeats,
     });
     expect(paidCouncil.budgetCapUsd).toBe(DEFAULT_HOSTED_CLOUD_BUDGET_CAP_USD);
-    expect(MAX_HOSTED_CLOUD_BUDGET_CAP_USD).toBe(20);
+    expect(MAX_HOSTED_CLOUD_BUDGET_CAP_USD).toBe(50);
 
     // Sub-microdollar fractional costs must accumulate without rounding down to zero
     for (let i = 0; i < 10; i += 1) {
@@ -1374,9 +1374,9 @@ describe('Council It Protocol Engine — Codex 5-Listing Synthetic SUV Pilot & I
     assertWithinBudget(paidCouncil, 0.74);
     expect(() => assertWithinBudget(paidCouncil, 0.76)).toThrow(/budget cap exceeded/);
 
-    // Defense-in-depth: even if persisted budgetCapUsd were mutated above $20, runtime ceiling still caps at $20
-    paidCouncil.budgetCapUsd = 50;
-    assertWithinBudget(paidCouncil, 10.74);
-    expect(() => assertWithinBudget(paidCouncil, 10.76)).toThrow(/budget cap exceeded/);
+    // Defense-in-depth: even if persisted budgetCapUsd were mutated above $50, runtime ceiling still caps at $50
+    paidCouncil.budgetCapUsd = 80;
+    assertWithinBudget(paidCouncil, 40.74);
+    expect(() => assertWithinBudget(paidCouncil, 40.76)).toThrow(/budget cap exceeded/);
   });
 });
