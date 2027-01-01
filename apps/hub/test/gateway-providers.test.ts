@@ -226,7 +226,7 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
       fetchImpl: async () =>
         new Response(
           JSON.stringify({
-            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url_citation: { url: '' } }] } }],
+            choices: [{ message: { content: '{"ok":true,"summary":"RFC 9110"}', annotations: [{ type: 'url_citation', url_citation: { url: 'https://bad[url' } }] } }],
             citations: ['not-a-url'],
           }),
           { status: 200 },
@@ -235,6 +235,20 @@ describe('Single-Key Gateway Mode (Vercel AI Gateway / OpenRouter)', () => {
     expect(orGroundNoCitations.find((r) => r.provider === 'xai')).toMatchObject({
       ok: false,
       detail: expect.stringMatching(/no valid web search citation URL/i),
+    });
+
+    const xaiCompletionErr = await runHostedProviderSmoke({
+      xaiApiKey: 'xai-secret-key-99887766',
+      models: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash', xai: 'grok-4' },
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ choices: [{ finish_reason: 'error', message: { content: '{"ok":true,"summary":"ok"}' } }] }),
+          { status: 200 },
+        ),
+    });
+    expect(xaiCompletionErr.find((r) => r.provider === 'xai')).toMatchObject({
+      ok: false,
+      detail: 'Provider returned completion error',
     });
 
     const orGroundWithCitations = await runHostedProviderSmoke({

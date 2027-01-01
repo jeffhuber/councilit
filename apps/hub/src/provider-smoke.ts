@@ -130,14 +130,52 @@ function assertValidSmokeJson(raw: string): void {
   }
 }
 
+interface OpenAiCompatibleSmokeResponse {
+  error?: unknown;
+  citations?: unknown[];
+  choices?: Array<{
+    error?: unknown;
+    finish_reason?: unknown;
+    message?: {
+      content?: unknown;
+      refusal?: unknown;
+      annotations?: Array<{ type?: unknown; url?: unknown; url_citation?: { url?: unknown } }>;
+    };
+  }>;
+}
+
+function assertOpenAiCompatibleSmokeOk(json: OpenAiCompatibleSmokeResponse): void {
+  const choice = json.choices?.[0];
+  if (
+    json.error ||
+    choice?.error ||
+    choice?.finish_reason === 'error' ||
+    choice?.finish_reason === 'content_filter' ||
+    (typeof choice?.message?.refusal === 'string' && choice.message.refusal.trim().length > 0)
+  ) {
+    throw new Error('Provider returned completion error');
+  }
+  assertValidSmokeJson(typeof choice?.message?.content === 'string' ? choice.message.content : '');
+}
+
+function isValidHttpUrl(val: unknown): boolean {
+  if (typeof val !== 'string') return false;
+  try {
+    const parsed = new URL(val.trim());
+    return (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function probeXai(fetchImpl: typeof fetch, apiKey: string, model: string, grounding: boolean, secrets: string[], timeoutMs: number): Promise<string> {
   if (grounding) throw new Error('Live web grounding is not supported via direct xAI chat/completions');
   const bareModel = model.replace(/^(?:x-ai|xai)\//i, '');
   const json = (await postJson(fetchImpl, XAI_API_URL, { Authorization: `Bearer ${apiKey}` }, {
     model: bareModel, max_tokens: 128, response_format: { type: 'json_object' },
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: 'Return ONLY JSON: {"ok":true,"summary":"ok"}.' }],
-  }, secrets, timeoutMs)) as { choices?: Array<{ message?: { content?: string } }> };
-  assertValidSmokeJson(json.choices?.[0]?.message?.content ?? '');
+  }, secrets, timeoutMs)) as OpenAiCompatibleSmokeResponse;
+  assertOpenAiCompatibleSmokeOk(json);
   return 'HTTP 200 JSON ok';
 }
 
@@ -153,13 +191,9 @@ async function probeGateway(
     model: resolveGatewayModelSlug(model, gateway, vendor), max_tokens: useWeb ? 512 : 128, response_format: { type: 'json_object' },
     ...(useWeb ? { plugins: [{ id: 'web', max_results: 1 }] } : {}),
     messages: [{ role: 'system', content: 'Return ONLY valid JSON with boolean "ok": true and string "summary".' }, { role: 'user', content: prompt }],
-  }, secrets, timeoutMs)) as {
-    citations?: unknown[];
-    choices?: Array<{ message?: { content?: string; annotations?: Array<{ type?: unknown; url?: unknown; url_citation?: { url?: unknown } }> } }>;
-  };
-  assertValidSmokeJson(json.choices?.[0]?.message?.content ?? '');
+  }, secrets, timeoutMs)) as OpenAiCompatibleSmokeResponse;
+  assertOpenAiCompatibleSmokeOk(json);
   if (useWeb) {
-    const isHttpUrl = (val: unknown): boolean => typeof val === 'string' && /^https?:\/\/\S+$/i.test(val.trim());
     const annotations = json.choices?.[0]?.message?.annotations;
     const hasCitation =
       (Array.isArray(annotations) &&
@@ -168,9 +202,9 @@ async function probeGateway(
             Boolean(a) &&
             typeof a === 'object' &&
             a.type === 'url_citation' &&
-            (isHttpUrl(a.url_citation?.url) || isHttpUrl(a.url)),
+            (isValidHttpUrl(a.url_citation?.url) || isValidHttpUrl(a.url)),
         )) ||
-      (Array.isArray(json.citations) && json.citations.some((c) => isHttpUrl(c)));
+      (Array.isArray(json.citations) && json.citations.some((c) => isValidHttpUrl(c)));
     if (!hasCitation) throw new Error('OpenRouter grounding response contained no valid web search citation URL');
   }
   return `HTTP 200 JSON ok (${gateway})`;
