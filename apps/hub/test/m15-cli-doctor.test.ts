@@ -15,6 +15,7 @@ const jsonRes = (body: unknown, status = 200, headers: Record<string, string> = 
 function makeMockFetch(overrides: {
   health?: () => Promise<Response> | Response;
   capabilities?: (init?: RequestInit) => Promise<Response> | Response;
+  authMe?: (init?: RequestInit) => Promise<Response> | Response;
   ollama?: () => Promise<Response> | Response;
   smoke?: (init?: RequestInit) => Promise<Response> | Response;
 } = {}) {
@@ -24,6 +25,7 @@ function makeMockFetch(overrides: {
     const hdrs = init?.headers as Record<string, string> | undefined;
     calls.push({ url, method: init?.method ?? 'GET', auth: hdrs?.Authorization });
     if (url.endsWith('/health')) return overrides.health ? overrides.health() : jsonRes({ ok: true, service: 'councilit-hub', schemaVersion: '012_test' }, 200, { 'X-Council-It-Version': HUB_VERSION });
+    if (url.endsWith('/auth/me')) return overrides.authMe ? overrides.authMe(init) : jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'owner_key' } });
     if (url.includes('/api/capabilities')) {
       return overrides.capabilities ? overrides.capabilities(init) : jsonRes({
         runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false,
@@ -67,12 +69,9 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect(textRun.code).toBe(0);
     expect(textRun.report.ok).toBe(true);
     const textOut = out.join('\n');
-    expect(textOut).toContain('[PASS] Node runtime');
-    expect(textOut).toContain('[PASS] Hub health');
-    expect(textOut).toContain('[PASS] Version alignment');
-    expect(textOut).toContain('[PASS] Auth & capabilities');
-    expect(textOut).toContain('[PASS] Local Ollama: Reachable at http://127.0.0.1:11434 (2 model(s))');
-    expect(textOut).toContain('[SKIP] Provider smoke');
+    for (const expected of ['[PASS] Node runtime', '[PASS] Hub health', '[PASS] Version alignment', '[PASS] Auth & capabilities', '[PASS] Local Ollama: Reachable at http://127.0.0.1:11434 (2 model(s))', '[SKIP] Provider smoke']) {
+      expect(textOut).toContain(expected);
+    }
     expect(textOut).not.toContain(SECRET_TOKEN);
     expect(calls.some((c) => c.url.includes('smoke-providers'))).toBe(false);
 
@@ -88,26 +87,25 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect(parsed.checks.map((c) => c.id)).toEqual(['node_runtime', 'hub_health', 'version_drift', 'auth_capabilities', 'runner_config', 'local_clis', 'local_ollama', 'provider_smoke']);
   });
 
-  it('emits version drift warning, fails on Node < 22, and sanitizes fetch errors containing tokens', async () => {
+  it('emits version drift warning, rejects non-Hub /health, fails on Node < 22, and sanitizes fetch errors containing tokens', async () => {
     const { fetchImpl } = makeMockFetch({
-      health: () => jsonRes({ ok: true, schemaVersion: '012_test' }, 200, { 'X-Council-It-Version': '9.9.9' }),
+      health: () => jsonRes({ ok: true, service: 'councilit-hub', schemaVersion: '012_test' }, 200, { 'X-Council-It-Version': '9.9.9' }),
       capabilities: () => { throw new Error(`proxy failed Authorization: Bearer ${SECRET_TOKEN}`); },
     });
     const { deps, out } = baseDeps(fetchImpl, { cliVersion: '0.5.0', nodeVersion: '20.18.0' });
     const res = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, deps);
-    expect(res.code).toBe(1);
-    expect(res.report.checks.find((c) => c.id === 'node_runtime')?.status).toBe('fail');
-    expect(res.report.checks.find((c) => c.id === 'version_drift')?.status).toBe('warn');
-    expect(res.report.checks.find((c) => c.id === 'auth_capabilities')?.status).toBe('fail');
+    expect([res.code, res.report.checks.find((c) => c.id === 'node_runtime')?.status, res.report.checks.find((c) => c.id === 'version_drift')?.status, res.report.checks.find((c) => c.id === 'auth_capabilities')?.status]).toEqual([1, 'fail', 'warn', 'fail']);
     expect(out.join('\n')).not.toContain(SECRET_TOKEN);
+
+    const { fetchImpl: otherSvc, calls: otherCalls } = makeMockFetch({ health: () => jsonRes({ ok: true, service: 'other-api' }) });
+    const otherRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, baseDeps(otherSvc).deps);
+    expect([otherRes.code, otherRes.report.checks.find((c) => c.id === 'hub_health')?.status, otherCalls.some((c) => c.url.includes('/api/capabilities'))]).toEqual([1, 'fail', false]);
   });
 
   it('handles missing/invalid tokens, unauthorized workspace, malformed capabilities, and COUNCIL_OWNER_KEY block', async () => {
     const { fetchImpl, calls } = makeMockFetch();
     const noTok = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, baseDeps(fetchImpl, { env: { PATH: '/usr/local/bin' } }).deps);
-    expect(noTok.code).toBe(0);
-    expect(noTok.report.checks.find((c) => c.id === 'auth_capabilities')?.status).toBe('warn');
-    expect(calls.some((c) => c.url.includes('/api/capabilities'))).toBe(false);
+    expect([noTok.code, noTok.report.checks.find((c) => c.id === 'auth_capabilities')?.status, calls.some((c) => c.url.includes('/api/capabilities'))]).toEqual([0, 'warn', false]);
 
     const { fetchImpl: unauthFetch } = makeMockFetch({ capabilities: () => jsonRes({ runnerOnline: false, hostedProviders: { anthropic: true } }) });
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, baseDeps(unauthFetch).deps)).code).toBe(1);
@@ -117,16 +115,18 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect(forbidRes.code).toBe(1);
     expect(forbidRes.report.checks.find((c) => c.id === 'auth_capabilities')?.summary).toContain('not authorized');
 
-    const { fetchImpl: badShapeFetch } = makeMockFetch({ capabilities: () => jsonRes({ runnerOnline: 'yes', runnerStatus: null, effectiveHostedModels: {}, hostedProviders: {}, hostedProviderSources: {} }) });
+    const { fetchImpl: badShapeFetch } = makeMockFetch({ capabilities: () => jsonRes({ runnerOnline: true, runnerStatus: { online: true }, effectiveHostedModels: {}, hostedProviders: { anthropic: 'yes', openai: true, google: false }, hostedProviderSources: {} }) });
     const badShapeRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, baseDeps(badShapeFetch).deps);
-    expect(badShapeRes.code).toBe(1);
-    expect(badShapeRes.report.checks.find((c) => c.id === 'auth_capabilities')?.summary).toContain('Malformed');
+    expect([badShapeRes.code, badShapeRes.report.checks.find((c) => c.id === 'auth_capabilities')?.summary]).toEqual([1, expect.stringContaining('Malformed')]);
+
+    const { fetchImpl: reflectFetch } = makeMockFetch({ capabilities: () => jsonRes({ error: SECRET_TOKEN }, 401) });
+    const { deps: reflectDeps, out: reflectOut } = baseDeps(reflectFetch);
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, reflectDeps)).code).toBe(1);
+    expect(reflectOut.join('\n')).not.toContain(SECRET_TOKEN);
 
     const { fetchImpl: ownerFetch, calls: ownerCalls } = makeMockFetch();
     const ownerRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, baseDeps(ownerFetch, { env: { COUNCIL_OWNER_KEY: SECRET_TOKEN } }).deps);
-    expect(ownerRes.code).toBe(1);
-    expect(ownerRes.report.checks.find((c) => c.id === 'auth_capabilities')?.summary).toContain('Refusing to send COUNCIL_OWNER_KEY');
-    expect(ownerCalls.some((c) => c.url.includes('/api/capabilities'))).toBe(false);
+    expect([ownerRes.code, ownerRes.report.checks.find((c) => c.id === 'auth_capabilities')?.summary, ownerCalls.some((c) => c.url.includes('/api/capabilities'))]).toEqual([1, expect.stringContaining('Refusing to send COUNCIL_OWNER_KEY'), false]);
   });
 
   it('rejects non-loopback/malformed Ollama URLs without leaking credentials, warns on non-Ollama responses, and enforces HTTPS hub', async () => {
@@ -163,38 +163,35 @@ describe('CLI Doctor (councilit doctor)', () => {
     const { deps, out } = baseDeps(fetchImpl, { env: { COUNCIL_TOKEN: SECRET_TOKEN, COUNCIL_RUNNER_CONFIG: cfgPath }, statFile: undefined });
     const res = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false }, deps);
     expect(res.code).toBe(0);
-    expect(res.report.checks.find((c) => c.id === 'runner_config')?.status).toBe('warn');
-    expect(res.report.checks.find((c) => c.id === 'runner_config')?.summary).toContain('0644');
+    expect(res.report.checks.find((c) => c.id === 'runner_config')).toMatchObject({ status: 'warn', summary: expect.stringContaining('0644') });
     expect(res.report.checks.find((c) => c.id === 'local_ollama')?.status).toBe('skip');
     expect(out.join('\n')).not.toContain(RUNNER_SECRET);
   });
 
-  it('guards --smoke behind explicit flag + authenticated token and fails closed on incomplete, malformed, or failing results', async () => {
+  it('guards --smoke behind explicit flag + non-dev_open admin token and fails closed on incomplete, malformed, or failing results', async () => {
     const { fetchImpl: noTokFetch, calls: noTokCalls } = makeMockFetch();
     expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(noTokFetch, { env: {} }).deps)).code).toBe(1);
     expect(noTokCalls.some((c) => c.url.includes('smoke-providers'))).toBe(false);
 
-    // Passing smoke covering all configured providers
-    const { fetchImpl: okSmokeFetch } = makeMockFetch();
-    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(okSmokeFetch).deps)).code).toBe(0);
+    const { fetchImpl: devOpenFetch, calls: devOpenCalls } = makeMockFetch({ authMe: () => jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'dev_open' } }) });
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(devOpenFetch).deps)).code).toBe(1);
+    expect(devOpenCalls.some((c) => c.url.includes('smoke-providers'))).toBe(false);
 
-    // Incomplete smoke results (missing configured openai) must fail
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch().fetchImpl).deps)).code).toBe(0);
+
     const { fetchImpl: incompleteFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', ok: true, latencyMs: 100 }] }) });
     const incompleteRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(incompleteFetch).deps);
-    expect(incompleteRes.code).toBe(1);
-    expect(incompleteRes.report.checks.find((c) => c.id === 'provider_smoke')?.summary).toContain('Incomplete');
+    expect([incompleteRes.code, incompleteRes.report.checks.find((c) => c.id === 'provider_smoke')?.summary]).toEqual([1, expect.stringContaining('Incomplete')]);
 
-    // Malformed entries must fail
-    const { fetchImpl: badSmokeFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [null, { provider: 'anthropic', ok: 'yes' }] }) });
-    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(badSmokeFetch).deps)).code).toBe(1);
+    const { fetchImpl: wrongWsFetch } = makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'other', results: [{ provider: 'anthropic', source: 'direct', ok: true }, { provider: 'openai', source: 'direct', ok: true }] }) });
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(wrongWsFetch).deps)).code).toBe(1);
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch({ smoke: () => jsonRes({ error: 'rate_limited' }, 429) }).fetchImpl).deps)).code).toBe(1);
+    expect((await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(makeMockFetch({ smoke: () => jsonRes({ workspaceId: 'personal', results: [null, { provider: 'anthropic', ok: 'yes' }] }) }).fetchImpl).deps)).code).toBe(1);
 
-    // Failing provider entry must fail with summary
     const { fetchImpl: failSmokeFetch, calls: smokeCalls } = makeMockFetch({
       smoke: () => jsonRes({ workspaceId: 'personal', results: [{ provider: 'anthropic', source: 'direct', ok: true, latencyMs: 110 }, { provider: 'openai', source: 'direct', ok: false, latencyMs: 420 }] }),
     });
     const smokeRes = await runDoctorCommand({ hubUrl: 'https://councilit.ai', explicitHub: false, smoke: true }, baseDeps(failSmokeFetch).deps);
-    expect(smokeRes.code).toBe(1);
-    expect(smokeCalls.some((c) => c.url.endsWith('/api/settings/smoke-providers') && c.method === 'POST')).toBe(true);
-    expect(smokeRes.report.checks.find((c) => c.id === 'provider_smoke')?.summary).toContain('1/2 hosted provider(s) passed');
+    expect([smokeRes.code, smokeCalls.some((c) => c.url.endsWith('/api/settings/smoke-providers') && c.method === 'POST'), smokeRes.report.checks.find((c) => c.id === 'provider_smoke')?.summary]).toEqual([1, true, expect.stringContaining('1/2 hosted provider(s) passed')]);
   });
 });
