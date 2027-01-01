@@ -14,6 +14,7 @@ import {
   formatDecisionMemoryContext,
   isAssignmentCurrentlyActive,
   isSeatVendorVerified,
+  launchBriefedCouncil,
   MAX_ATTACHMENTS_PER_COUNCIL,
   MAX_COUNCIL_ATTACHMENTS_BYTES,
   MAX_HOSTED_CLOUD_BUDGET_CAP_USD,
@@ -869,21 +870,23 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         return;
       }
       emitCouncilUpdate(council);
-      const initialTargets = [
-        ...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId)),
-      ];
       let wakeResults: Array<{ seatId: string; channel: string; ok: boolean; detail: string }> = [];
-      try {
-        wakeResults = await wakes.dispatch({
-          eventType: 'council.round_opened',
-          council,
-          targetSeats: initialTargets,
-          detail: `Round 1 blind brief locked: ${council.title}`,
-        });
-      } catch {
-        wakeResults = [];
+      if (council.status !== 'briefed') {
+        const initialTargets = [
+          ...new Set(council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId)),
+        ];
+        try {
+          wakeResults = await wakes.dispatch({
+            eventType: 'council.round_opened',
+            council,
+            targetSeats: initialTargets,
+            detail: `Round 1 blind brief locked: ${council.title}`,
+          });
+        } catch {
+          wakeResults = [];
+        }
+        triggerHostedCloudAsync(council);
       }
-      triggerHostedCloudAsync(council);
       res.status(201).json({ council, wakeResults });
     } catch (err) {
       const pgCode = typeof err === 'object' && err !== null && 'code' in err ? String((err as { code?: unknown }).code) : '';
@@ -898,6 +901,42 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       res.status(status).json({ error: err instanceof Error ? err.message : 'Invalid council payload' });
     }
     });
+  });
+
+  app.post('/api/councils/:id/launch', async (req: Request, res: Response) => {
+    const user = await requireWarRoomUser(req, res, true);
+    if (!user) return;
+    try {
+      let launched: Council | null = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const council = await store.getCouncil(String(req.params.id));
+        if (!council) { res.status(404).json({ error: 'not_found' }); return; }
+        if (!user.allowedWorkspaces.includes(council.workspaceId)) { res.status(403).json({ error: 'forbidden_workspace' }); return; }
+        const prevUpdatedAt = council.updatedAt;
+        const prevNextCursor = council.nextCursor;
+        launchBriefedCouncil(council);
+        const saved = await store.saveCouncilIfUnchanged(council, prevUpdatedAt, prevNextCursor, 'council.launched', user.actorId);
+        if (saved) { launched = council; break; }
+      }
+      if (!launched) { res.status(409).json({ error: 'Concurrent update while launching council; retry.' }); return; }
+      emitCouncilUpdate(launched);
+      const initialTargets = [...new Set(launched.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))];
+      let wakeResults: Array<{ seatId: string; channel: string; ok: boolean; detail: string }> = [];
+      try {
+        wakeResults = await wakes.dispatch({
+          eventType: 'council.round_opened',
+          council: launched,
+          targetSeats: initialTargets,
+          detail: `Round 1 blind brief locked: ${launched.title}`,
+        });
+      } catch {
+        wakeResults = [];
+      }
+      triggerHostedCloudAsync(launched);
+      res.json({ council: launched, wakeResults });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to launch council' });
+    }
   });
 
   app.patch('/api/councils/:id/project', async (req: Request, res: Response) => {
@@ -1221,22 +1260,24 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         return;
       }
       let wakeResults: Array<{ seatId: string; channel: string; ok: boolean; detail: string }> = [];
-      try {
-        wakeResults = await wakes.dispatch({
-          eventType: 'council.steered',
-          council: locked.council,
-          targetSeats:
-            locked.council.status === 'round1_blind'
-              ? [...new Set(locked.council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))]
-              : req.body?.targetSeatId
-                ? [...new Set([String(req.body.targetSeatId), locked.council.chairSeatId])]
-                : undefined,
-          detail: `Owner steer (brief_rev=${locked.value.briefRevision}): ${String(req.body?.message ?? '')}`,
-        });
-      } catch {
-        wakeResults = [];
+      if (locked.council.status !== 'briefed') {
+        try {
+          wakeResults = await wakes.dispatch({
+            eventType: 'council.steered',
+            council: locked.council,
+            targetSeats:
+              locked.council.status === 'round1_blind'
+                ? [...new Set(locked.council.assignments.filter((a) => a.status === 'active').map((a) => a.seatId))]
+                : req.body?.targetSeatId
+                  ? [...new Set([String(req.body.targetSeatId), locked.council.chairSeatId])]
+                  : undefined,
+            detail: `Owner steer (brief_rev=${locked.value.briefRevision}): ${String(req.body?.message ?? '')}`,
+          });
+        } catch {
+          wakeResults = [];
+        }
+        triggerHostedCloudAsync(locked.council);
       }
-      triggerHostedCloudAsync(locked.council);
       res.json({ council: locked.council, steer: locked.value, wakeResults });
     } catch (err) {
       if (err instanceof SensitiveDataBlockedError) {

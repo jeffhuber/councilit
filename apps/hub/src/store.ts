@@ -225,6 +225,11 @@ export interface PushSubscriptionRecord {
   id: string; userEmail: string; workspaceId: WorkspaceId; endpoint: string; p256dh: string; authSecret: string; createdAt: string;
 }
 
+export interface CouncilFileOps {
+  added?: StoredAttachmentFile[];
+  deletedIds?: string[];
+}
+
 export interface CouncilStore {
   init(): Promise<void>;
   getSchemaVersion(): Promise<string>;
@@ -249,6 +254,7 @@ export interface CouncilStore {
     eventType?: string,
     actorSeatId?: string,
     consumeTokenId?: string,
+    fileOps?: CouncilFileOps,
   ): Promise<boolean>;
   getCouncil(id: string): Promise<Council | null>;
   listCouncils(workspaceId?: WorkspaceId): Promise<Council[]>;
@@ -497,10 +503,22 @@ export class MemoryCouncilStore implements CouncilStore {
     _eventType?: string,
     _actorSeatId?: string,
     consumeTokenId?: string,
+    fileOps?: CouncilFileOps,
   ): Promise<boolean> {
     const existing = this.councils.get(council.id);
     if (!existing || existing.updatedAt !== expectedUpdatedAt || existing.nextCursor !== expectedNextCursor) return false;
     this.assertValidProjectRef(council);
+    const deletedSet = new Set(fileOps?.deletedIds ?? []);
+    const batchIds = new Set<string>();
+    for (const file of fileOps?.added ?? []) {
+      if (file.councilId !== council.id || file.workspaceId !== council.workspaceId) {
+        throw new ProtocolError('INVALID_ATTACHMENT', `Attachment '${file.id}' does not match council ${council.id}/${council.workspaceId}.`);
+      }
+      if (batchIds.has(file.id) || (!deletedSet.has(file.id) && this.attachmentFiles.has(`${council.id}:${file.id}`))) {
+        throw new ProtocolError('DUPLICATE_ATTACHMENT_ID', `Attachment '${file.id}' already exists on council ${council.id}.`);
+      }
+      batchIds.add(file.id);
+    }
     if (consumeTokenId) {
       let target: SeatTokenRecord | undefined;
       for (const t of this.tokens.values()) if (t.id === consumeTokenId) { target = t; break; }
@@ -510,6 +528,12 @@ export class MemoryCouncilStore implements CouncilStore {
       target.revokedAt = new Date().toISOString();
     }
     this.councils.set(council.id, structuredClone(council));
+    for (const delId of fileOps?.deletedIds ?? []) {
+      this.attachmentFiles.delete(`${council.id}:${delId}`);
+    }
+    for (const file of fileOps?.added ?? []) {
+      this.attachmentFiles.set(`${council.id}:${file.id}`, { ...file, dataBytes: Buffer.from(file.dataBytes) });
+    }
     return true;
   }
 
@@ -1235,6 +1259,7 @@ export class PostgresCouncilStore implements CouncilStore {
     eventType = 'council.updated',
     actorSeatId = 'system',
     consumeTokenId?: string,
+    fileOps?: CouncilFileOps,
   ): Promise<boolean> {
     const client = await this.pool.connect();
     try {
@@ -1282,6 +1307,25 @@ export class PostgresCouncilStore implements CouncilStore {
       );
       await this.upsertSeatRuns(client, council);
       await this.upsertSeatEvaluations(client, council);
+      if (fileOps?.deletedIds?.length) {
+        await client.query('DELETE FROM council_files WHERE council_id = $1 AND id = ANY($2::text[])', [
+          council.id,
+          fileOps.deletedIds,
+        ]);
+      }
+      for (const file of fileOps?.added ?? []) {
+        if (file.councilId !== council.id || file.workspaceId !== council.workspaceId) {
+          throw new ProtocolError('INVALID_ATTACHMENT', `Attachment '${file.id}' does not match council ${council.id}/${council.workspaceId}.`);
+        }
+        await client.query(
+          `INSERT INTO council_files (id, council_id, workspace_id, filename, mime_type, size_bytes, sha256, data_bytes, extracted_text, exif_stripped, created_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+          [
+            file.id, file.councilId, file.workspaceId, file.filename, file.mimeType, file.sizeBytes,
+            file.sha256, file.dataBytes, file.extractedText ?? null, file.exifStripped, file.createdAt,
+          ],
+        );
+      }
       await client.query('COMMIT');
       return true;
     } catch (err) {
