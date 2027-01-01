@@ -101,10 +101,20 @@ export function redactUrlForLog(rawUrl: string): string {
 export function isValidSmokeApiPayload(apiPath: string, payload: unknown): boolean {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
   const obj = payload as Record<string, unknown>;
-  if (apiPath === '/auth/me') return typeof obj.authenticated === 'boolean' && typeof obj.needsBootstrap === 'boolean';
-  if (apiPath === '/api/capabilities') return typeof obj.needsBootstrap === 'boolean';
-  if (apiPath === '/api/demo/councils') return Array.isArray(obj.councils) && obj.councils.length > 0;
-  return true;
+  if (apiPath === '/auth/me') {
+    return typeof obj.authenticated === 'boolean' && typeof obj.needsBootstrap === 'boolean'
+      && (obj.user === null || obj.user === undefined || (typeof obj.user === 'object' && !Array.isArray(obj.user)));
+  }
+  if (apiPath === '/api/capabilities') {
+    return typeof obj.needsBootstrap === 'boolean' && typeof obj.googleSignInEnabled === 'boolean' && typeof obj.magicLinkEnabled === 'boolean';
+  }
+  if (apiPath === '/api/demo/councils') {
+    const validCouncils = Array.isArray(obj.councils) && obj.councils.length > 0 && obj.councils.every(
+      (c) => Boolean(c) && typeof c === 'object' && typeof (c as Record<string, unknown>).id === 'string' && typeof (c as Record<string, unknown>).title === 'string',
+    );
+    return validCouncils && Array.isArray(obj.leaderboard) && Boolean(obj.roiSummary) && typeof obj.roiSummary === 'object';
+  }
+  return false;
 }
 
 export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): string {
@@ -120,11 +130,13 @@ export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): str
   return parsed.origin;
 }
 
-export function isAllowedSmokeRequestUrl(rawUrl: string, allowRemote: boolean, isNavigation: boolean): boolean {
+export function isAllowedSmokeRequestUrl(rawUrl: string, allowRemote: boolean, isNavigation: boolean, expectedOrigin?: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return !parsed.username && !parsed.password && (allowRemote || LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase()));
+      if (parsed.username || parsed.password) return false;
+      if (isNavigation && expectedOrigin && parsed.origin !== expectedOrigin) return false;
+      return allowRemote || LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
     }
     return !isNavigation && (parsed.protocol === 'data:' || parsed.protocol === 'blob:');
   } catch {
@@ -208,37 +220,36 @@ async function runSingleCheck(
   let screenshotPath: string | null = null;
 
   const work = (async (): Promise<VisualSmokeResult> => {
+    const expectedOrigin = new URL(baseUrl).origin;
     context = await browser.newContext({ viewport: SMOKE_VIEWPORTS[viewport] });
     const pageErrors: string[] = [];
     const serverErrors: string[] = [];
     const blockedNavs: string[] = [];
-    if (!allowRemote) {
-      await context.route('**/*', async (route) => {
-        const req = route.request(), isNav = req.isNavigationRequest();
-        if (!isAllowedSmokeRequestUrl(req.url(), false, isNav)) {
-          if (isNav) blockedNavs.push(redactUrlForLog(req.url()));
-          await route.abort('blockedbyclient'); return;
-        }
-        if (!/^https?:/i.test(req.url())) { await route.continue(); return; }
-        try {
-          const res = await route.fetch({ maxRedirects: 0, timeout: Math.max(1, deadline - Date.now()) });
-          const loc = res.headers()['location'];
-          if (res.status() >= 300 && res.status() < 400 && loc) {
-            const target = new URL(loc, req.url()).toString();
-            if (!isAllowedSmokeRequestUrl(target, false, isNav)) {
-              if (isNav) blockedNavs.push(redactUrlForLog(target));
-              await route.abort('blockedbyclient'); return;
-            }
+    await context.route('**/*', async (route) => {
+      const req = route.request(), isNav = req.isNavigationRequest();
+      if (!isAllowedSmokeRequestUrl(req.url(), allowRemote, isNav, expectedOrigin)) {
+        if (isNav) blockedNavs.push(redactUrlForLog(req.url()));
+        await route.abort('blockedbyclient'); return;
+      }
+      if (!/^https?:/i.test(req.url()) || (allowRemote && !isNav)) { await route.continue(); return; }
+      try {
+        const res = await route.fetch({ maxRedirects: 0, timeout: Math.max(1, deadline - Date.now()) });
+        const loc = res.headers()['location'];
+        if (res.status() >= 300 && res.status() < 400 && loc) {
+          const target = new URL(loc, req.url()).toString();
+          if (!isAllowedSmokeRequestUrl(target, allowRemote, isNav, expectedOrigin)) {
+            if (isNav) blockedNavs.push(redactUrlForLog(target));
+            await route.abort('blockedbyclient'); return;
           }
-          await route.fulfill({ response: res });
-        } catch { await route.abort('failed'); }
-      });
-    }
+        }
+        await route.fulfill({ response: res });
+      } catch { await route.abort('failed'); }
+    });
     const page = await context.newPage();
     page.on('pageerror', (err) => pageErrors.push(err.message || String(err)));
     page.on('response', (res) => { if (res.status() >= 500) serverErrors.push(`${res.status()} ${redactUrlForLog(res.url())}`); });
     const assertNoRuntimeErrors = () => {
-      if (blockedNavs.length > 0) throw new Error(`Blocked non-loopback navigation: ${blockedNavs[0]}`);
+      if (blockedNavs.length > 0) throw new Error(`Blocked disallowed navigation: ${blockedNavs[0]}`);
       if (pageErrors.length > 0) throw new Error(`Page errors: ${pageErrors.slice(0, 2).join('; ')}`);
       if (serverErrors.length > 0) throw new Error(`HTTP 5xx responses: ${serverErrors.slice(0, 2).join('; ')}`);
     };
@@ -247,7 +258,7 @@ async function runSingleCheck(
     const apiPromises = (spec.waitForApiPaths ?? []).map((p) => {
       const expectedPath = new URL(p, `${baseUrl}/`).pathname;
       return page.waitForResponse((r) => {
-        try { return new URL(r.url()).pathname === expectedPath; } catch { return false; }
+        try { const u = new URL(r.url()); return u.origin === expectedOrigin && u.pathname === expectedPath; } catch { return false; }
       }, { timeout: remainingMs() }).then(async (res) => {
         if (res.status() !== 200) throw new Error(`API ${p} returned HTTP ${res.status()}`);
         const ct = (res.headers()['content-type'] ?? '').toLowerCase();
@@ -258,7 +269,10 @@ async function runSingleCheck(
     });
 
     const response = await page.goto(`${baseUrl}${spec.path}`, { waitUntil: 'domcontentloaded', timeout: remainingMs() });
-    if (!isAllowedSmokeRequestUrl(page.url(), allowRemote, true)) throw new Error(`Redirected to disallowed URL: ${redactUrlForLog(page.url())}`);
+    const finalUrl = new URL(page.url());
+    if (finalUrl.origin !== expectedOrigin || finalUrl.pathname !== spec.path) {
+      throw new Error(`Unexpected redirect to ${redactUrlForLog(page.url())}`);
+    }
     status = response?.status() ?? null;
     if (status === null || status >= 400) throw new Error(`Expected HTTP 2xx/3xx, got ${status ?? 'no response'}`);
     if (apiPromises.length > 0) { await Promise.all(apiPromises); if (apiErrors.length > 0) throw apiErrors[0]; }

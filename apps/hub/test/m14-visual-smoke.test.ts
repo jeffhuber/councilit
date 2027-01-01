@@ -43,22 +43,25 @@ describe('M14.3f: Playwright Visual Smoke Check Helpers & Routes', () => {
     expect(() => assertSafeSmokeBaseUrl('http://127.0.0.1:8787/?foo=bar', false)).toThrow(/origin without path/i);
     expect(() => assertSafeSmokeBaseUrl('https://councilit.ai/secret-token', true)).toThrow(/origin without path/i);
 
-    expect(isAllowedSmokeRequestUrl('http://127.0.0.1:8787/demo', false, true)).toBe(true);
-    expect(isAllowedSmokeRequestUrl('https://evil.example/phish', false, true)).toBe(false);
-    expect(isAllowedSmokeRequestUrl('https://councilit.ai/demo', true, true)).toBe(true);
+    expect(isAllowedSmokeRequestUrl('http://127.0.0.1:8787/demo', false, true, 'http://127.0.0.1:8787')).toBe(true);
+    expect(isAllowedSmokeRequestUrl('http://localhost:5173/demo', false, true, 'http://127.0.0.1:8787')).toBe(false);
+    expect(isAllowedSmokeRequestUrl('https://evil.example/phish', false, true, 'http://127.0.0.1:8787')).toBe(false);
+    expect(isAllowedSmokeRequestUrl('https://councilit.ai/demo', true, true, 'https://staging.councilit.ai')).toBe(false);
+    expect(isAllowedSmokeRequestUrl('https://councilit.ai/demo', true, true, 'https://councilit.ai')).toBe(true);
     expect(isAllowedSmokeRequestUrl('data:image/png;base64,AA==', false, false)).toBe(true);
     expect(isAllowedSmokeRequestUrl('data:text/html,<script>', false, true)).toBe(false);
     expect(redactUrlForLog('https://user:secret@councilit.ai/s/ci_share_tok123?k=v')).toBe('https://councilit.ai');
     expect(redactUrlForLog('not a url')).toBe('[invalid-url]');
   });
 
-  it('validates smoke API JSON payloads and rejects malformed responses', () => {
-    expect(isValidSmokeApiPayload('/auth/me', { authenticated: false, needsBootstrap: false })).toBe(true);
+  it('validates smoke API JSON payloads and fails closed on malformed responses', () => {
+    expect(isValidSmokeApiPayload('/auth/me', { authenticated: false, needsBootstrap: false, user: null })).toBe(true);
     expect(isValidSmokeApiPayload('/auth/me', { ok: true })).toBe(false);
-    expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false })).toBe(true);
-    expect(isValidSmokeApiPayload('/api/capabilities', null)).toBe(false);
-    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [{ id: 'CI-DEMO-ARCH' }] })).toBe(true);
-    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [] })).toBe(false);
+    expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false, googleSignInEnabled: false, magicLinkEnabled: false })).toBe(true);
+    expect(isValidSmokeApiPayload('/api/capabilities', { needsBootstrap: false })).toBe(false);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [{ id: 'CI-DEMO-ARCH', title: 'Demo' }], leaderboard: [], roiSummary: {} })).toBe(true);
+    expect(isValidSmokeApiPayload('/api/demo/councils', { councils: [{ id: 'CI-DEMO-ARCH' }] })).toBe(false);
+    expect(isValidSmokeApiPayload('/api/unknown', { ok: true })).toBe(false);
   });
 
   it('defines core consumer checks, viewport filters, and safe screenshot names', () => {
