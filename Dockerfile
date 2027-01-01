@@ -1,11 +1,11 @@
 FROM node:22-slim AS builder
 WORKDIR /app
-COPY package.json tsconfig.base.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY apps/hub/package.json apps/hub/
 COPY apps/web/package.json apps/web/
 COPY apps/runner/package.json apps/runner/
-RUN npm install --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY . .
 RUN npm run build
 
