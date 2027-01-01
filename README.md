@@ -64,7 +64,7 @@ councilit/
 ├── Dockerfile                       # Production Railway container (Node 22 + poppler-utils + ffmpeg + Hub + built Web PWA)
 ├── docs/
 │   ├── SECURITY.md                  # Concise multi-workspace & runner security threat model
-│   ├── architecture.md              # Locked-in Council It specification & Milestone 0-10 roadmap
+│   ├── architecture.md              # Locked-in Council It specification & Milestone 0-11 roadmap
 │   ├── byoo-architecture.md         # Bring Your Own Orchestrator (BYOO) architecture, compatibility matrix & M10 implementation record
 │   ├── cli-and-ci.md                # CLI front-door (`councilit`) & GitHub PR Review Action guide
 │   ├── connect-seats.md             # Live seat connection, runner & offline Ollama runbook
@@ -76,8 +76,8 @@ councilit/
 ├── packages/
 │   └── shared/                      # Protocol engine, Zod schemas, models registry, Quorate merge rules, readouts, design sandbox, PII guard, analytics/ROI, decision memory
 ├── apps/
-│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (015), dynamic workspaces & finalizeWorkspaces capabilities, council archiving, canonical War Room URLs & mcp.<root> bounce, 14-tool BYOO MCP (capabilities, auto-start, external import, recovery, handoff, portable inbox), OAuth 2.1 DCR (PKCE S256), Google Sign-In, Magic Link & Bootstrap API, single-key gateway providers, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI, /demo, scanned-PDF/video/URL evidence, Google Docs export, Share links, Email intake, WS broker
-│   ├── web/                         # React/TS Editorial Studio War Room PWA (Projects, Active/Archived sidebar filter, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin & workspace modal, /analytics ROI & Rubric breakdown, /settings diagnostics, Add to Home Screen)
+│   ├── hub/                         # Railway Node/TS Hub: Postgres + schema_migrations (016), dynamic workspaces & safe empty-workspace deletion, revocable beta invite links & auto-provisioned isolated workspaces with starter quotas & global daily spend breaker, council archiving, canonical War Room URLs & mcp.<root> bounce, 14-tool BYOO MCP (capabilities, auto-start, external import, recovery, handoff, portable inbox), OAuth 2.1 DCR (PKCE S256), Google Sign-In, Magic Link & Bootstrap API, single-key gateway providers, async Cross-Vendor Rubric Judge, Decision Memory, Web Push & Voice, Native Slack, CLI, /demo, scanned-PDF/video/URL evidence, Google Docs export, Share links, Email intake, WS broker
+│   ├── web/                         # React/TS Editorial Studio War Room PWA (Consumer LandingView + draft persistence, 1-box Simple Mode composer + Power User Mode progressive disclosure, Admin Beta Invite Links UI, Projects, Active/Archived sidebar filter, Design previews, Decision Ledger, Decision Memory recall, 1-tap Voice, Web Push, /demo showcase, PII guard, Share links & /s/:token viewer, Google Docs conflict UX, Bootstrap & Magic Link auth, Offline Ollama preset/Chair picker, Admin & workspace modal, /analytics ROI & Rubric breakdown, /settings diagnostics, Add to Home Screen)
 │   └── runner/                      # Mac Studio / local outbound WS runner (6-digit `councilit-runner pair`, ephemeral proposer & Chair turn tokens, claude -p, agy -p, codex exec, loopback Ollama + local Chair synthesis)
 ├── scripts/
 │   ├── install-runner-launchd.sh    # Installs persistent ai.councilit.runner launchd agent

@@ -914,7 +914,7 @@ export function mountMcpEndpoint(
         const clientVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-03-26';
         ok({
           protocolVersion: clientVersion,
-          serverInfo: { name: 'councilit-hub', version: '0.2.0' },
+          serverInfo: { name: 'councilit-hub', version: '0.3.0' },
           capabilities: {
             tools: { listChanged: false },
             experimental: {
