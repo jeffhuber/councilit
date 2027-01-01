@@ -1,4 +1,4 @@
--- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 015_m10_member_capabilities)
+-- Council It (councilit.ai / councilit.com) — Postgres Schema (Current: 016_m11_invites_and_quotas)
 
 CREATE TABLE IF NOT EXISTS workspaces (
   id TEXT PRIMARY KEY CHECK (id ~ '^[a-z0-9](?:[a-z0-9]|_[a-z0-9])*$' AND char_length(id) <= 32),
