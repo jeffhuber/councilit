@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type {
@@ -11,11 +11,14 @@ import type {
   OutcomeRetroRating,
   ProblemCategory,
 } from '@councilit/shared';
-import { CheckCircle2, Compass, Globe, ShieldAlert } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Columns2, Compass, GitCompareArrows, Globe, List, ShieldAlert } from 'lucide-react';
 import { BlindChoreography, BlindProposalsView, isParticipantSeatLocal } from './BlindChoreography';
 import { AttachmentsStrip, DesignArtifactFrame, useCouncilImageBindings } from './DesignArtifactFrame';
 import { DecisionLedger } from './DecisionLedger';
+import { DraftDiffView } from './DraftDiffView';
+import { CitationChips, EvidenceLightbox, extractEvidenceCitations } from './EvidenceLightbox';
 import { PhaseStepper } from './PhaseStepper';
+import { ProposalCompare } from './ProposalCompare';
 
 export type CouncilSubTab = 'canvas' | 'proposals' | 'dispositions' | 'ledger';
 
@@ -72,17 +75,52 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
   const [savingRetro, setSavingRetro] = useState(false);
   const [followUpText, setFollowUpText] = useState('');
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [uiState, setUiState] = useState<{
+    councilId: string;
+    lightboxAttachmentId: string | null;
+    showDraftDiff: boolean;
+    proposalViewMode: 'list' | 'compare';
+  }>({ councilId: council.id, lightboxAttachmentId: null, showDraftDiff: false, proposalViewMode: 'list' });
   useEffect(() => {
     setRetroRating(council.outcomeRetro?.rating ?? null);
     setRetroNotes(council.outcomeRetro?.notes ?? '');
     setFollowUpText('');
   }, [council.id, council.outcomeRetro?.rating, council.outcomeRetro?.notes]);
+  useEffect(() => {
+    setUiState({ councilId: council.id, lightboxAttachmentId: null, showDraftDiff: false, proposalViewMode: 'list' });
+  }, [council.id]);
+  const sameCouncil = uiState.councilId === council.id;
+  const lightboxAttachmentId = sameCouncil ? uiState.lightboxAttachmentId : null;
+  const showDraftDiff = sameCouncil ? uiState.showDraftDiff : false;
+  const proposalViewMode = sameCouncil ? uiState.proposalViewMode : 'list';
+  const patchUiState = (patch: Partial<Omit<typeof uiState, 'councilId'>>) =>
+    setUiState((prev) => ({
+      ...(prev.councilId === council.id ? prev : { lightboxAttachmentId: null, showDraftDiff: false, proposalViewMode: 'list' as const }),
+      councilId: council.id,
+      ...patch,
+    }));
   const imageUris = useCouncilImageBindings(council, ownerKey);
   const latestIdx = council.drafts.length - 1;
   const activeDraft =
     latestIdx >= 0
       ? council.drafts[selectedDraftIdx !== null && selectedDraftIdx <= latestIdx ? selectedDraftIdx : latestIdx]
       : null;
+  const draftCitations = useMemo(
+    () => (activeDraft ? extractEvidenceCitations(activeDraft.markdown, council.attachments ?? []) : []),
+    [activeDraft, council.attachments],
+  );
+  const findingCitationsById = useMemo(() => {
+    if (subTab !== 'dispositions' || !council.attachments?.length) return null;
+    return new Map(
+      council.findings.map((f) => [f.id, extractEvidenceCitations(`${f.summary}\n${f.evidence}`, council.attachments ?? [])]),
+    );
+  }, [subTab, council.findings, council.attachments]);
+  const nonStaleProposals = council.contributions.filter((c) => c.kind === 'proposal' && !c.stale);
+  const comparableProposals = nonStaleProposals.filter((c) => c.round === 1);
+  const showProposalCompare = proposalViewMode === 'compare' && comparableProposals.length >= 2;
+  const showingDraftDiff = showDraftDiff && council.drafts.length >= 2;
+  const minDraftVersion = council.drafts.length > 0 ? Math.min(...council.drafts.map((d) => d.version)) : 1;
+  const maxDraftVersion = council.drafts.length > 0 ? Math.max(...council.drafts.map((d) => d.version)) : 1;
 
   const isInFlight =
     council.status === 'round1_blind' || council.status === 'synthesizing' || council.status === 'critiquing';
@@ -122,7 +160,7 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
             Decision Brief {activeDraft ? `(v${activeDraft.version})` : ''}
           </button>
           <button type="button" className={`btn btn-sm ${subTab === 'proposals' ? 'btn-primary' : ''}`} onClick={() => onChangeSubTab('proposals')}>
-            Blind Proposals ({council.contributions.filter((c) => c.kind === 'proposal' && !c.stale).length})
+            Blind Proposals ({nonStaleProposals.length})
           </button>
           <button type="button" className={`btn btn-sm ${subTab === 'dispositions' ? 'btn-primary' : ''}`} onClick={() => onChangeSubTab('dispositions')}>
             Dispositions ({council.findings.length})
@@ -147,17 +185,29 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
         </div>
 
         {subTab === 'canvas' && council.drafts.length > 1 && (
-          <div style={{ display: 'flex', gap: 4 }}>
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', alignItems: 'center' }}>
             {council.drafts.map((d, idx) => (
               <button
                 key={d.draftHash}
                 type="button"
-                className={`btn btn-sm ${activeDraft?.version === d.version ? 'btn-primary' : 'btn-ghost'}`}
-                onClick={() => onSelectDraftIdx(idx)}
+                className={`btn btn-sm ${!showingDraftDiff && activeDraft?.version === d.version ? 'btn-primary' : 'btn-ghost'}`}
+                onClick={() => {
+                  patchUiState({ showDraftDiff: false });
+                  onSelectDraftIdx(idx);
+                }}
               >
                 v{d.version}
               </button>
             ))}
+            <button
+              type="button"
+              className={`btn btn-sm ${showingDraftDiff ? 'btn-primary' : ''}`}
+              aria-pressed={showingDraftDiff}
+              onClick={() => patchUiState({ showDraftDiff: !showingDraftDiff })}
+            >
+              <GitCompareArrows size={13} />
+              Compare Versions (v{minDraftVersion} → v{maxDraftVersion})
+            </button>
           </div>
         )}
       </div>
@@ -253,7 +303,7 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
           )}
           {isInFlight && <BlindChoreography council={council} onUnseal={onUnseal} />}
 
-          <AttachmentsStrip council={council} imageUris={imageUris} ownerKey={ownerKey} />
+          <AttachmentsStrip council={council} imageUris={imageUris} ownerKey={ownerKey} onOpenAttachment={(id) => patchUiState({ lightboxAttachmentId: id })} />
 
           {council.constraints.length > 0 && (
             <div className="card-subtle">
@@ -281,6 +331,17 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
 
           {activeDraft ? (
             <>
+              {showingDraftDiff && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  <div className="no-print" style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <button type="button" className="btn btn-sm" onClick={() => patchUiState({ showDraftDiff: false })}>
+                      <ArrowLeft size={13} /> Back to Brief
+                    </button>
+                  </div>
+                  <DraftDiffView council={council} fromVersion={minDraftVersion} toVersion={maxDraftVersion} />
+                </div>
+              )}
+              {!showingDraftDiff && (
               <article className="card" style={{ padding: '26px 28px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 16, paddingBottom: 12, borderBottom: '1px solid var(--border)' }}>
                   <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -299,6 +360,14 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                 <div className="prose">
                   <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeDraft.markdown}</ReactMarkdown>
                 </div>
+                {draftCitations.length > 0 && (
+                  <div className="no-print" style={{ marginTop: 18, paddingTop: 12, borderTop: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--muted)' }}>
+                      Cited Evidence ({draftCitations.length})
+                    </div>
+                    <CitationChips citations={draftCitations} onOpenAttachment={(id) => patchUiState({ lightboxAttachmentId: id })} />
+                  </div>
+                )}
                 {activeDraft.artifactHtml && (
                   <div style={{ marginTop: 20 }}>
                     <DesignArtifactFrame
@@ -313,6 +382,7 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                   </div>
                 )}
               </article>
+              )}
 
               <div className="card-subtle" style={{ borderLeft: '3px solid var(--accent)', padding: '14px 18px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--accent)', marginBottom: 6 }}>
@@ -487,7 +557,33 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
       )}
 
       {subTab === 'proposals' && (
-        <BlindProposalsView council={council} imageUris={imageUris} ownerKey={ownerKey} currentUserId={currentUserId} onBlindVote={onBlindVote} />
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {comparableProposals.length >= 2 && (
+            <div className="no-print" role="group" aria-label="Proposal view mode" style={{ display: 'flex', gap: 6, justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${!showProposalCompare ? 'btn-primary' : ''}`}
+                aria-pressed={!showProposalCompare}
+                onClick={() => patchUiState({ proposalViewMode: 'list' })}
+              >
+                <List size={13} /> List
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${showProposalCompare ? 'btn-primary' : ''}`}
+                aria-pressed={showProposalCompare}
+                onClick={() => patchUiState({ proposalViewMode: 'compare' })}
+              >
+                <Columns2 size={13} /> Compare Side-by-Side
+              </button>
+            </div>
+          )}
+          {showProposalCompare ? (
+            <ProposalCompare council={council} currentUserId={currentUserId} onBlindVote={onBlindVote} />
+          ) : (
+            <BlindProposalsView council={council} imageUris={imageUris} ownerKey={ownerKey} currentUserId={currentUserId} onBlindVote={onBlindVote} />
+          )}
+        </div>
       )}
 
       {subTab === 'dispositions' && (
@@ -506,6 +602,7 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
             council.findings.map((f) => {
               const sevClass = f.severity === 'P0' ? 'pill-danger' : f.severity === 'P1' ? 'pill-warn' : '';
               const stClass = f.status === 'accepted' ? 'pill-ok' : f.status === 'rejected' ? 'pill-danger' : 'pill-warn';
+              const findingCitations = findingCitationsById?.get(f.id) ?? [];
               return (
                 <div key={f.id} className="card">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
@@ -520,6 +617,11 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                   </div>
                   <div style={{ fontWeight: 600, fontSize: 14 }}>{f.summary}</div>
                   <div style={{ fontSize: 13, color: 'var(--ink-secondary)', marginTop: 4 }}>{f.evidence}</div>
+                  {findingCitations.length > 0 && (
+                    <div className="no-print" style={{ marginTop: 10 }}>
+                      <CitationChips citations={findingCitations} onOpenAttachment={(id) => patchUiState({ lightboxAttachmentId: id })} />
+                    </div>
+                  )}
                   {f.dispositionReason && (
                     <div className="card-subtle" style={{ marginTop: 10, fontSize: 12.5 }}>
                       <strong>Chair Disposition:</strong> {f.dispositionReason}
@@ -533,6 +635,15 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
       )}
 
       {subTab === 'ledger' && <DecisionLedger council={council} />}
+
+      <EvidenceLightbox
+        council={council}
+        attachmentId={lightboxAttachmentId}
+        imageUris={imageUris}
+        ownerKey={ownerKey}
+        onClose={() => patchUiState({ lightboxAttachmentId: null })}
+        onSelectAttachment={(id) => patchUiState({ lightboxAttachmentId: id })}
+      />
     </div>
   );
 }
