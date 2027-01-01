@@ -1,6 +1,7 @@
 import {
   buildEvidenceManifest,
   getAssuranceSummary,
+  getCouncilSpentUsd,
   getOllamaModelFamily,
   HOSTED_DEFAULT_MODELS,
   HOSTED_DEFAULT_XAI_MODEL,
@@ -33,7 +34,8 @@ export type BlockerCode =
   | 'ASSIGNMENT_EXPIRED'
   | 'WAKE_UNACKNOWLEDGED'
   | 'RUNNER_OFFLINE'
-  | 'PROVIDER_UNAVAILABLE';
+  | 'PROVIDER_UNAVAILABLE'
+  | 'PROPOSER_QUORUM_FAILED';
 
 export interface WorkspaceRuntimeCapabilities {
   runner: RunnerStatus;
@@ -353,8 +355,32 @@ export function diagnoseCouncilBlocker(params: {
   if (!readiness.ready) {
     return { blockerCode: readiness.blockerCode, detail: readiness.detail, remediation: readiness.remediation };
   }
+  if (council.status === 'degraded' && council.drafts.length === 0) {
+    const r1AssignedIds = new Set(
+      council.assignments
+        .filter((a) => a.phase === 'round1_blind' && a.briefRevision === council.briefRevision)
+        .map((a) => a.seatId),
+    );
+    const hasUnsealed = council.contributions.some(
+      (c) => c.kind === 'proposal' && !c.stale && c.provenance !== 'relayed_by_orchestrator' && c.briefRevision === council.briefRevision && !c.sealed,
+    );
+    const proposers = council.seats.filter((s) => s.seatId !== council.chairSeatId && r1AssignedIds.has(s.seatId));
+    const sealedSeats = new Set(
+      council.contributions
+        .filter((c) => c.kind === 'proposal' && !c.stale && c.sealed && c.provenance !== 'relayed_by_orchestrator' && c.briefRevision === council.briefRevision)
+        .map((c) => c.seatId),
+    );
+    const failedSeats = proposers.filter((s) => !sealedSeats.has(s.seatId)).map((s) => s.seatId);
+    if (!hasUnsealed && failedSeats.length > 0) {
+      return {
+        blockerCode: 'PROPOSER_QUORUM_FAILED',
+        detail: `Blind Round 1 degraded with ${sealedSeats.size}/${council.quorumCount} required proposal(s) sealed; missing/failed proposer(s): ${failedSeats.join(', ')}.`,
+        remediation: `Retry failed proposer(s) via council_recover(action="retry_proposers") without losing sealed proposals, or force-unseal via council_unseal.`,
+      };
+    }
+  }
   return council.status === 'degraded'
-    ? { blockerCode: 'NONE', detail: 'Council is degraded (insufficient verified quorum or incomplete critique).', remediation: 'Review assurance level, recover Chair, or accept as degraded.' }
+    ? { blockerCode: 'NONE', detail: 'Council is degraded (insufficient verified quorum or incomplete critique).', remediation: 'Review diagnostics, recover via council_recover, or accept as degraded.' }
     : { blockerCode: 'NONE', detail: `Council is actively progressing in '${council.status}'.` };
 }
 
@@ -401,6 +427,58 @@ export interface EvidenceVerificationSummary {
   seatLimitations: Record<string, SeatLimitation[]>;
 }
 
+export interface CouncilSpendDiagnostics {
+  spentUsd: number;
+  budgetCapUsd: number;
+  outstandingReservedUsd: number;
+  remainingHeadroomUsd: number;
+}
+
+export interface ProposerSeatStatus {
+  seatId: string;
+  vendor: string;
+  modelId: string;
+  status: 'sealed' | 'submitted' | 'active' | 'failed' | 'timed_out' | 'pending';
+  costUsd: number;
+  lastError?: string;
+}
+
+export interface ProposerProgressSummary {
+  totalProposers: number;
+  quorumRequired: number;
+  sealedCount: number;
+  activeCount: number;
+  failedOrTimedOutCount: number;
+  seats: ProposerSeatStatus[];
+}
+
+function computeOutstandingReservedUsd(council: Council): number {
+  const pendingByKey = new Map<string, number[]>();
+  for (const t of council.handoffTrace) {
+    if (t.detail.startsWith('hosted_release:')) {
+      pendingByKey.delete(t.detail.slice('hosted_release:'.length));
+      continue;
+    }
+    if (t.detail.startsWith('hosted_pause_release:')) {
+      const key = t.detail.slice('hosted_pause_release:'.length);
+      const list = pendingByKey.get(key);
+      if (list && list.length > 0) list.shift();
+      continue;
+    }
+    if (t.detail.startsWith('hosted_claim:')) {
+      const idx = t.detail.indexOf('|reserve=');
+      const key = idx === -1 ? t.detail : t.detail.slice(0, idx);
+      const parsed = idx === -1 ? 0 : Number.parseFloat(t.detail.slice(idx + '|reserve='.length));
+      const list = pendingByKey.get(key) ?? [];
+      list.push(Number.isFinite(parsed) && parsed > 0 ? parsed : 0);
+      pendingByKey.set(key, list);
+    }
+  }
+  let total = 0;
+  for (const list of pendingByKey.values()) for (const v of list) total += v;
+  return Math.round(total * 1_000_000) / 1_000_000;
+}
+
 export interface CouncilCompletionContract {
   councilId: string;
   briefRevision: number;
@@ -418,6 +496,8 @@ export interface CouncilCompletionContract {
   openBlockingFindingsCount: number;
   openOwnerQuestionsCount: number;
   handoffCount: number;
+  spend?: CouncilSpendDiagnostics;
+  proposerProgress?: ProposerProgressSummary;
   critiqueVerification: CritiqueVerificationSummary;
   evidenceVerification: EvidenceVerificationSummary;
   terminal: boolean;
@@ -582,7 +662,7 @@ export function buildCouncilCompletionContract(params: {
     ? fullManifest.failedFiles
     : fullManifest.failedFiles.filter((id) => unrestrictedIds.has(id));
   const visibleSeatLimitations: Record<string, SeatLimitation[]> = {};
-  if (exposeCriticIdentities && council.seatLimitations) {
+  if (includeChairDiagnostics && council.seatLimitations) {
     for (const [sid, list] of Object.entries(council.seatLimitations)) {
       if (!Array.isArray(list) || list.length === 0) continue;
       const current = list.filter(
@@ -597,6 +677,7 @@ export function buildCouncilCompletionContract(params: {
       }));
     }
   }
+  // Expose delivery coverage (never sealed citations) and limitations to authenticated owners even while Round 1 is sealed.
   const evidenceVerification: EvidenceVerificationSummary = {
     manifestRevision: fullManifest.evidenceRevision,
     totalFiles: visibleItems.length,
@@ -605,9 +686,62 @@ export function buildCouncilCompletionContract(params: {
     failedFiles: visibleFailed,
     requiredEvidenceDeliveredToAll: fullManifest.requiredFiles === 0 || (allSeats.length > 0 && !hasAnyMissingRequired),
     missingRequiredEvidence: Array.from(missingRequiredSet),
-    coverageBySeat: exposeCriticIdentities ? coverageBySeat : {},
+    coverageBySeat: includeChairDiagnostics ? coverageBySeat : {},
     seatLimitations: visibleSeatLimitations,
   };
+  let spend: CouncilSpendDiagnostics | undefined;
+  let proposerProgress: ProposerProgressSummary | undefined;
+  if (includeChairDiagnostics) {
+    const spentUsd = Math.round(getCouncilSpentUsd(council) * 1_000_000) / 1_000_000;
+    const budgetCapUsd = council.budgetCapUsd ?? 0;
+    const outstandingReservedUsd = computeOutstandingReservedUsd(council);
+    const remainingHeadroomUsd = Math.max(0, Math.round((budgetCapUsd - spentUsd - outstandingReservedUsd) * 1_000_000) / 1_000_000);
+    spend = { spentUsd, budgetCapUsd, outstandingReservedUsd, remainingHeadroomUsd };
+
+    const r1AssignedSet = new Set(
+      council.assignments
+        .filter((a) => a.phase === 'round1_blind' && a.briefRevision === council.briefRevision)
+        .map((a) => a.seatId),
+    );
+    const proposerSeats = council.seats.filter((s) => s.seatId !== council.chairSeatId && (r1AssignedSet.size === 0 || r1AssignedSet.has(s.seatId)));
+    const seatsStatus: ProposerSeatStatus[] = proposerSeats.map((seat) => {
+      const proposal = council.contributions.find(
+        (c) => c.seatId === seat.seatId && c.kind === 'proposal' && !c.stale && c.provenance !== 'relayed_by_orchestrator' && c.briefRevision === council.briefRevision,
+      );
+      const latestAsgn = council.assignments
+        .filter((a) => a.seatId === seat.seatId && a.phase === 'round1_blind' && a.briefRevision === council.briefRevision)
+        .at(-1);
+      const lastErrTrace = council.handoffTrace
+        .filter(
+          (t) =>
+            t.seatId === seat.seatId &&
+            (t.stage === 'skipped' || t.stage === 'timed_out') &&
+            (!latestAsgn || t.createdAt >= latestAsgn.createdAt),
+        )
+        .at(-1);
+      let status: ProposerSeatStatus['status'] = 'pending';
+      if (proposal) status = proposal.sealed ? 'sealed' : 'submitted';
+      else if (latestAsgn?.status === 'active') status = 'active';
+      else if (lastErrTrace?.stage === 'skipped') status = 'failed';
+      else if (latestAsgn?.status === 'timed_out' || latestAsgn?.status === 'revoked') status = 'timed_out';
+      return {
+        seatId: seat.seatId,
+        vendor: seat.vendor,
+        modelId: seat.modelId,
+        status,
+        costUsd: Math.round((council.seatMetrics[seat.seatId]?.costUsd ?? 0) * 1_000_000) / 1_000_000,
+        ...(!proposal && lastErrTrace ? { lastError: lastErrTrace.detail } : {}),
+      };
+    });
+    proposerProgress = {
+      totalProposers: proposerSeats.length,
+      quorumRequired: council.quorumCount,
+      sealedCount: seatsStatus.filter((s) => s.status === 'sealed' || s.status === 'submitted').length,
+      activeCount: seatsStatus.filter((s) => s.status === 'active').length,
+      failedOrTimedOutCount: seatsStatus.filter((s) => s.status === 'failed' || s.status === 'timed_out').length,
+      seats: seatsStatus,
+    };
+  }
   const openOwnerQuestionsCount = council.ownerQueue.filter((q) => q.status === 'open').length;
   const terminal = council.status === 'accepted' || council.status === 'killed';
   const recommendedNextAction =
@@ -618,14 +752,16 @@ export function buildCouncilCompletionContract(params: {
         : council.paused
           ? 'Council is paused; resume in War Room to continue.'
           : diag.blockerCode !== 'NONE'
-            ? diag.remediation ?? 'Recover Chair authorization and resume synthesis via council_recover.'
-            : council.status === 'ready_to_accept' && latestDraft
-              ? `Review Draft v${latestDraft.version} and accept via council_accept(draft_hash="${latestDraft.draftHash}").`
-              : openOwnerQuestionsCount > 0
-                ? `Review ${openOwnerQuestionsCount} open owner question(s) in War Room or steer via council_steer.`
-                : council.status === 'round1_blind'
-                  ? 'Wait for Blind Round 1 proposals or force-unseal via council_unseal.'
-                  : `Wait for active '${council.status}' phase to complete.`;
+            ? diag.remediation ?? 'Inspect diagnostics and recover via council_recover.'
+            : council.status === 'degraded'
+              ? diag.remediation ?? 'Council is degraded; inspect diagnostics and recover via council_recover or accept as degraded.'
+              : council.status === 'ready_to_accept' && latestDraft
+                ? `Review Draft v${latestDraft.version} and accept via council_accept(draft_hash="${latestDraft.draftHash}").`
+                : openOwnerQuestionsCount > 0
+                  ? `Review ${openOwnerQuestionsCount} open owner question(s) in War Room or steer via council_steer.`
+                  : council.status === 'round1_blind'
+                    ? 'Wait for Blind Round 1 proposals or force-unseal via council_unseal.'
+                    : `Wait for active '${council.status}' phase to complete.`;
   const origin = warRoomBaseUrl.replace(/\/+$/, '');
   return {
     councilId: council.id,
@@ -644,6 +780,8 @@ export function buildCouncilCompletionContract(params: {
     openBlockingFindingsCount,
     openOwnerQuestionsCount,
     handoffCount: council.handoffs?.length ?? 0,
+    ...(spend ? { spend } : {}),
+    ...(proposerProgress ? { proposerProgress } : {}),
     critiqueVerification,
     evidenceVerification,
     terminal,

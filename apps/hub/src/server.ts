@@ -26,6 +26,7 @@ import {
   recordBlindVote,
   recordOutcomeRetro,
   recoverChairAssignment,
+  recoverFailedProposers,
   retireExpiredAssignments,
   scanSensitiveData,
   sha256,
@@ -1255,11 +1256,42 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     if (!user) return;
     const councilId = String(req.params.id);
     const action = req.body?.action;
-    if (action !== 'retry_assignment' && action !== 'reassign_chair') {
-      res.status(400).json({ error: 'action must be retry_assignment or reassign_chair' });
+    if (action !== 'retry_assignment' && action !== 'reassign_chair' && action !== 'retry_proposers') {
+      res.status(400).json({ error: 'action must be retry_assignment, reassign_chair, or retry_proposers' });
       return;
     }
     try {
+      if (action === 'retry_proposers') {
+        const rawRev = req.body?.expectedBriefRevision;
+        if (rawRev !== undefined && (!Number.isInteger(rawRev) || Number(rawRev) < 1)) {
+          throw new ProtocolError('INVALID_INPUT', 'expectedBriefRevision must be a positive integer.');
+        }
+        let seatIds: string[] | undefined;
+        if (req.body?.seatIds !== undefined) {
+          if (!Array.isArray(req.body.seatIds) || req.body.seatIds.length === 0 || !req.body.seatIds.every((s: unknown) => typeof s === 'string' && s.trim().length > 0)) {
+            throw new ProtocolError('INVALID_INPUT', 'seatIds must be a non-empty array of proposer seat IDs.');
+          }
+          seatIds = (req.body.seatIds as string[]).map((s) => s.trim());
+        }
+        const locked = await mutateAuthorizedCouncilCas(user, councilId, 'council.proposers_retried', (council) => {
+          if (!user.isAdmin) throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins can retry failed proposers.');
+          return recoverFailedProposers(council, { seatIds, expectedBriefRevision: rawRev as number | undefined });
+        });
+        if (!locked) { res.status(404).json({ error: 'not_found' }); return; }
+        let wakeResults: Awaited<ReturnType<typeof wakes.dispatch>> = [];
+        try {
+          wakeResults = await wakes.dispatch({
+            eventType: 'council.round_opened',
+            council: locked.council,
+            targetSeats: locked.value.retriedSeatIds,
+            detail: `Retried failed Round 1 proposer(s) [${locked.value.retriedSeatIds.join(', ')}] on ${locked.council.id}.`,
+            idempotencySalt: `retry_proposers:${locked.value.assignmentIds.join(',')}`,
+          });
+        } catch { wakeResults = []; }
+        void cloudSeats.dispatchForCouncil(locked.council.id).catch(() => {});
+        res.json({ council: locked.council, recovery: locked.value, wakes: wakeResults });
+        return;
+      }
       const locked = await mutateAuthorizedCouncilCas(user, councilId, 'council.recovered', (council) => {
         if (!user.isAdmin) {
           throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins can recover or reassign the Chair.');
