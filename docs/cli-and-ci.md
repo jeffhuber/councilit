@@ -36,7 +36,7 @@ jobs:
   council-review:
     runs-on: ubuntu-latest
     steps:
-      - uses: jeffhuber/councilit/.github/actions/council-review@v0.3.0 # or pin a full commit SHA
+      - uses: jeffhuber/councilit/.github/actions/council-review@v0.4.0 # or pin a full commit SHA
         with:
           hub-url: https://councilit.ai
           api-token: ${{ secrets.COUNCIL_API_TOKEN }}

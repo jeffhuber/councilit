@@ -1,7 +1,7 @@
 # Council It: Locked-In Architecture & Build Specification
 
 * **Product Name:** **Council It** (`councilit.ai`, `councilit.com`, `mcp.councilit.ai`)
-* **Status:** Active Specification (`v0.3.0`, Milestones 0–12.5 shipped through `2026-12-31`), originally locked `2026-12-14` following 6-agent independent design review (Antigravity, Claude, Codex, Devin, Grok Bot, Muse) plus OSS audit (`plannotator/talkto`, `Quorate`, `Parley`, `Tavola`, `Karpathy/llm-council`, `Synod`, `Conclave`)
+* **Status:** Active Specification (`v0.4.0`, Milestones 0–13 shipped through `2026-12-31`), originally locked `2026-12-14` following 6-agent independent design review (Antigravity, Claude, Codex, Devin, Grok Bot, Muse) plus OSS audit (`plannotator/talkto`, `Quorate`, `Parley`, `Tavola`, `Karpathy/llm-council`, `Synod`, `Conclave`)
 * **Primary Goals:** Personal, household, and team sovereign multi-agent decision platform, designed from day one to be open-sourceable and commercializable cleanly.
 
 ---
@@ -320,11 +320,11 @@ Full `CI-308110` forensic analysis, 4-requirement architecture, 10-harness compa
 * **Phase B — On-Demand Retrieval & Mid-Council Reconsideration (`M12.4`, post-pilot):** Hosted tool-use `council_evidence(action: "read", page_range)` for zooming into high-res originals/long PDFs, validated source-level citations in anti-whitewashing checks, and targeted mid-council reconsideration when new evidence lands.
 * **Phase C — Deferred Until Pull:** Reusable project/workspace evidence libraries, Google Drive/Notion sync, external blob storage (Railway Bucket/R2), and semantic indexing.
 
-### Milestone 13: Council Value-Add ("Council Delta") & Scoped Time-Windowed Leaderboard (Planned, Post-Pilot)
+### Milestone 13: Council Value-Add ("Council Delta") & Scoped Time-Windowed Leaderboard (Completed 2026-12-31, `v0.4.0`, PRs #67–#68, `017_m13_global_leaderboard_opt_in`)
 Builds directly on the live blinded cross-vendor Rubric Judge (`POST /api/councils/:id/rubric-judge`) and Analytics Leaderboard (`GET /api/analytics`):
-* **Per-Council "Council Delta" / Value-Add Summary:** Automatically compute and persist a concise, evidence-backed summary on every finished council explaining *how* multi-model deliberation improved on any single participant's Round-1 proposal (specific P0/P1 flaws caught in critique, revised recommendations, minority insights preserved) alongside optional auto-triggered Rubric Judge participant scores (Accuracy, Alpha, Critique, Discipline).
-* **Selectable Time Windows (`7d` / `30d` / `All time`):** Filter leaderboard & ROI metrics by rolling time window in `GET /api/analytics?window=7d|30d|all` and War Room Analytics UI.
-* **Scope Selector (`Me` / `Workspace (Team)` / `Global Opt-In`):** Support personal and workspace/team leaderboard views over existing Postgres records first, with anonymized cross-tenant Global opt-in telemetry added only once multi-user adoption justifies it.
+* **Per-Council "Council Delta" / Value-Add Summary (`computeCouncilDelta`):** Deterministic, blind-safe summary on every finished council (`GET /api/councils/:id`, MCP `council_read` with `includePeerSummaries: false`, and War Room `DecisionCanvas` card) explaining *how* multi-model deliberation beat any single seat (accepted P0/P1 catches, solo catches, preserved minority dissent, and ranked per-council participant scores averaging Rubric Judge scores + deterministic impact).
+* **Selectable Time Windows (`7d` / `30d` / `All time`):** Rolling time-window filtering on `GET /api/analytics?window=7d|30d|all` and War Room `AnalyticsView`.
+* **Scope Selector (`Me` / `Workspace` / `Global Opt-In`):** Personal (`me`), workspace (`workspace`), and strictly anonymized cross-workspace (`global`, excluding confidential and still-sealed councils, gated on `workspace_settings.share_global_leaderboard` via migration `017_m13_global_leaderboard_opt_in` and admin-only `PUT /api/settings/analytics`).
 
 ### Deferred / Out of Scope Unless Real Usage Pulls For It
 * **Deferred (wait for pull):** Per-workspace encrypted BYOK `workspace_provider_keys`, Stripe billing / paid subscription checkout (defer until beta users exhaust intro credits and ask to pay), publishing `@councilit/cli` / `@councilit/runner` to npm, Playwright full-browser CI suite, and Vite bundle code-splitting.
