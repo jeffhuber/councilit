@@ -148,6 +148,18 @@ describe('CI-CB08B6 diagnostics: BUDGET_EXCEEDED shortfall, truthful assurance, 
     expect(contractDone.assuranceLevel).toBe('verified_council');
     expect(contractDone.draftReady).toBe(true);
     expect(contractDone.protocolComplete).toBe(true);
+
+    // Below-quorum Round 1 (e.g. only 3 of 4 proposers) must NOT certify quorumMet or protocolComplete
+    const belowQuorum = structuredClone(c);
+    belowQuorum.contributions = belowQuorum.contributions.filter((x) => !(x.seatId === 'grok-cloud' && x.kind === 'proposal'));
+    const belowContract = buildCouncilCompletionContract({
+      council: belowQuorum,
+      warRoomBaseUrl: 'https://councilit.ai',
+      capabilities: HOSTED_CAPS,
+      includeChairDiagnostics: true,
+    });
+    expect(belowContract.quorumMet).toBe(false);
+    expect(belowContract.protocolComplete).toBe(false);
   });
 
   it('diagnoses BUDGET_EXCEEDED with exact shortfall over ASSIGNMENT_EXPIRED and hides spend details from non-owners', () => {

@@ -875,7 +875,26 @@ export function buildCouncilCompletionContract(params: {
                     ? 'Wait for Blind Round 1 proposals or force-unseal via council_unseal.'
                     : `Wait for active '${council.status}' phase to complete.`;
   const origin = warRoomBaseUrl.replace(/\/+$/, '');
-  const quorumMet = assurance.verifiedVendorCount >= Math.max(2, council.quorumCount);
+  const minRound1Rev = council.assignments
+    .filter((a) => a.phase === 'round1_blind')
+    .reduce((maxRev, a) => Math.max(maxRev, a.briefRevision), 1);
+  const verifiedRound1ProposerSeats = new Set(
+    council.contributions
+      .filter(
+        (c) =>
+          c.kind === 'proposal' &&
+          c.seatId !== council.chairSeatId &&
+          !c.stale &&
+          !c.sealed &&
+          c.provenance !== 'relayed_by_orchestrator' &&
+          c.briefRevision >= minRound1Rev &&
+          isContributionVendorVerified(council, c),
+      )
+      .map((c) => c.seatId),
+  );
+  const quorumMet =
+    assurance.verifiedVendorCount >= Math.max(2, council.quorumCount) &&
+    verifiedRound1ProposerSeats.size >= council.quorumCount;
   const acceptedCleanly =
     council.status === 'ready_to_accept' ||
     (council.status === 'accepted' &&
