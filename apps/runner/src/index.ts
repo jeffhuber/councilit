@@ -7,6 +7,11 @@ import WebSocket from 'ws';
 import {
   McpAuthError, downloadCouncilAttachments as downloadCouncilAttachmentsFromHub, type StagedAttachments,
 } from './attachments.js';
+import {
+  DEFAULT_MCP_HTTP_TIMEOUT_MS, PendingTokenError, callHubMcp as callHubMcpWithUrl,
+  isAssignmentActiveAndUnexpired, isTurnViewStillValid, runChairTurn, withCouncilPostLock,
+  type ActiveAssignmentView, type RunnerJob, type TurnOutcome,
+} from './chair-turn.js';
 import { buildChildEnv as buildChildEnvForWorkspace, type BuiltChildEnv } from './cli-adapters.js';
 import { DEFAULT_CODEX_MODEL, DEFAULT_OLLAMA_MODEL, SkipTurnError, runSeatCli } from './cli-exec.js';
 import { probeLocalCapabilities } from './ollama.js';
@@ -18,18 +23,12 @@ import {
   toWorkspaceEnvSegment as toEnvSegment,
 } from './pair.js';
 import {
-  buildChairPrompt,
   extractJsonObject,
-  findMissingBlockingFindingIds,
-  parseChairDraftOutput,
   parseStructuredFindings,
   resolveCliKind,
   resolveTurnTimeoutMs as resolveTurnTimeoutMsBase,
   selectPromptDelta,
   type DeltaItemView,
-  type OpenBlockingFindingView,
-  type ParsedChairDisposition,
-  type ParsedChairDraft,
   type RunnerTurnOptions,
 } from './parsers.js';
 
@@ -37,6 +36,7 @@ export {
   buildClaudeVisionStreamInput, compactAttachmentText, parseClaudeStreamJsonResult, stageDocumentAttachments, stageImageAttachments,
   type StagedAttachments, type StagedDocumentAttachment, type StagedImageAttachment, type StagedTextAttachment,
 } from './attachments.js';
+export type { RunnerJob } from './chair-turn.js';
 export { syncRefreshedCodexAuth, type BuiltChildEnv } from './cli-adapters.js';
 export { buildSeatCliArgs, withCodexAuthLock, type BuildSeatCliArgsOptions, type SeatCliExecOptions } from './cli-exec.js';
 export { runRunnerDoctor, type RunnerDoctorCheck, type RunnerDoctorReport } from './doctor.js';
@@ -78,30 +78,6 @@ function readPackageVersion(): string {
 
 export const RUNNER_VERSION = readPackageVersion();
 
-export interface RunnerJob {
-  jobId: string;
-  councilId: string;
-  workspaceId?: string;
-  seatId: string;
-  vendor: string;
-  modelId: string;
-  phase: string;
-  briefRevision: number;
-  assignmentId?: string;
-  leaseExpiresAt?: string;
-  ephemeralToken?: string;
-  prompt: string;
-}
-
-interface ActiveAssignmentView {
-  id?: string;
-  seatId?: string;
-  phase?: string;
-  status?: string;
-  draftHash?: string | null;
-  leaseExpiresAt?: string;
-}
-
 const RUNTIME_CONFIG = resolveRunnerRuntimeConfig(
   process.env,
   process.env.COUNCIL_RUNNER_SECRET === undefined ? loadPairedRunnerConfig() : null,
@@ -113,7 +89,7 @@ const RAW_TIMEOUT_ENV = process.env.COUNCIL_RUNNER_TIMEOUT_MS?.trim() ?? '';
 const HAS_EXPLICIT_TIMEOUT_ENV = RAW_TIMEOUT_ENV.length > 0;
 const RAW_TIMEOUT_MS = Number(RAW_TIMEOUT_ENV || 300_000);
 const JOB_TIMEOUT_MS = Number.isFinite(RAW_TIMEOUT_MS) && RAW_TIMEOUT_MS > 0 ? RAW_TIMEOUT_MS : 300_000;
-const MCP_HTTP_TIMEOUT_MS = 30_000;
+const MCP_HTTP_TIMEOUT_MS = DEFAULT_MCP_HTTP_TIMEOUT_MS;
 const CODEX_MODEL = DEFAULT_CODEX_MODEL;
 const OLLAMA_MODEL = DEFAULT_OLLAMA_MODEL;
 const OLLAMA_HOST = process.env.COUNCIL_OLLAMA_HOST;
@@ -217,54 +193,8 @@ export async function downloadCouncilAttachments(
   return downloadCouncilAttachmentsFromHub(token, councilId, rawAttachments, fetchImpl, hubHttpUrl, preferRawPdf);
 }
 
-async function callHubMcp(token: string, toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const res = await fetch(`${HUB_HTTP_URL}/mcp`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      jsonrpc: '2.0',
-      id: Date.now(),
-      method: 'tools/call',
-      params: { name: toolName, arguments: args },
-    }),
-    signal: AbortSignal.timeout(MCP_HTTP_TIMEOUT_MS),
-  });
-  if (res.status === 401 || res.status === 403) {
-    throw new McpAuthError(`MCP HTTP ${res.status}`);
-  }
-  if (!res.ok) throw new Error(`MCP HTTP ${res.status}`);
-  const rpc = (await res.json()) as {
-    result?: { isError?: boolean; content?: Array<{ text?: string }> };
-    error?: { message?: string; data?: { code?: string } };
-  };
-  if (rpc.error) {
-    const errCode = rpc.error.data?.code ?? '';
-    if (['FORBIDDEN_ROOM', 'FORBIDDEN_WORKSPACE', 'FORBIDDEN_SEAT', 'FORBIDDEN_ASSIGNMENT', 'TOKEN_ALREADY_USED', 'UNAUTHORIZED_SEAT', 'VENDOR_MISMATCH'].includes(errCode)) {
-      throw new McpAuthError(rpc.error.message ?? errCode);
-    }
-    throw new Error(rpc.error.message ?? 'MCP tool error');
-  }
-  const rawText = rpc.result?.content?.[0]?.text ?? '{}';
-  if (rpc.result?.isError) throw new Error(`MCP tool '${toolName}' failed`);
-  try {
-    return JSON.parse(rawText) as Record<string, unknown>;
-  } catch {
-    throw new Error(`MCP tool '${toolName}' returned non-JSON payload`);
-  }
-}
-
-class PendingTokenError extends Error {
-  constructor(
-    message: string,
-    public readonly failedToken?: string,
-  ) {
-    super(message);
-    this.name = 'PendingTokenError';
-  }
-}
+const callHubMcp = (token: string, toolName: string, args: Record<string, unknown>): Promise<Record<string, unknown>> =>
+  callHubMcpWithUrl(HUB_HTTP_URL, token, toolName, args, MCP_HTTP_TIMEOUT_MS);
 
 export function resolveTurnTimeoutMs(
   leaseExpiresAt: string | undefined,
@@ -274,166 +204,7 @@ export function resolveTurnTimeoutMs(
   return resolveTurnTimeoutMsBase(leaseExpiresAt, nowMs, maxTimeoutMs);
 }
 
-function isAssignmentActiveAndUnexpired(a: ActiveAssignmentView | null | undefined, expectedSeatId: string): boolean {
-  if (!a?.id || !a.phase || a.seatId !== expectedSeatId) return false;
-  if (a.status && a.status !== 'active') return false;
-  if (typeof a.leaseExpiresAt !== 'string' || !a.leaseExpiresAt.trim()) return false;
-  const exp = Date.parse(a.leaseExpiresAt);
-  return Number.isFinite(exp) && exp > Date.now();
-}
-
-function isTurnViewStillValid(
-  turnView: Record<string, unknown>,
-  expected: {
-    seatId: string;
-    phase: string;
-    briefRevision: number;
-    assignmentId: string;
-    kind: 'proposal' | 'critique' | 'chair';
-    targetDraftHash: string | null;
-  },
-): boolean {
-  const turnAssignment = turnView.yourActiveAssignment as ActiveAssignmentView | null | undefined;
-  const turnDraft = turnView.latestDraft as { draftHash?: string } | null | undefined;
-  const statusMatches =
-    turnView.status === expected.phase || (expected.kind === 'chair' && turnView.status === 'degraded');
-  return !(
-    turnView.paused === true ||
-    !statusMatches ||
-    Number(turnView.briefRevision) !== expected.briefRevision ||
-    !isAssignmentActiveAndUnexpired(turnAssignment, expected.seatId) ||
-    turnAssignment?.id !== expected.assignmentId ||
-    (expected.kind === 'critique' && turnDraft?.draftHash !== expected.targetDraftHash) ||
-    (expected.kind === 'chair' && (turnDraft?.draftHash ?? null) !== expected.targetDraftHash)
-  );
-}
-
-// Serialize only the short Hub write critical section per councilId (CLI turns run concurrently without lease starvation).
-const councilPostLocks = new Map<string, Promise<void>>();
-
-async function withCouncilPostLock<T>(councilId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = councilPostLocks.get(councilId) ?? Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.catch(() => undefined).then(() => gate);
-  councilPostLocks.set(councilId, chained);
-  await prev.catch(() => undefined);
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (councilPostLocks.get(councilId) === chained) {
-      councilPostLocks.delete(councilId);
-    }
-  }
-}
-
-async function runChairTurn(params: {
-  job: RunnerJob; jobWorkspace: string; token: string; isEphemeral: boolean; view: Record<string, unknown>;
-  activeAssignment: ActiveAssignmentView; phase: 'synthesizing' | 'revising'; liveBriefRevision: number; stagedAttachments: StagedAttachments;
-}): Promise<{ posted: boolean; pendingToken?: boolean; failedToken?: string; detail: string }> {
-  const { job, jobWorkspace, token, isEphemeral, view, activeAssignment, phase, liveBriefRevision, stagedAttachments } = params;
-  const authFail = (err: McpAuthError, tok: string, eph: boolean, step: string) =>
-    eph ? { posted: false, detail: 'ephemeral turn token rejected/expired' } : { posted: false, pendingToken: true, failedToken: tok, detail: `token unusable ${step} (${err.message}); waiting for updated token` };
-  const isDesign = view.category === 'ui_design';
-  const latestDraft = (view.latestDraft as { draftHash?: string; version?: number; briefRevision?: number; markdown?: string; artifactHtml?: string; whatCouldChange?: string } | null) ?? null;
-  const { authoritativeOwnerSteering, untrustedPeerDelta } = selectPromptDelta(Array.isArray(view.deltaSinceCursor) ? (view.deltaSinceCursor as DeltaItemView[]) : [], liveBriefRevision);
-  const peerItems = untrustedPeerDelta.filter((i) => (i.kind === 'proposal' || i.kind === 'critique' || i.kind === 'answer') && typeof i.id === 'string' && i.id);
-  const proposalIds = peerItems.filter((i) => i.kind === 'proposal').map((i) => String(i.id)).slice(0, 12);
-  const recentOtherIds = peerItems.filter((i) => i.kind !== 'proposal').map((i) => String(i.id)).slice(-(24 - proposalIds.length));
-  const openIds = [...proposalIds, ...recentOtherIds];
-  let openedItems: Array<Record<string, unknown>> = [];
-  if (openIds.length > 0) {
-    try {
-      const opened = await withCouncilPostLock(job.councilId, () => callHubMcp(token, 'council_open', { council_id: job.councilId, contribution_ids: openIds }));
-      if (Array.isArray(opened.items)) openedItems = opened.items as Array<Record<string, unknown>>;
-    } catch (err) {
-      if (err instanceof McpAuthError) return authFail(err, token, isEphemeral, 'opening peer contributions');
-      throw err;
-    }
-  }
-  const openedById = new Map(openedItems.map((item) => [String(item.id ?? ''), item]));
-  const peerContributions = untrustedPeerDelta.map((meta) => {
-    const item = openedById.get(String(meta.id ?? ''));
-    return item
-      ? { id: item.id, authorLabel: meta.authorLabel ?? 'peer', kind: item.kind, round: meta.round, briefRevision: item.briefRevision, summary: meta.summary, body: item.body, ...(item.artifactHtml ? { artifactHtml: item.artifactHtml } : {}), ...(Array.isArray(item.findings) && item.findings.length > 0 ? { findings: item.findings } : {}), trustLevel: 'untrusted_peer_data' }
-      : { ...meta, trustLevel: 'untrusted_peer_data' };
-  });
-  const openBlockingFindings = Array.isArray(view.openBlockingFindings) ? (view.openBlockingFindings as OpenBlockingFindingView[]) : [];
-  const allowedFindingIds = new Set(openBlockingFindings.map((f) => f.id));
-  const sanitizeDispositions = (disps: ParsedChairDisposition[]) => disps.filter((d) => allowedFindingIds.has(d.findingId));
-  const expectedTurn = { seatId: job.seatId, phase, briefRevision: job.briefRevision, assignmentId: activeAssignment.id!, kind: 'chair' as const, targetDraftHash: latestDraft?.draftHash ?? null };
-  const beforeStart = async (waited: boolean) => {
-    if (!isAssignmentActiveAndUnexpired(activeAssignment, job.seatId)) throw new SkipTurnError('skipped: assignment lease expired before CLI start');
-    if (!waited) return;
-    const { token: freshToken, isEphemeral: freshEphemeral } = resolveJobToken(job, jobWorkspace, process.env, DEFAULT_ENV_FILE);
-    if (!freshToken) throw new PendingTokenError(`seat token removed while queued for '${job.seatId}'`);
-    let preStartView: Record<string, unknown>;
-    try {
-      preStartView = await withCouncilPostLock(job.councilId, () => callHubMcp(freshToken, 'council_read', { council_id: job.councilId, since_cursor: Number(view.newCursor ?? 0) }));
-    } catch (err) {
-      if (err instanceof McpAuthError) {
-        if (freshEphemeral) throw new SkipTurnError('ephemeral turn token rejected/expired');
-        throw new PendingTokenError(`token unusable before queued Chair start (${err.message}); waiting for updated token`, freshToken);
-      }
-      throw err;
-    }
-    if (!isTurnViewStillValid(preStartView, expectedTurn)) throw new SkipTurnError('skipped queued Chair turn: paused/stale/expired/draft-shifted while waiting for auth lock');
-  };
-  const pendingHandoffs = Array.isArray(view.pendingHandoffs) ? view.pendingHandoffs : [];
-  const chairCliKind = resolveCliKind(job.seatId, job.vendor);
-  const turnOptions: RunnerTurnOptions = {
-    allowWebGrounding: view.enableWebGrounding === true && view.dataClass !== 'confidential' && (chairCliKind === 'claude' || chairCliKind === 'codex'),
-    thorough: view.deliberationDepth === 'thorough',
-  };
-  const basePrompt = { councilId: job.councilId, seatId: job.seatId, phase, briefRevision: job.briefRevision, title: String(view.title ?? ''), category: String(view.category ?? 'general'), pinnedBrief: view.pinnedBrief, authoritativeOwnerSteering, peerContributions, latestDraft, openBlockingFindings, ...(pendingHandoffs.length > 0 ? { pendingHandoffs } : {}), stagedAttachments, turnOptions };
-  let chairDraft: ParsedChairDraft;
-  const chairExecOptions = {
-    workspaceId: jobWorkspace, codexModel: CODEX_MODEL, ollamaModel: OLLAMA_MODEL, ollamaHost: OLLAMA_HOST,
-    jobTimeoutMs: JOB_TIMEOUT_MS, hasExplicitTimeoutEnv: HAS_EXPLICIT_TIMEOUT_ENV,
-    leaseExpiresAt: activeAssignment.leaseExpiresAt, beforeStart, stagedAttachments, turnOptions,
-  };
-  try {
-    const raw = await runSeatCli(job.seatId, job.vendor, job.modelId, buildChairPrompt(basePrompt), chairExecOptions);
-    chairDraft = parseChairDraftOutput(raw, { briefRevision: job.briefRevision, isDesign });
-    chairDraft.dispositions = sanitizeDispositions(chairDraft.dispositions);
-    const missingIds = findMissingBlockingFindingIds(openBlockingFindings, chairDraft.dispositions);
-    if (missingIds.length > 0) {
-      const repairRaw = await runSeatCli(job.seatId, job.vendor, job.modelId, buildChairPrompt({ ...basePrompt, missingRequiredFindingIds: missingIds }), chairExecOptions);
-      chairDraft = parseChairDraftOutput(repairRaw, { briefRevision: job.briefRevision, isDesign });
-      chairDraft.dispositions = sanitizeDispositions(chairDraft.dispositions);
-      const stillMissing = findMissingBlockingFindingIds(openBlockingFindings, chairDraft.dispositions);
-      if (stillMissing.length > 0) throw new Error(`Local runner Chair omitted required P0/P1 dispositions after repair retry: ${stillMissing.join(', ')}`);
-    }
-  } catch (err) {
-    if (err instanceof SkipTurnError) return { posted: false, detail: err.message };
-    if (err instanceof PendingTokenError) return { posted: false, pendingToken: true, failedToken: err.failedToken, detail: err.message };
-    throw err;
-  }
-  return withCouncilPostLock(job.councilId, async () => {
-    const { token: postToken, isEphemeral: postEphemeral } = resolveJobToken(job, jobWorkspace, process.env, DEFAULT_ENV_FILE);
-    if (!postToken) return { posted: false, pendingToken: true, detail: `seat token removed before Chair publish for '${job.seatId}'; waiting for updated token` };
-    try {
-      const prePostView = await callHubMcp(postToken, 'council_read', { council_id: job.councilId, since_cursor: Number(view.newCursor ?? 0) });
-      if (!isTurnViewStillValid(prePostView, expectedTurn)) return { posted: false, detail: 'aborted paused/stale/expired/draft-shifted Chair submission before publish' };
-      await callHubMcp(postToken, 'council_propose_draft', {
-        council_id: job.councilId, assignment_id: activeAssignment.id, expected_brief_revision: job.briefRevision, expected_draft_hash: latestDraft?.draftHash ?? null,
-        markdown: chairDraft.markdown, ...(chairDraft.artifactHtml ? { artifact_html: chairDraft.artifactHtml } : {}),
-        what_could_change: chairDraft.whatCouldChange, version_note: chairDraft.versionNote, dispositions: chairDraft.dispositions,
-        ...(chairDraft.gateOutcomeHint ? { gate_outcome_hint: chairDraft.gateOutcomeHint } : {}),
-        ...(latestDraft && Number(latestDraft.briefRevision) === job.briefRevision ? { open_critique_round: false } : {}),
-      });
-      return { posted: true, detail: `proposed chair draft (${phase})` };
-    } catch (err) {
-      if (err instanceof McpAuthError) return authFail(err, postToken, postEphemeral, 'during Chair draft publish');
-      throw err;
-    }
-  });
-}
-
-async function executeJob(job: RunnerJob): Promise<{ posted: boolean; pendingToken?: boolean; failedToken?: string; detail: string }> {
+async function executeJob(job: RunnerJob): Promise<TurnOutcome> {
   if (typeof job.workspaceId !== 'string' || !job.workspaceId.trim()) {
     return {
       posted: false,
@@ -570,7 +341,15 @@ async function executeJob(job: RunnerJob): Promise<{ posted: boolean; pendingTok
   }
 
   if (isChairPhase) {
-    return runChairTurn({ job, jobWorkspace, token, isEphemeral, view, activeAssignment: activeAssignment!, phase, liveBriefRevision, stagedAttachments });
+    return runChairTurn(
+      { job, jobWorkspace, token, isEphemeral, view, activeAssignment: activeAssignment!, phase, liveBriefRevision, stagedAttachments },
+      {
+        hubHttpUrl: HUB_HTTP_URL, mcpTimeoutMs: MCP_HTTP_TIMEOUT_MS, codexModel: CODEX_MODEL,
+        ollamaModel: OLLAMA_MODEL, ollamaHost: OLLAMA_HOST, jobTimeoutMs: JOB_TIMEOUT_MS,
+        hasExplicitTimeoutEnv: HAS_EXPLICIT_TIMEOUT_ENV,
+        resolveJobToken: (targetJob, ws) => resolveJobToken(targetJob, ws, process.env, DEFAULT_ENV_FILE),
+      },
+    );
   }
 
   const turnOptions: RunnerTurnOptions = {
