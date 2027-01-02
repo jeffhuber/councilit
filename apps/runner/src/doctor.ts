@@ -140,17 +140,19 @@ function parseDoctorArgs(argv: string[]): { json: boolean; workspace?: string } 
 }
 
 async function checkHubHealth(
-  parsedHubUrl: URL | null, sanitizedHubHttpUrl: string, rawHubWs: string, runnerVersion: string, fetchImpl: typeof fetch,
+  rawHubHttp: string, parsedHubUrl: URL | null, sanitizedHubHttpUrl: string, rawHubWs: string, runnerVersion: string, fetchImpl: typeof fetch,
 ): Promise<RunnerDoctorCheck> {
   const make = (status: RunnerDoctorStatus, summary: string, detail?: string): RunnerDoctorCheck =>
     ({ id: 'hub_health', label: 'Hub reachability', status, summary, ...(detail ? { detail } : {}) });
   const hasExtras = (u: URL) => Boolean(u.username || u.password || u.search || u.hash);
   const tryUrl = (raw: string): URL | null => { try { return raw ? new URL(raw) : null; } catch { return null; } };
+  if (rawHubHttp !== rawHubHttp.trim() || rawHubHttp.endsWith('/')) return make('fail', 'Hub HTTP URL must not have leading/trailing whitespace or a trailing slash.');
   if (!parsedHubUrl) return make('fail', 'Invalid Hub HTTP URL.');
   if (hasExtras(parsedHubUrl)) return make('fail', 'Hub HTTP URL must not contain credentials, query strings, or fragments.');
   if (parsedHubUrl.protocol !== 'https:' && !(parsedHubUrl.protocol === 'http:' && isLoopbackHost(parsedHubUrl.hostname))) {
     return make('fail', `Refusing plaintext http:// Hub URL for non-loopback host '${parsedHubUrl.hostname}' (use https://).`);
   }
+  if (rawHubWs !== rawHubWs.trim()) return make('fail', 'Hub WebSocket URL must not have leading/trailing whitespace.');
   const parsedWsUrl = tryUrl(rawHubWs);
   if (!parsedWsUrl) return make('fail', 'Invalid Hub WebSocket URL (COUNCIL_HUB_WS_URL / paired hubWsUrl).');
   if (hasExtras(parsedWsUrl)) return make('fail', 'Hub WebSocket URL must not contain credentials, query strings, or fragments.');
@@ -173,10 +175,13 @@ async function checkHubHealth(
     const statusLabel = typeof body.status === 'string' && body.status.trim() ? body.status.trim() : 'ok';
     const schemaVersion = typeof body.schemaVersion === 'string' && body.schemaVersion.trim() ? body.schemaVersion.trim() : typeof body.schemaVersion === 'number' ? String(body.schemaVersion) : 'unknown';
     const hubVersion = res.headers.get('x-council-it-version')?.trim() || (typeof body.hubVersion === 'string' && body.hubVersion.trim() ? body.hubVersion.trim() : null);
-    if (hubVersion && runnerVersion !== 'unknown' && normVer(hubVersion) !== normVer(runnerVersion)) {
+    if (!hubVersion || runnerVersion === 'unknown') {
+      return make('warn', `Hub reachable at ${parsedHubUrl.origin} (status=${statusLabel}, schema=${schemaVersion}), but version parity could not be verified (Hub=${hubVersion ?? 'unreported'}, runner=${runnerVersion}).`, 'Upgrade Hub so /health reports hubVersion / X-Council-It-Version.');
+    }
+    if (normVer(hubVersion) !== normVer(runnerVersion)) {
       return make('warn', `Hub reachable (status=${statusLabel}, schema=${schemaVersion}), version drift: Hub v${hubVersion} vs runner v${runnerVersion}.`, 'Update runner or Hub so versions match.');
     }
-    return make('pass', `Hub reachable at ${parsedHubUrl.origin} (status=${statusLabel}, schema=${schemaVersion}, version=${hubVersion ?? 'unreported'}).`);
+    return make('pass', `Hub reachable at ${parsedHubUrl.origin} (status=${statusLabel}, schema=${schemaVersion}, version=${hubVersion}).`);
   } catch (err) {
     return make('fail', `Hub unreachable at ${parsedHubUrl.origin} (${err instanceof Error ? err.message : 'network error'}).`);
   }
@@ -342,7 +347,7 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   }
 
   // 3. Hub WS validation + HTTP reachability & version drift + live runner WS auth probe
-  const hubCheck = await checkHubHealth(parsedHubUrl, sanitizedHubHttpUrl, runtime.hubWsUrl, runnerVersion, deps?.fetchImpl ?? fetch);
+  const hubCheck = await checkHubHealth(runtime.hubHttpUrl, parsedHubUrl, sanitizedHubHttpUrl, runtime.hubWsUrl, runnerVersion, deps?.fetchImpl ?? fetch);
   checks.push(hubCheck);
   const credsCheck = checks.find((c) => c.id === 'credentials')!;
   if (credsCheck.status !== 'fail' && hubCheck.status !== 'fail' && workspaceValid) {

@@ -88,8 +88,10 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_HUB_WS_URL: 'wss://other.example.com/ws/runner' } }).deps), 'credentials')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: '   ' } }).deps), 'credentials')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'http://localhost:8787', COUNCIL_HUB_WS_URL: 'wss://localhost:8787/ws/runner' } }).deps), 'hub_health')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai/', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/ws/runner' } }).deps), 'hub_health')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_WS_URL: 'ws://mcp.councilit.ai/ws/runner' } }).deps), 'hub_health')?.summary).toMatch(/plaintext http:\/\//i);
     expect(wsProbed).toBe(false);
+    expect(chk(await runRunnerDoctor([], makeDeps({ fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15' }), { status: 200 }) }).deps), 'hub_health')?.status).toBe('warn');
 
     expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_RUNNER_WORKSPACE: 'bad-slug' } }).deps), 'workspace_isolation')?.status).toBe('fail');
     let ollamaProbed = false;
