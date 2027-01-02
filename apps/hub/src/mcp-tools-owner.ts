@@ -231,6 +231,7 @@ export const MCP_OWNER_TOOLS = [
           },
         },
         attachment_id: { type: 'string', description: 'Target attachment ID for action="read" or action="remove".' },
+        page_range: { type: 'string', description: 'Optional PDF page range for action="read" (e.g. "1-3", "2,5-7", max 50 pages).' },
         offset: { type: 'number', minimum: 0, description: 'Character offset for paginated action="read" (default 0).' },
         limit: { type: 'number', minimum: 1, maximum: 64000, description: 'Max characters to return for action="read" (default 12000, max 64000).' },
         acknowledgment_hash: { type: 'string', description: 'Exact SHA-256 acknowledgmentHash returned by a prior SENSITIVE_DATA_DETECTED error.' },
