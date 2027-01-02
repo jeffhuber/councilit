@@ -1,56 +1,21 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react';
 import type { Council, CouncilDeltaSummary } from '@councilit/shared';
-import { redactSensitiveData } from '@councilit/shared/pii';
-import { Copy, Download, ExternalLink, FileText, Link2, Printer, Send } from 'lucide-react';
-import { BottomSheet } from './components/BottomSheet';
 import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSubTab } from './components/DecisionCanvas';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { LandingView, PENDING_DRAFT_STORAGE_KEY, PENDING_EVIDENCE_STORAGE_KEY, PENDING_INVITE_STORAGE_KEY, type InvitePreview } from './components/LandingView';
-import { MobileBottomBar } from './components/MobileBottomBar';
 import { NewCouncilComposer } from './components/NewCouncilComposer';
 import type { GoogleDocConflict } from './components/ShareExportModal';
 import { Sidebar } from './components/Sidebar';
+import { LAZY_VIEW_FALLBACK, LazyLoadBoundary, safeHttpsUrl, StudioNoticeBanner, StudioOverlays, StudioSteerDock } from './components/StudioOverlays';
 import { StudioTopbar, type StudioActiveView } from './components/StudioTopbar';
 import { useCouncilActions, type SteerPiiState } from './hooks/useCouncilActions';
 import { useStudioData } from './hooks/useStudioData';
 import { isCookieAuth, useStudioSession } from './hooks/useStudioSession';
 
-const AdminAccessModal = React.lazy(() => import('./components/AdminAccessModal').then((m) => ({ default: m.AdminAccessModal })));
 const BootstrapWizard = React.lazy(() => import('./components/BootstrapWizard').then((m) => ({ default: m.BootstrapWizard })));
-const CommandPalette = React.lazy(() => import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })));
 const DemoShowcaseView = React.lazy(() => import('./components/DemoShowcaseView').then((m) => ({ default: m.DemoShowcaseView })));
 const SettingsView = React.lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })));
-const ShareExportModal = React.lazy(() => import('./components/ShareExportModal').then((m) => ({ default: m.ShareExportModal })));
 const SharedBriefView = React.lazy(() => import('./components/SharedBriefView').then((m) => ({ default: m.SharedBriefView })));
-
-const LAZY_VIEW_FALLBACK = (
-  <div className="card" style={{ margin: 24, color: 'var(--muted)', textAlign: 'center' }}>
-    Loading...
-  </div>
-);
-const SHEET_ACTION_STYLE: React.CSSProperties = { minHeight: 44, justifyContent: 'flex-start' };
-
-function safeHttpsUrl(raw?: string | null): string | null {
-  if (!raw) return null;
-  try { const u = new URL(raw); return u.protocol === 'https:' ? u.toString() : null; } catch { return null; }
-}
-
-class LazyLoadBoundary extends React.Component<{ children: React.ReactNode; onDismiss?: () => void }, { failed: boolean }> {
-  state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-  render() {
-    if (!this.state.failed) return this.props.children;
-    return (
-      <div className="card" role="alert" style={{ margin: 24, padding: 16, textAlign: 'center', color: 'var(--muted)' }}>
-        <p style={{ margin: '0 0 10px' }}>Unable to load this view. Reload to fetch the latest version.</p>
-        <div style={{ display: 'flex', gap: 8, justifyContent: 'center' }}>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => window.location.reload()}>Reload</button>
-          {this.props.onDismiss && <button type="button" className="btn btn-sm" onClick={this.props.onDismiss}>Dismiss</button>}
-        </div>
-      </div>
-    );
-  }
-}
 
 type ActiveView = StudioActiveView;
 const viewFromPath = (p: string): ActiveView => (p === '/settings' ? 'settings' : p === '/analytics' ? 'analytics' : 'composer');
@@ -559,15 +524,7 @@ function StudioApp() {
           onAccept={handleAccept}
         />
 
-        {notice && (
-          <div
-            className="no-print"
-            style={{ padding: '7px 20px', background: 'var(--surface-subtle)', borderBottom: '1px solid var(--border)', fontSize: 12.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}
-          >
-            <span>{notice}</span>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setNotice(null)}>Dismiss</button>
-          </div>
-        )}
+        <StudioNoticeBanner notice={notice} onDismiss={() => setNotice(null)} />
 
         <div className="studio-workspace-body">
           <div className="studio-canvas-col">
@@ -668,46 +625,15 @@ function StudioApp() {
             </div>
 
             {activeView === 'council' && activeCouncil && activeCouncil.status !== 'accepted' && activeCouncil.status !== 'killed' && (
-              <div className="steer-dock no-print">
-                {steerPiiState && steerPiiState.councilId === activeCouncil.id && steerPiiState.message === steerText.trim() && (
-                  <div role="alert" style={{ maxWidth: 820, margin: '0 auto 8px', padding: '8px 12px', borderRadius: 8, background: 'var(--warn-bg)', border: '1px solid var(--warn)', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                    <span>
-                      <strong>Secret/PII Guard:</strong> {steerPiiState.matches.map((m) => `${m.label} (${m.preview})`).join(', ')}
-                    </span>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => {
-                          const clean = redactSensitiveData(steerPiiState.message).redacted;
-                          setSteerText(clean);
-                          setSteerPiiState(null);
-                          void submitSteer(clean);
-                        }}
-                      >
-                        Redact &amp; Steer
-                      </button>
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => void submitSteer(steerPiiState.message, true)}>
-                        Send Anyway
-                      </button>
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSteerPiiState(null)}>
-                        Dismiss
-                      </button>
-                    </div>
-                  </div>
-                )}
-                <form className="steer-form" onSubmit={(e) => void handleSteer(e)}>
-                  <input
-                    value={steerText}
-                    onChange={(e) => { setSteerText(e.target.value); setSteerPiiState(null); }}
-                    placeholder="Steer the council, add a constraint, or ask for a revision..."
-                  />
-                  <button type="submit" className="btn btn-primary btn-sm" disabled={!steerText.trim()}>
-                    <Send size={13} />
-                    Steer
-                  </button>
-                </form>
-              </div>
+              <StudioSteerDock
+                councilId={activeCouncil.id}
+                steerText={steerText}
+                steerPiiState={steerPiiState}
+                onSteerTextChange={setSteerText}
+                onDismissPii={() => setSteerPiiState(null)}
+                onSubmitSteer={submitSteer}
+                onHandleSteer={handleSteer}
+              />
             )}
           </div>
 
@@ -724,110 +650,38 @@ function StudioApp() {
         </div>
       </main>
 
-      {sidebarCollapsed && (
-        <MobileBottomBar
-          activeView={activeView}
-          hasActiveCouncil={Boolean(activeCouncil && activeView === 'council')}
-          canAccept={canAcceptActiveDraft}
-          hasInspector={Boolean(activeCouncil && activeView === 'council')}
-          onOpenThreads={() => { setMobileExportSheetOpen(false); setSidebarCollapsed(false); }}
-          onNewCouncil={() => {
-            setActiveView('composer');
-            setSelectedId(null);
-            setMobileExportSheetOpen(false);
-            if (window.innerWidth <= 820) setSidebarCollapsed(true);
-          }}
-          onOpenInspector={() => { setMobileExportSheetOpen(false); setInspectorOpen((v) => !v); }}
-          onOpenExport={() => setMobileExportSheetOpen(true)}
-          onAccept={() => { if (canAcceptActiveDraft) void handleAccept(); }}
-        />
-      )}
-
-      <BottomSheet
-        open={mobileExportSheetOpen && activeView === 'council' && Boolean(activeCouncil)}
-        title="Export & Share"
-        subtitle={activeCouncil?.title}
-        onClose={() => setMobileExportSheetOpen(false)}
-      >
-        {activeCouncil && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {[
-              { key: 'pdf-exec', icon: <FileText size={16} aria-hidden="true" />, label: 'Executive Brief (.pdf)', onClick: () => void handleDownloadExport('pdf', 'executive') },
-              { key: 'md-exec', icon: <FileText size={16} aria-hidden="true" />, label: 'Executive Brief (.md)', onClick: () => void handleDownloadExport('md', 'executive') },
-              { key: 'pdf-dos', icon: <Download size={16} aria-hidden="true" />, label: 'Full Dossier (.pdf)', onClick: () => void handleDownloadExport('pdf', 'dossier') },
-              { key: 'md-dos', icon: <Download size={16} aria-hidden="true" />, label: 'Full Dossier (.md)', onClick: () => void handleDownloadExport('md', 'dossier') },
-              { key: 'copy', icon: <Copy size={16} aria-hidden="true" />, label: 'Copy Brief Markdown', onClick: () => void handleCopyBrief() },
-              {
-                key: 'share',
-                icon: <Link2 size={16} aria-hidden="true" />,
-                label: 'Expiring Share Link & Decision Card',
-                disabled: activeCouncil.dataClass === 'confidential',
-                title: activeCouncil.dataClass === 'confidential' ? 'Share links are disabled for Confidential councils' : undefined,
-                onClick: () => { setMobileExportSheetOpen(false); setShareModal({ mode: 'share', councilId: activeCouncil.id }); },
-              },
-              {
-                key: 'gdoc',
-                icon: <FileText size={16} aria-hidden="true" />,
-                label: gdocBusy ? 'Exporting Google Doc...' : activeCouncil.googleDoc ? 'Update Google Doc' : 'Export to Google Docs',
-                disabled: gdocBusy,
-                onClick: () => void handleExportGoogleDoc(),
-              },
-              { key: 'print', icon: <Printer size={16} aria-hidden="true" />, label: 'Print Brief', onClick: () => { setMobileExportSheetOpen(false); setSubTab('canvas'); window.setTimeout(() => window.print(), 60); } },
-            ].map((item) => (
-              <button key={item.key} type="button" className="btn" style={SHEET_ACTION_STYLE} disabled={item.disabled} title={item.title} onClick={item.onClick}>
-                {item.icon} {item.label}
-              </button>
-            ))}
-            {safeHttpsUrl(activeCouncil.googleDoc?.url) && (
-              <a
-                href={safeHttpsUrl(activeCouncil.googleDoc?.url)!}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn"
-                style={{ ...SHEET_ACTION_STYLE, textDecoration: 'none' }}
-                onClick={() => setMobileExportSheetOpen(false)}
-              >
-                <ExternalLink size={16} aria-hidden="true" /> Open Linked Google Doc
-              </a>
-            )}
-          </div>
-        )}
-      </BottomSheet>
-
-      {cmdkOpen && (
-        <LazyLoadBoundary onDismiss={() => setCmdkOpen(false)}>
-          <Suspense fallback={null}>
-            <CommandPalette
-              open
-              onClose={() => setCmdkOpen(false)}
-              councils={councils}
-              projects={projects}
-              theme={theme}
-              onSelectCouncil={(id) => { setSelectedId(id); setSelectedDraftIdx(null); setActiveView('council'); setSubTab('canvas'); }}
-              onSelectProject={setActiveProjectId}
-              onNewCouncil={() => setActiveView('composer')}
-              onOpenAnalytics={() => setActiveView('analytics')}
-              onOpenSettings={() => setActiveView('settings')}
-              onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-            />
-          </Suspense>
-        </LazyLoadBoundary>
-      )}
-      {accessOpen && user.isAdmin && (
-        <LazyLoadBoundary onDismiss={() => setAccessOpen(false)}>
-          <Suspense fallback={null}>
-            <AdminAccessModal open onClose={() => setAccessOpen(false)} authHeaders={authHeaders} currentUserEmail={user.email} />
-          </Suspense>
-        </LazyLoadBoundary>
-      )}
-      {activeCouncil && shareModal && shareModal.councilId === activeCouncil.id && (
-        <LazyLoadBoundary onDismiss={() => setShareModal(null)}>
-          <Suspense fallback={null}>
-            <ShareExportModal open mode={shareModal.mode} council={activeCouncil} authHeaders={authHeaders}
-              conflict={shareModal.conflict} onCreateNewDocCopy={() => handleExportGoogleDoc('create_new', shareModal.councilId)} onClose={() => setShareModal(null)} />
-          </Suspense>
-        </LazyLoadBoundary>
-      )}
+      <StudioOverlays
+        activeView={activeView}
+        activeCouncil={activeCouncil}
+        councils={councils}
+        projects={projects}
+        theme={theme}
+        sidebarCollapsed={sidebarCollapsed}
+        canAcceptActiveDraft={canAcceptActiveDraft}
+        mobileExportSheetOpen={mobileExportSheetOpen}
+        gdocBusy={gdocBusy}
+        cmdkOpen={cmdkOpen}
+        accessOpen={accessOpen}
+        user={user}
+        authHeaders={authHeaders}
+        shareModal={shareModal}
+        onSetSidebarCollapsed={setSidebarCollapsed}
+        onSetActiveView={setActiveView}
+        onSelectCouncil={(id) => { setSelectedId(id); setSelectedDraftIdx(null); setActiveView('council'); setSubTab('canvas'); }}
+        onClearSelectedCouncil={() => setSelectedId(null)}
+        onSelectProject={setActiveProjectId}
+        onToggleInspector={() => setInspectorOpen((v) => !v)}
+        onSetMobileExportSheetOpen={setMobileExportSheetOpen}
+        onAccept={handleAccept}
+        onDownloadExport={handleDownloadExport}
+        onCopyBrief={handleCopyBrief}
+        onShareModalChange={setShareModal}
+        onExportGoogleDoc={handleExportGoogleDoc}
+        onPrintBrief={() => { setSubTab('canvas'); window.setTimeout(() => window.print(), 60); }}
+        onCloseCmdk={() => setCmdkOpen(false)}
+        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+        onCloseAccess={() => setAccessOpen(false)}
+      />
     </div>
   );
 }
