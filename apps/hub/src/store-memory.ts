@@ -155,7 +155,7 @@ export class MemoryCouncilStore implements CouncilStore {
   upsertUserQuota(record: UserQuotaRecord): Promise<void> { return this.extras.upsertUserQuota(record); }
   reserveUserCouncilQuota(input: { email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number }): Promise<QuotaReserveOutcome> { return this.extras.reserveUserCouncilQuota(input); }
   refundUserCouncilQuota(email: string): Promise<void> { return this.extras.refundUserCouncilQuota(email); }
-  claimHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> { return this.extras.claimHostedSpendReservation(input); }
+  claimHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number; workspaceDailyCapUsd?: number }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'workspace_daily_cap' | 'credit_cap'; limitUsd: number }> { return this.extras.claimHostedSpendReservation(input); }
   settleHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number }): Promise<void> { return this.extras.settleHostedSpendReservation(input); }
   recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void> { return this.extras.recordHostedSpend(input); }
   getGlobalHostedSpendLast24h(): Promise<number> { return this.extras.getGlobalHostedSpendLast24h(); }

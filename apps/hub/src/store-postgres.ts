@@ -211,7 +211,7 @@ export class PostgresCouncilStore implements CouncilStore {
   upsertUserQuota(r: UserQuotaRecord): Promise<void> { return this.quotas.upsertUserQuota(r); }
   reserveUserCouncilQuota(input: { email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number }): Promise<QuotaReserveOutcome> { return this.quotas.reserveUserCouncilQuota(input); }
   refundUserCouncilQuota(email: string): Promise<void> { return this.quotas.refundUserCouncilQuota(email); }
-  claimHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> { return this.quotas.claimHostedSpendReservation(input); }
+  claimHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number; workspaceDailyCapUsd?: number }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'workspace_daily_cap' | 'credit_cap'; limitUsd: number }> { return this.quotas.claimHostedSpendReservation(input); }
   settleHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number }): Promise<void> { return this.quotas.settleHostedSpendReservation(input); }
   recordHostedSpend(input: { workspaceId: WorkspaceId; councilId: string; costUsd: number }): Promise<void> { return this.quotas.recordHostedSpend(input); }
   getGlobalHostedSpendLast24h(): Promise<number> { return this.quotas.getGlobalHostedSpendLast24h(); }

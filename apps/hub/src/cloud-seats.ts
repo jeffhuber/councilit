@@ -71,11 +71,28 @@ export interface CloudProviderConfig {
   geminiModel?: string;
   xaiModel?: string;
   dailySpendCapUsd?: number;
+  workspaceDailySpendCapUsd?: number;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }
 
 export const DEFAULT_HUB_DAILY_SPEND_CAP_USD = 50.0;
+export const DEFAULT_WORKSPACE_DAILY_SPEND_CAP_USD = 10.0;
+
+export function resolveWorkspaceDailySpendCapUsd(
+  configuredCap: number | undefined,
+  envValue: string | undefined,
+  dailySpendCapUsd: number,
+): number {
+  const rawWsCap =
+    configuredCap !== undefined
+      ? configuredCap
+      : envValue?.trim()
+        ? Number(envValue.trim())
+        : DEFAULT_WORKSPACE_DAILY_SPEND_CAP_USD;
+  const parsed = Number.isFinite(rawWsCap) && rawWsCap > 0 ? rawWsCap : DEFAULT_WORKSPACE_DAILY_SPEND_CAP_USD;
+  return dailySpendCapUsd > 0 ? Math.min(parsed, dailySpendCapUsd) : 0;
+}
 
 const DEFAULT_LLM_TIMEOUT_MS = 60_000;
 const HOSTED_MAX_CRITIQUE_ROUNDS = 2; // Round-3 Cliff convergence guard
@@ -186,6 +203,7 @@ export class HostedCloudSeatRunner {
   private readonly hasExplicitOpenaiModel: boolean;
   private readonly hasExplicitGeminiModel: boolean;
   private readonly dailySpendCapUsd: number;
+  private readonly workspaceDailySpendCapUsd: number;
   private readonly activeSpendReservations = new Map<string, string>();
   private readonly runWithLock: <T>(councilId: string, fn: () => Promise<T>) => Promise<T>;
   private readonly onAutoUnsealed?: (council: Council) => Promise<void>;
@@ -217,6 +235,11 @@ export class HostedCloudSeatRunner {
     this.xaiModel = config.xaiModel ?? process.env.HOSTED_XAI_MODEL ?? HOSTED_DEFAULT_XAI_MODEL;
     const rawDailyCap = config.dailySpendCapUsd ?? (process.env.HOSTED_DAILY_SPEND_CAP_USD?.trim() ? Number(process.env.HOSTED_DAILY_SPEND_CAP_USD) : DEFAULT_HUB_DAILY_SPEND_CAP_USD);
     this.dailySpendCapUsd = Number.isFinite(rawDailyCap) && rawDailyCap >= 0 ? rawDailyCap : 0;
+    this.workspaceDailySpendCapUsd = resolveWorkspaceDailySpendCapUsd(
+      config.workspaceDailySpendCapUsd,
+      process.env.HOSTED_WORKSPACE_DAILY_SPEND_CAP_USD,
+      this.dailySpendCapUsd,
+    );
     this.runWithLock = sharedCouncilLock ?? ((id, fn) => this.withFallbackLock(id, fn));
     this.onAutoUnsealed = onAutoUnsealed;
     this.onCritiqueOpened = onCritiqueOpened;
@@ -233,6 +256,10 @@ export class HostedCloudSeatRunner {
 
   getDailySpendCapUsd(): number {
     return this.dailySpendCapUsd;
+  }
+
+  getWorkspaceDailySpendCapUsd(): number {
+    return this.workspaceDailySpendCapUsd;
   }
 
   getDefaultModels(): { anthropic: string; openai: string; google: string } {
@@ -456,6 +483,7 @@ export class HostedCloudSeatRunner {
       {
         store: this.store,
         dailySpendCapUsd: this.dailySpendCapUsd,
+        workspaceDailySpendCapUsd: this.workspaceDailySpendCapUsd,
         activeSpendReservations: this.activeSpendReservations,
         mutateCas: (id, eventType, actorSeatId, mutate) => this.mutateCas(id, eventType, actorSeatId, mutate),
       },

@@ -188,6 +188,7 @@ export async function executeHostedProviderCall(
 export interface HostedClaimCallDeps {
   store: Pick<CouncilStore, 'getCouncil' | 'claimHostedSpendReservation' | 'settleHostedSpendReservation'>;
   dailySpendCapUsd: number;
+  workspaceDailySpendCapUsd?: number;
   activeSpendReservations: Map<string, string>;
   mutateCas: HostedMutateCasFn;
 }
@@ -217,6 +218,7 @@ export async function claimHostedSeatCall(
     councilId,
     reserveUsd: reserveCostUsd,
     dailyCapUsd: deps.dailySpendCapUsd,
+    ...(deps.workspaceDailySpendCapUsd !== undefined ? { workspaceDailyCapUsd: deps.workspaceDailySpendCapUsd } : {}),
   });
   if (!reserved.ok) {
     return {
@@ -225,7 +227,9 @@ export async function claimHostedSeatCall(
       error:
         reserved.code === 'daily_cap'
           ? `Global Hub daily hosted spend cap ($${reserved.limitUsd.toFixed(2)}) reached.`
-          : `Workspace introductory credit cap ($${reserved.limitUsd.toFixed(2)}) reached.`,
+          : reserved.code === 'workspace_daily_cap'
+            ? `Workspace 24-hour hosted spend limit ($${reserved.limitUsd.toFixed(2)}) reached (isolated to this workspace; wait for the 24-hour window to roll over or use local runner seats).`
+            : `Workspace introductory credit cap ($${reserved.limitUsd.toFixed(2)}) reached.`,
     };
   }
   deps.activeSpendReservations.set(mapKey, reservationId);
