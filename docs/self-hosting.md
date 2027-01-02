@@ -122,3 +122,24 @@ Use `COUNCIL_MASTER_SECRET_PREVIOUS` for planned key rotation without logging us
 1. **Deploy with dual keys:** Copy your current `COUNCIL_MASTER_SECRET` into `COUNCIL_MASTER_SECRET_PREVIOUS`, set `COUNCIL_MASTER_SECRET` to a new high-entropy secret (`openssl rand -hex 32`), and redeploy the Hub. (For multi-replica rolling deployments, first roll out the new secret in `COUNCIL_MASTER_SECRET_PREVIOUS` across all replicas before promoting it to `COUNCIL_MASTER_SECRET` so older replicas can verify newly signed sessions during rollover.) New sessions, HKDF keys, and encrypted writes use the new `COUNCIL_MASTER_SECRET`, while existing sessions, old derived owner/runner keys, and stored Google Docs refresh tokens continue verifying/decrypting via `COUNCIL_MASTER_SECRET_PREVIOUS` (first-run bootstrap rejects `COUNCIL_MASTER_SECRET_PREVIOUS`).
 2. **Roll over active clients & stored tokens:** Let active browser sessions expire or re-authenticate (up to 7 days), update any automation or unpaired runner using HKDF-derived keys (paired `ci_runner_*` tokens do not depend on `COUNCIL_MASTER_SECRET`), and re-authorize any OAuth-backed Google Docs workspace by visiting `/auth/google/docs/start?workspace=<workspace>` (overwrites the encrypted refresh token in place without disconnecting; alternatively click **Disconnect** then **Connect Google Docs** in **Settings**).
 3. **Retire the old secret:** Remove `COUNCIL_MASTER_SECRET_PREVIOUS` and redeploy. Any remaining sessions, old HKDF-derived keys, or unrotated Google Docs tokens encrypted under the old secret are immediately rejected.
+
+## Backing Up & Restoring Postgres (Hobby / Self-Hosted)
+
+Railway native volume backups and schedules require a Railway **Pro** workspace. On Railway **Hobby** or self-hosted Postgres deployments, take periodic logical backups with `pg_dump` (custom compressed format preserves binary `council_files` attachments and schema migrations losslessly):
+
+```bash
+# 1. Create a timestamped compressed logical backup outside your git repo with 0700/0600 permissions.
+# Supply credentials via libpq env vars (PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD) or a 0600 ~/.pgpass
+# so database passwords never appear in process arguments.
+(umask 077 && mkdir -p "$HOME/councilit-backups" && chmod 700 "$HOME/councilit-backups" && \
+  pg_dump -Fc --no-owner --no-privileges \
+    -f "$HOME/councilit-backups/councilit-$(date -u +%Y%m%dT%H%M%SZ).dump")
+
+# 2. Restore into a fresh, empty target Postgres database (set target PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD;
+# never point at a live production DB)
+pg_restore --no-owner --no-privileges --single-transaction --exit-on-error \
+  --dbname="${PGDATABASE:?Set PGDATABASE (and PGHOST/PGPORT/PGUSER/PGPASSWORD) to a fresh empty Postgres database}" \
+  "$HOME/councilit-backups/councilit-YYYYMMDDTHHMMSSZ.dump"
+```
+
+`PostgresCouncilStore.init()` is idempotent on restored databases (`schema_migrations` tracks applied versions through `017_m13_global_leaderboard_opt_in`). Keep `COUNCIL_MASTER_SECRET` (and `COUNCIL_MASTER_SECRET_PREVIOUS` if a key rotation was in progress when the dump was taken) backed up **separately** in your password or secrets manager — never stored next to the `.dump` files — so encrypted `workspace_google_docs_auth` tokens remain decryptable after restore.
