@@ -191,8 +191,8 @@ export function getAssuranceSummary(council: Council): AssuranceSummary {
     if (!hasCurrentDraft) return false;
     if (council.findings.some((f) => f.status === 'open' && (f.severity === 'P0' || f.severity === 'P1'))) return false;
     const revCritAsgns = council.assignments.filter((a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision);
-    const critDraftHash = revCritAsgns.at(-1)?.draftHash ?? null;
-    if (!critDraftHash) return false;
+    const critDraftHashes = Array.from(new Set(revCritAsgns.map((a) => a.draftHash).filter((dh): dh is string => Boolean(dh))));
+    if (critDraftHashes.length === 0) return false;
     const nonChairSeats = council.seats.filter((s) => isParticipantSeat(council, s));
     if (nonChairSeats.length === 0) return false;
     const critContribs = council.contributions.filter(
@@ -201,12 +201,17 @@ export function getAssuranceSummary(council: Council): AssuranceSummary {
         !c.stale &&
         !c.sealed &&
         c.provenance !== 'relayed_by_orchestrator' &&
-        c.briefRevision === council.briefRevision &&
-        c.draftHash === critDraftHash,
+        c.briefRevision === council.briefRevision,
     );
-    return nonChairSeats.every((s) => critContribs.some((c) => c.seatId === s.seatId));
+    const unresolvedCritique = revCritAsgns.some(
+      (asgn, idx) =>
+        asgn.status !== 'completed' &&
+        !revCritAsgns.some((later, laterIdx) => laterIdx > idx && later.seatId === asgn.seatId && later.status === 'completed'),
+    );
+    return !unresolvedCritique && critDraftHashes.some((dh) => nonChairSeats.every((s) => critContribs.some((c) => c.draftHash === dh && c.seatId === s.seatId)));
   })();
-  const protocolReadyForVerified = hasCurrentDraft && thoroughCritiqueComplete;
+  const protocolReadyForVerified =
+    hasCurrentDraft && thoroughCritiqueComplete && getIncompleteEvidenceReconsiderationReason(council, latestDraft) === null;
 
   const assuranceLevel: AssuranceLevel =
     protocolReadyForVerified && verifiedVendorCount >= 2
@@ -921,6 +926,13 @@ export function submitContribution(
           : undefined
     : undefined;
 
+  const seatDraftCritiques =
+    !isRelayed && (input.kind === 'critique' || input.kind === 'sign_off') && latestDraft
+      ? council.assignments.filter(
+          (a) => a.seatId === input.seatId && a.phase === 'critiquing' && a.briefRevision === council.briefRevision && a.draftHash === latestDraft.draftHash,
+        )
+      : [];
+
   // Check staleness (brief_revision mismatch, phase mismatch, draft mismatch, unknown/non-active assignment, or outdated draft hash)
   let staleReason: string | undefined;
   if (input.expectedBriefRevision !== council.briefRevision) {
@@ -960,6 +972,8 @@ export function submitContribution(
     assignment.draftHash !== latestDraft.draftHash
   ) {
     staleReason = `Stale assignment ${assignment.id}: bound to draft ${assignment.draftHash}, current is ${latestDraft.draftHash}.`;
+  } else if (seatDraftCritiques.length > 1 && !input.assignmentId) {
+    staleReason = `Missing assignmentId: multiple critique assignments exist for seat '${input.seatId}' on draft ${latestDraft!.draftHash}; supply the active assignmentId.`;
   } else if (
     assignment &&
     assignment.status !== 'active' &&
@@ -968,8 +982,9 @@ export function submitContribution(
       assignment.status === 'revoked' ||
       assignment.status === 'timed_out' ||
       (assignment.status === 'completed' &&
-        Number.isFinite(Date.parse(assignment.leaseExpiresAt)) &&
-        Date.parse(assignment.leaseExpiresAt) <= (now ?? new Date()).getTime()))
+        ((seatDraftCritiques.length > 1 && assignment.id !== seatDraftCritiques.at(-1)?.id) ||
+          (Number.isFinite(Date.parse(assignment.leaseExpiresAt)) &&
+            Date.parse(assignment.leaseExpiresAt) <= (now ?? new Date()).getTime()))))
   ) {
     staleReason = `Assignment ${assignment.id} is no longer active (${assignment.status}).`;
   } else if (closedTurnAssignment) {
@@ -1249,6 +1264,7 @@ export function submitContribution(
       latestDraft &&
       latestDraft.briefRevision === council.briefRevision &&
       previousStatus !== 'critiquing' &&
+      previousStatus !== 'synthesizing' &&
       previousStatus !== 'round1_blind'
     ) {
       reevaluateGateAfterFollowUp(previousStatus);
@@ -1258,6 +1274,7 @@ export function submitContribution(
     latestDraft &&
     latestDraft.briefRevision === council.briefRevision &&
     council.status !== 'critiquing' &&
+    council.status !== 'synthesizing' &&
     council.status !== 'round1_blind'
   ) {
     reevaluateGateAfterFollowUp(council.status);
@@ -1849,6 +1866,163 @@ export function steerCouncil(
 
   council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
   return { briefRevision: council.briefRevision, revokedAssignments };
+}
+
+export interface TriggerEvidenceReconsiderationInput {
+  actorId: string;
+  actorName?: string;
+  attachmentIds: string[];
+  note?: string;
+  seatIds?: string[];
+}
+
+export interface TriggerEvidenceReconsiderationResult {
+  briefRevision: number;
+  reawakenedSeats: string[];
+  status: Council['status'];
+}
+
+const HOSTED_MAX_CRITIQUE_ROUNDS = 2;
+
+function parseUniqueNonEmptyIds(raw: string[], field: string): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw new ProtocolError('INVALID_INPUT', `${field} must be a non-empty array.`);
+  const unique = Array.from(new Set(raw.map((id) => (typeof id === 'string' ? id.trim() : '')).filter(Boolean)));
+  if (unique.length !== raw.length) throw new ProtocolError('INVALID_INPUT', `${field} must contain unique non-empty strings.`);
+  return unique;
+}
+
+export function triggerEvidenceReconsideration(
+  council: Council,
+  input: TriggerEvidenceReconsiderationInput,
+  now?: Date,
+): TriggerEvidenceReconsiderationResult {
+  if (council.status === 'accepted' || council.status === 'killed' || council.status === 'briefed') {
+    throw new ProtocolError('INVALID_STATE', `Cannot trigger evidence reconsideration when council ${council.id} is '${council.status}'.`);
+  }
+  if (council.paused) throw new ProtocolError('COUNCIL_PAUSED', `Council ${council.id} is paused by owner.`);
+  const actorId = typeof input.actorId === 'string' ? input.actorId.trim() : '';
+  if (!actorId) throw new ProtocolError('INVALID_INPUT', 'actorId must be a non-empty string.');
+
+  const uniqueAttIds = parseUniqueNonEmptyIds(input.attachmentIds, 'attachmentIds');
+  const attById = new Map((council.attachments ?? []).map((a) => [a.id, a]));
+  const attachments = uniqueAttIds.map((id) => {
+    const att = attById.get(id);
+    if (!att) throw new ProtocolError('UNKNOWN_ATTACHMENT', `Attachment '${id}' not found on council ${council.id}.`);
+    return att;
+  });
+
+  retireExpiredAssignments(council, now);
+  const hasPriorSynthesis = council.assignments.some((a) => a.phase === 'synthesizing' && a.briefRevision === council.briefRevision);
+  const isStillBlindRound =
+    council.status === 'round1_blind' ||
+    (council.status === 'degraded' && council.drafts.length === 0 && council.round === 1 && !hasPriorSynthesis) ||
+    council.contributions.some((c) => c.sealed && !c.stale);
+  if (isStillBlindRound) {
+    throw new ProtocolError('INVALID_STATE', 'Mid-council evidence reconsideration requires Round 1 to be unsealed; use council_steer to update the brief during Blind Round 1.');
+  }
+
+  const latestDraft = council.drafts[council.drafts.length - 1] ?? null;
+  const hasCurrentDraft = Boolean(latestDraft && latestDraft.briefRevision === council.briefRevision);
+  const participants = council.seats.filter((s) => isParticipantSeat(council, s));
+  const participantById = new Map(participants.map((s) => [s.seatId, s]));
+  const canReadAny = (seatId: string) => attachments.some((a) => !a.restrictedSeats || a.restrictedSeats.includes(seatId));
+  const canCritiqueInCurrentRound = (seat: Council['seats'][number]) =>
+    !hasCurrentDraft || seat.wakeMode !== 'byok_api' || council.round <= HOSTED_MAX_CRITIQUE_ROUNDS;
+
+  const targetedParticipants = input.seatIds !== undefined
+    ? parseUniqueNonEmptyIds(input.seatIds, 'seatIds').map((sid) => {
+        const seat = participantById.get(sid);
+        if (!seat) throw new ProtocolError('INVALID_SEAT', `Seat '${sid}' is not a non-Chair participant on council ${council.id}.`);
+        if (!canReadAny(sid)) throw new ProtocolError('SEAT_CANNOT_READ_ATTACHMENT', `Seat '${sid}' is not authorized to read any of the specified attachments.`);
+        if (!canCritiqueInCurrentRound(seat)) {
+          throw new ProtocolError('MAX_ROUNDS_REACHED', `Hosted seat '${sid}' cannot critique beyond round ${HOSTED_MAX_CRITIQUE_ROUNDS} (current: ${council.round}).`);
+        }
+        return seat;
+      })
+    : participants.filter((s) => canReadAny(s.seatId) && canCritiqueInCurrentRound(s));
+
+  const reopenCritique = hasCurrentDraft && targetedParticipants.length > 0;
+  const targetSeats = reopenCritique ? targetedParticipants.map((s) => s.seatId) : [council.chairSeatId];
+  if (attachments.some((a) => a.restrictedSeats && !targetSeats.some((sid) => a.restrictedSeats!.includes(sid)))) {
+    throw new ProtocolError('UNCOVERED_RESTRICTED_ATTACHMENT', 'No targeted seat is authorized to read one or more specified restricted attachments.');
+  }
+
+  const ts = nowIso(now);
+  const nowMs = (now ?? new Date()).getTime();
+  const note = typeof input.note === 'string' ? input.note.trim() : '';
+  const publicAtts = attachments.filter((a) => !a.restrictedSeats);
+  const restrictedCount = attachments.length - publicAtts.length;
+  // Never promote untrusted attachment filenames into authoritative_owner_steering; use opaque attachment IDs only.
+  const formatAttList = (items: string[], restrictedLabel: string) =>
+    [...items, ...(restrictedCount > 0 ? [`${restrictedCount} ${restrictedLabel}`] : [])].join(', ');
+  const safeIdSummary = formatAttList(publicAtts.map((a) => a.id.replace(/[^a-zA-Z0-9_.-]/g, '')), 'restricted attachment(s) scoped to authorized seats');
+  const traceSummary = formatAttList(publicAtts.map((a) => `${a.filename} (${a.id})`), 'restricted attachment(s)');
+  const body = note
+    ? `New untrusted evidence attached (${safeIdSummary}; inspect via untrustedAttachments): ${note}`
+    : `New untrusted evidence attached for reconsideration (${safeIdSummary}; inspect via untrustedAttachments).`;
+
+  const reawakenedSeats: string[] = [];
+  const reconCursor = council.nextCursor++;
+  const nextEvidenceRevision = (council.evidenceRevision ?? (council.attachments.length > 0 ? 1 : 0)) + 1;
+  council.evidenceRevision = nextEvidenceRevision;
+  council.signOffs = {};
+  if (latestDraft?.gateOutcomeHint === 'needs_evidence') delete latestDraft.gateOutcomeHint;
+  const targetSet = new Set(targetedParticipants.map((s) => s.seatId));
+  for (const a of council.assignments) {
+    if (a.status !== 'active') continue;
+    if ((a.seatId === council.chairSeatId && (a.phase === 'revising' || a.phase === 'synthesizing')) ||
+        (a.phase === 'critiquing' && (!reopenCritique || targetSet.has(a.seatId)))) {
+      a.status = 'revoked';
+    }
+  }
+  const assignmentIndexStart = council.assignments.length;
+  const pushAsgn = (seatId: string, phase: 'critiquing' | 'synthesizing', leaseMs: number, draftHash: string | null) => {
+    council.assignments.push({
+      id: nextId('asgn'), councilId: council.id, seatId, round: council.round, phase,
+      briefRevision: council.briefRevision, draftHash, attemptId: nextId('att'), status: 'active',
+      leaseExpiresAt: new Date(nowMs + leaseMs).toISOString(), createdAt: ts, cursor: council.nextCursor++,
+    });
+    if (council.seatMetrics[seatId]) council.seatMetrics[seatId].timedOut = false;
+    reawakenedSeats.push(seatId);
+  };
+  if (reopenCritique) {
+    const hasHostedCritique =
+      targetedParticipants.some((s) => s.wakeMode === 'byok_api') ||
+      council.assignments.some((a) => a.phase === 'critiquing' && a.status === 'active' && council.seats.some((s) => s.seatId === a.seatId && s.wakeMode === 'byok_api'));
+    const roundCap = hasHostedCritique ? Math.min(council.maxRounds, HOSTED_MAX_CRITIQUE_ROUNDS) : council.maxRounds;
+    if (council.round < roundCap) council.round += 1;
+    council.status = 'critiquing';
+    for (const seat of targetedParticipants) {
+      pushAsgn(seat.seatId, 'critiquing', seatLeaseMs(council.deliberationDepth, seat.leaseSeconds), latestDraft!.draftHash);
+    }
+  } else {
+    council.status = 'synthesizing';
+    pushAsgn(council.chairSeatId, 'synthesizing', chairLeaseMs(council), latestDraft?.draftHash ?? null);
+  }
+  if (!council.evidenceReconsiderations) council.evidenceReconsiderations = [];
+  council.evidenceReconsiderations.push({
+    id: nextId('rec'), briefRevision: council.briefRevision, evidenceRevision: nextEvidenceRevision, draftVersion: hasCurrentDraft ? latestDraft!.version : 0,
+    mode: reopenCritique ? 'critiquing' : 'synthesizing', targetSeatIds: [...reawakenedSeats], attachmentIds: [...uniqueAttIds], assignmentIndexStart,
+  });
+  council.statusCursor = council.nextCursor++;
+
+  council.contributions.push({
+    id: nextId('ctr'), councilId: council.id, assignmentId: 'evidence_reconsideration', seatId: actorId,
+    ...(input.actorName?.trim() ? { actorName: input.actorName.trim() } : {}),
+    vendor: 'owner', modelId: 'human', round: council.round, briefRevision: council.briefRevision,
+    draftHash: hasCurrentDraft ? latestDraft!.draftHash : null,
+    kind: 'owner_steer',
+    summary: `Evidence reconsideration (${reawakenedSeats.join(', ')}): ${safeIdSummary}`,
+    body, contentHash: shortHash(`evidence_reconsideration:${council.briefRevision}:${uniqueAttIds.join(',')}:${note}`),
+    sealed: false, stale: false, findings: [], createdAt: ts, cursor: reconCursor,
+  });
+  council.handoffTrace.push({
+    id: nextId('tr'), councilId: council.id, seatId: actorId, round: council.round, stage: 'posted',
+    detail: `Evidence reconsideration opened (${council.status}) for [${reawakenedSeats.join(', ')}] on ${traceSummary}.`,
+    createdAt: ts,
+  });
+  council.updatedAt = monotonicUpdatedAt(council.updatedAt, now);
+  return { briefRevision: council.briefRevision, reawakenedSeats, status: council.status };
 }
 
 export interface RecoverChairOptions {
@@ -2444,7 +2618,10 @@ export function evaluateGate(council: Council): {
       const critiqueAssignments = council.assignments.filter(
         (a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision,
       );
-      const hasCompletedCritique = critiqueAssignments.some((a) => a.status === 'completed');
+      const completedDraftHashes = new Set(critiqueAssignments.filter((a) => a.status === 'completed' && a.draftHash).map((a) => a.draftHash!));
+      const allCriticsCompleted = Array.from(completedDraftHashes).some((dh) =>
+        critics.every((c) => critiqueAssignments.some((a) => a.draftHash === dh && a.seatId === c.seatId && a.status === 'completed')),
+      );
       const unresolvedFailedOrRevoked = critiqueAssignments.some((asgn, idx) => {
         if (asgn.status !== 'timed_out' && asgn.status !== 'revoked') return false;
         return !critiqueAssignments.some(
@@ -2454,15 +2631,74 @@ export function evaluateGate(council: Council): {
             later.status === 'completed',
         );
       });
-      if (!hasCompletedCritique || unresolvedFailedOrRevoked) {
+      if (!allCriticsCompleted || unresolvedFailedOrRevoked) {
         reasons.push('Thorough Round-2 peer critique is incomplete for the current brief revision.');
         return { outcome: 'degraded', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
       }
     }
   }
 
+  const reconBlocked = getIncompleteEvidenceReconsiderationReason(council, latestDraft ?? null);
+  if (reconBlocked) {
+    reasons.push(reconBlocked);
+    return { outcome: 'degraded', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
+  }
+
   reasons.push(`Zero open P0/P1 findings across >= 2 distinct ${allOllama ? 'local Ollama model families' : 'model vendors'}.`);
   return { outcome: 'ready_to_accept', openP0, openP1, distinctVendors: participatingVendors.size, reasons };
+}
+
+function hasSeatEvidenceDelivered(council: Council, seatId: string, attachmentIds: string[], minManifestRevision: number): boolean {
+  const delivery = council.seatEvidenceDelivery?.[seatId];
+  if (!delivery || delivery.manifestRevision < minManifestRevision) return false;
+  const attById = new Map((council.attachments ?? []).map((a) => [a.id, a]));
+  const direct = new Set([...delivery.deliveredDirectly, ...delivery.deliveredViaContactSheet]);
+  const asText = new Set(delivery.deliveredAsExtractedText ?? []);
+  const omitted = new Set(delivery.omitted);
+  return attachmentIds.every((id) => {
+    if (omitted.has(id)) return false;
+    const att = attById.get(id);
+    if (!att || att.evidenceStatus === 'failed') return false;
+    const isTruncated = att.evidenceStatus === 'truncated' || /truncated at \d+ (?:chars|pages)\]$/.test(att.extractedMarkdown ?? '');
+    if (direct.has(id)) return !(isTruncated && att.mimeType !== 'application/pdf' && !att.mimeType.startsWith('image/'));
+    return asText.has(id) && !isTruncated;
+  });
+}
+
+function getIncompleteEvidenceReconsiderationReason(council: Council, latestDraft: DraftVersion | null): string | null {
+  const recons = (council.evidenceReconsiderations ?? []).filter((r) => r.briefRevision === council.briefRevision);
+  if (recons.length === 0) return null;
+  const attById = new Map((council.attachments ?? []).map((a) => [a.id, a]));
+  const canRead = (seatId: string, attId: string) => {
+    const att = attById.get(attId);
+    return Boolean(att && (!att.restrictedSeats || att.restrictedSeats.includes(seatId)));
+  };
+  const incompleteSeats = new Set<string>();
+  let needsChairDraft = false;
+  for (const recon of recons) {
+    if (recon.mode === 'critiquing') {
+      for (const seatId of recon.targetSeatIds) {
+        const readableIds = recon.attachmentIds.filter((id) => canRead(seatId, id));
+        const done = council.assignments.some(
+          (a, idx) => idx >= recon.assignmentIndexStart && a.phase === 'critiquing' && a.briefRevision === council.briefRevision && a.seatId === seatId && a.status === 'completed',
+        );
+        if (!done || readableIds.length === 0 || !hasSeatEvidenceDelivered(council, seatId, readableIds, recon.evidenceRevision)) {
+          incompleteSeats.add(seatId);
+        }
+      }
+    } else {
+      const chairDrafted = council.drafts.some(
+        (d) =>
+          d.briefRevision === council.briefRevision &&
+          d.version > recon.draftVersion &&
+          recon.attachmentIds.every((id) => canRead(d.chairSeatId, id)) &&
+          hasSeatEvidenceDelivered(council, d.chairSeatId, recon.attachmentIds, recon.evidenceRevision),
+      );
+      if (!chairDrafted || !latestDraft || latestDraft.briefRevision !== council.briefRevision) needsChairDraft = true;
+    }
+  }
+  if (incompleteSeats.size > 0) return `Evidence reconsideration is incomplete for seat(s): ${Array.from(incompleteSeats).join(', ')}.`;
+  return needsChairDraft ? 'Evidence reconsideration requires updated Chair synthesis before acceptance.' : null;
 }
 
 export function acceptDraft(

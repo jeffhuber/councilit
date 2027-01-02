@@ -1061,6 +1061,8 @@ export class HostedCloudSeatRunner {
             if (fresh.seatMetrics[seat.seatId]) fresh.seatMetrics[seat.seatId].modelId = llm.modelId;
             try {
               assertWithinBudget(fresh, incurredCostUsd);
+              const liveAsgn = fresh.assignments.find((a) => a.id === assignment.id);
+              if (liveAsgn?.status === 'active') recordSeatEvidenceDelivery(fresh, seat.seatId, delivery);
               const subRes = submitContribution(fresh, {
                 seatId: seat.seatId,
                 assignmentId: assignment.id,
@@ -1074,7 +1076,6 @@ export class HostedCloudSeatRunner {
                 costUsd: incurredCostUsd,
                 vendorVerified: true,
               });
-              recordSeatEvidenceDelivery(fresh, seat.seatId, delivery);
               appendClaimRelease(fresh, councilId, seat.seatId, releaseKey);
               if ((fresh.status as Council['status']) === 'revising' || (fresh.status as Council['status']) === 'degraded') {
                 transitionedChair = structuredClone(fresh);
