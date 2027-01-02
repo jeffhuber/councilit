@@ -25,7 +25,7 @@ function makeDeps(overrides: Partial<RunnerDoctorDeps> = {}): { deps: RunnerDoct
     output,
     deps: {
       env: { PATH: '/usr/bin' }, nodeVersion: '22.14.0', runnerVersion: '0.5.0', platform: 'darwin',
-      configPath: '/tmp/fake-councilit/runner.json', fileExists: () => true, statMode: () => 0o600,
+      configPath: '/tmp/fake-councilit/runner.json', fileExists: () => true, dirReadable: () => true, statMode: () => 0o600,
       readTextFile: () => null, loadPairedConfig: () => SAMPLE_PAIRED,
       fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15' }), {
         status: 200, headers: { 'Content-Type': 'application/json', 'X-Council-It-Version': '0.5.0' },
@@ -91,6 +91,14 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai/', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/ws/runner' } }).deps), 'hub_health')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ ...noProbe, env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_WS_URL: 'ws://mcp.councilit.ai/ws/runner' } }).deps), 'hub_health')?.summary).toMatch(/plaintext http:\/\//i);
     expect(wsProbed).toBe(false);
+    // Embedded Hub URL path segments must never appear in report output or error summaries
+    const pathSecretRun = makeDeps({
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai/secret-path-token', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/wrong/ws/runner' },
+      fileExists: () => false, loadPairedConfig: () => null,
+    });
+    const rPath = await runRunnerDoctor([], pathSecretRun.deps);
+    expect([rPath.hubHttpUrl, chk(rPath, 'hub_health')?.status]).toEqual(['https://mcp.councilit.ai', 'fail']);
+    expect(pathSecretRun.output.join('\n')).not.toContain('secret-path-token');
     expect(chk(await runRunnerDoctor([], makeDeps({ fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15' }), { status: 200 }) }).deps), 'hub_health')?.status).toBe('warn');
 
     expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_RUNNER_WORKSPACE: 'bad-slug' } }).deps), 'workspace_isolation')?.status).toBe('fail');
@@ -156,10 +164,16 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
       }).deps);
       expect(chk(rEmptyPersonalCli, 'workspace_isolation')?.status).toBe('warn');
 
+      const rMissingAgyDir = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
+        env: { ...workEnv, HOME: dirC, COUNCIL_CLI_HOME_WORK: join(tmp, 'missing-dir'), CODEX_HOME_WORK: dirA, CODEX_HOME_FAMILY: dirC },
+        loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: undefined, dirReadable: undefined,
+      }).deps);
+      expect(chk(rMissingAgyDir, 'workspace_isolation')?.status).toBe('warn');
+
       rmSync(join(dirA, '.gemini'), { force: true });
       const validRun = makeDeps({
-        env: { ...workEnv, HOME: dirC, CODEX_HOME_WORK: dirA, CODEX_HOME_FAMILY: dirC },
-        loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: undefined,
+        env: { ...workEnv, HOME: dirC, COUNCIL_CLI_HOME_PERSONAL: dirB, COUNCIL_CLI_HOME_WORK: dirC, CODEX_HOME_WORK: dirA, CODEX_HOME_FAMILY: dirC },
+        loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: undefined, dirReadable: undefined,
       });
       const rValid = await runRunnerDoctor(['--workspace', 'work', '--json'], validRun.deps);
       expect(rValid.ok && chk(rValid, 'workspace_isolation')?.status === 'pass').toBe(true);

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { WORKSPACE_ID_PATTERN } from '@councilit/shared';
 import WebSocket from 'ws';
@@ -21,6 +21,7 @@ export interface RunnerDoctorDeps {
   fetchOllamaTags?: (origin: string, timeoutMs: number) => Promise<{ status: number; body: string }>;
   isExecutable?: (binName: string, pathEnv?: string) => boolean;
   statMode?: (filePath: string) => number | null; fileExists?: (filePath: string) => boolean;
+  dirReadable?: (dirPath: string) => boolean;
   readTextFile?: (filePath: string) => string | null; loadPairedConfig?: (filePath?: string) => PairedRunnerConfig | null;
   writeStdout?: (line: string) => void;
 }
@@ -32,6 +33,7 @@ const isLoopbackHost = (h: string): boolean => ['127.0.0.1', 'localhost', '::1',
 const normVer = (v: string): string => v.trim().replace(/^v/i, '').trim();
 const sha256 = (s: string): string => createHash('sha256').update(s).digest('hex');
 const defaultStatMode = (p: string): number | null => { try { const st = statSync(p); return st.isFile() ? st.mode & 0o777 : null; } catch { return null; } };
+const defaultDirReadable = (p: string): boolean => { try { accessSync(p, fsConstants.R_OK | fsConstants.X_OK); return statSync(p).isDirectory(); } catch { return false; } };
 const defaultReadTextFile = (p: string): string | null => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 
 function normPath(p?: string): string | null {
@@ -162,7 +164,7 @@ async function checkHubHealth(
   }
   const expectedWsPath = `${parsedHubUrl.pathname.replace(/\/+$/, '')}/ws/runner`;
   if (parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase() || parsedWsUrl.pathname !== expectedWsPath) {
-    return make('fail', `Invalid Hub WS endpoint '${parsedWsUrl.host}${parsedWsUrl.pathname}' (expected '${parsedHubUrl.host}${expectedWsPath}').`);
+    return make('fail', `Hub WS endpoint host or path does not match Hub HTTP origin '${parsedHubUrl.origin}' (expected '/ws/runner').`);
   }
   try {
     const res = await fetchImpl(`${sanitizedHubHttpUrl}/health`, { method: 'GET', redirect: 'manual', signal: AbortSignal.timeout(HUB_HEALTH_TIMEOUT_MS) });
@@ -189,7 +191,7 @@ async function checkHubHealth(
 
 function checkWorkspaceIsolation(
   workspaceId: string, workspaceValid: boolean, availableClis: string[], ollamaOk: boolean,
-  env: NodeJS.ProcessEnv, readText: (p: string) => string | null,
+  env: NodeJS.ProcessEnv, readText: (p: string) => string | null, dirReadable: (p: string) => boolean,
 ): RunnerDoctorCheck {
   const mk = (status: RunnerDoctorStatus, summary: string, detail?: string): RunnerDoctorCheck =>
     ({ id: 'workspace_isolation', label: 'Workspace isolation', status, summary, ...(detail ? { detail } : {}) });
@@ -227,9 +229,9 @@ function checkWorkspaceIsolation(
     }
   }
   if (!isPersonal) {
-    addCliHome(env.HOME);
+    if (!env.COUNCIL_CLI_HOME_PERSONAL?.trim()) addCliHome(env.HOME);
     addCodexDir(resolveCodexSourceHome('personal', env));
-    if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) otherClaude.add(env.CLAUDE_CODE_OAUTH_TOKEN.trim());
+    if (!env.CLAUDE_CODE_OAUTH_TOKEN_PERSONAL?.trim() && env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) otherClaude.add(env.CLAUDE_CODE_OAUTH_TOKEN.trim());
   }
   for (const seg of otherWsSegs) {
     if (seg === 'PERSONAL' && !isPersonal) continue;
@@ -259,16 +261,21 @@ function checkWorkspaceIsolation(
     }
   }
 
+  const agyDirOk = !wsCliHomeRaw || dirReadable(wsCliHomeRaw);
   const sharedByCli: Record<string, boolean> = {
     claude: Boolean(wsClaude && otherClaude.has(wsClaude)),
     codex: codexShared,
     agy: Boolean((wsCliHome && otherHomes.has(wsCliHome)) || (wsGemini && otherGemini.has(wsGemini))),
   };
-  const configuredByCli: Record<string, boolean> = { claude: isPersonal || Boolean(wsClaude), codex: codexOk, agy: isPersonal || Boolean(wsCliHome) };
+  const configuredByCli: Record<string, boolean> = {
+    claude: isPersonal || Boolean(wsClaude),
+    codex: codexOk,
+    agy: (isPersonal ? agyDirOk : Boolean(wsCliHome) && agyDirOk),
+  };
   const neededByCli: Record<string, string> = {
     claude: sharedByCli.claude ? `CLAUDE_CODE_OAUTH_TOKEN_${wsSeg} must not be shared with another workspace` : `CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`,
     codex: sharedByCli.codex ? `Codex credentials for '${workspaceId}' must not be shared with another workspace` : (codexReason ?? `CODEX_HOME_${wsSeg} or COUNCIL_CLI_HOME_${wsSeg}`),
-    agy: sharedByCli.agy ? `COUNCIL_CLI_HOME_${wsSeg} must not be shared with another workspace` : `COUNCIL_CLI_HOME_${wsSeg}`,
+    agy: sharedByCli.agy ? `COUNCIL_CLI_HOME_${wsSeg} must not be shared with another workspace` : !agyDirOk ? `CLI home directory for '${workspaceId}' does not exist or is unreadable` : `COUNCIL_CLI_HOME_${wsSeg}`,
   };
   const covered = availableClis.filter((cli) => configuredByCli[cli] && !sharedByCli[cli]);
   const shared = availableClis.filter((cli) => sharedByCli[cli]);
@@ -301,6 +308,7 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   const runnerVersion = deps?.runnerVersion ?? readRunnerPackageVersion();
   const isExec = deps?.isExecutable ?? isExecutableInPath;
   const readText = deps?.readTextFile ?? defaultReadTextFile;
+  const dirReadable = deps?.dirReadable ?? defaultDirReadable;
   const checks: RunnerDoctorCheck[] = [];
   const add = (id: string, label: string, status: RunnerDoctorStatus, summary: string, detail?: string) =>
     checks.push({ id, label, status, summary, ...(detail ? { detail } : {}) });
@@ -325,6 +333,7 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   let parsedHubUrl: URL | null = null;
   try { parsedHubUrl = new URL(runtime.hubHttpUrl); } catch { parsedHubUrl = null; }
   const sanitizedHubHttpUrl = parsedHubUrl ? `${parsedHubUrl.origin}${parsedHubUrl.pathname.replace(/\/+$/, '')}` : '<invalid-url>';
+  const displayHubUrl = parsedHubUrl ? parsedHubUrl.origin : '<invalid-url>';
   const pairedWsOrigin = safeUrlOrigin(pairedConfig?.hubWsUrl);
   const octalMode = fileMode !== null ? `0${fileMode.toString(8).padStart(3, '0')}` : null;
   const modeHint = insecureMode && octalMode ? ` Also fix insecure file mode (${octalMode}) with chmod 600.` : '';
@@ -387,10 +396,10 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   } else add('ollama', 'Loopback Ollama', 'warn', `Loopback host valid (${ollamaOrigin}), but Ollama did not return a valid /api/tags response (daemon stopped or unhealthy; optional if using CLIs).`);
 
   // 6. Workspace isolation & canonical Codex auth.json check
-  checks.push(checkWorkspaceIsolation(workspaceId, workspaceValid, availableClis, ollamaOk, env, readText));
+  checks.push(checkWorkspaceIsolation(workspaceId, workspaceValid, availableClis, ollamaOk, env, readText, dirReadable));
 
   const ok = checks.every((c) => c.status !== 'fail');
-  const report: RunnerDoctorReport = { ok, exitCode: ok ? 0 : 1, runnerVersion, workspaceId: workspaceValid ? workspaceId : '<invalid-workspace>', hubHttpUrl: sanitizedHubHttpUrl, checks };
+  const report: RunnerDoctorReport = { ok, exitCode: ok ? 0 : 1, runnerVersion, workspaceId: workspaceValid ? workspaceId : '<invalid-workspace>', hubHttpUrl: displayHubUrl, checks };
   (deps?.writeStdout ?? ((line: string) => console.log(line)))(args.json ? JSON.stringify(report, null, 2) : formatHumanReport(report));
   return report;
 }
