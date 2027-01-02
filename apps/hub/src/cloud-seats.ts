@@ -3,15 +3,12 @@ import {
   HOSTED_DEFAULT_MODELS,
   HOSTED_DEFAULT_XAI_MODEL,
   HOSTED_THOROUGH_MODELS,
-  assertWithinBudget,
   getCouncilSpentUsd,
   isAssignmentCurrentlyActive,
   normalizeVendor,
   recordSeatCost,
   resolveModelRate,
   resolveValidModelIdForVendor,
-  retireExpiredAssignments,
-  submitContribution,
   type Council,
   type HostedProviderSource,
   type HostedSeatVendor,
@@ -31,12 +28,12 @@ import {
 } from './cloud-seats-calls.js';
 import { executeHostedChairTurn } from './cloud-seats-chair.js';
 import { executeHostedCritiquesWave, type HostedEligibleCritic } from './cloud-seats-critique.js';
+import { executeHostedProposersWave } from './cloud-seats-proposers.js';
 import {
   MAX_OUTPUT_TOKENS,
   appendClaimRelease,
   estimateMaxCallCostUsd,
   extractJsonObject,
-  parseProposerJson,
 } from './cloud-seats-helpers.js';
 import {
   buildEvidenceZoomFollowUpPrompt,
@@ -46,15 +43,10 @@ import {
 } from './cloud-seats-evidence-zoom.js';
 import {
   buildHostedCriticPrompts,
-  buildHostedProposerPrompts,
-  buildHostedProposerRepairPrompt,
 } from './cloud-seats-prompts.js';
 import {
   appendSeatLimitation,
-  classifyProviderLimitation,
   isWebGroundingAllowed,
-  recordSeatEvidenceDelivery,
-  type SeatEvidenceDeliveryRecord,
 } from './cloud-seats-schemas.js';
 
 export { estimateMaxCallCostUsd };
@@ -664,272 +656,19 @@ export class HostedCloudSeatRunner {
       const effectiveModels = await this.getEffectiveModels(snapshot.workspaceId, isThorough);
       const cachedFiles = (snapshot.attachments?.length ?? 0) > 0 ? await this.store.listAttachmentFiles(councilId) : [];
 
-      // Atomically claim active proposer assignments in bounded waves so transient concurrent reservations
-      // never starve remaining seats once earlier seats settle actual spend and release their holds.
-      const failedProposerAssignmentIds: string[] = [];
       let autoUnsealedCouncil: Council | null = null;
-      let pendingItems = [...activeHosted];
-      for (let wave = 0; wave < activeHosted.length && pendingItems.length > 0 && !autoUnsealedCouncil; wave += 1) {
-        const eligible: Array<{
-          assignment: (typeof snapshot.assignments)[number];
-          seat: SeatConfig;
-          sys: string;
-          usr: string;
-          images: VisionImagePart[];
-          documents: NativeDocumentPart[];
-          delivery: SeatEvidenceDeliveryRecord;
-          claimKey: string;
-        }> = [];
-        const deferredForNextWave: Array<{ item: (typeof activeHosted)[number]; error: string }> = [];
-        for (const item of pendingItems) {
-          const att = await this.loadAttachmentsForSeat(snapshot, item.seat.seatId, item.seat.vendor, cachedFiles);
-          const { systemPrompt: sys, userPrompt: usr } = buildHostedProposerPrompts({
-            council: snapshot,
-            seatId: item.seat.seatId,
-            attachments: att,
-            isDesign,
-            isThorough,
-            useWebSearch,
-          });
-          const maxCallCost = estimateMaxCallCostUsd(
-            item.seat.vendor,
-            this.getModelForVendor(item.seat.vendor, effectiveModels),
-            sys,
-            usr,
-            proposerOutTokens,
-            att.images.length,
-            useWebSearch,
-            isThorough,
-            att.documents,
-          );
-          const claimKey = `hosted_claim:proposer:${item.assignment.id}`;
-          const claim = await this.claimHostedCall(councilId, item.seat.seatId, claimKey, maxCallCost, (fresh) => {
-            if (fresh.status !== 'round1_blind' || fresh.briefRevision !== snapshot.briefRevision) return false;
-            if (useWebSearch && !isWebGroundingAllowed(fresh)) return false;
-            const liveAsgn = fresh.assignments.find((a) => a.id === item.assignment.id);
-            return Boolean(liveAsgn && liveAsgn.phase === 'round1_blind' && isAssignmentCurrentlyActive(fresh, liveAsgn));
-          });
-          if (claim.claimed) {
-            eligible.push({ ...item, sys, usr, images: att.images, documents: att.documents, delivery: att.delivery, claimKey });
-          } else if (claim.transientReservationBlock && wave + 1 < activeHosted.length) {
-            deferredForNextWave.push({ item, error: claim.error ?? 'budget cap exceeded' });
-          } else if (claim.error) {
-            await this.recordTrace(
-              councilId,
-              item.seat.seatId,
-              'council.hosted_seat_error',
-              `Hosted seat skipped: ${claim.error}`,
-            );
-            if (claim.permanentBudgetBlock) {
-              failedProposerAssignmentIds.push(item.assignment.id);
-            }
-          }
-        }
-        if (eligible.length === 0) {
-          for (const deferred of deferredForNextWave) {
-            await this.recordTrace(
-              councilId,
-              deferred.item.seat.seatId,
-              'council.hosted_seat_error',
-              `Hosted seat skipped: ${deferred.error}`,
-            );
-          }
-          break;
-        }
-        const results = await Promise.allSettled(
-        eligible.map(async ({ assignment, seat, sys, usr, images, documents, delivery, claimKey }): Promise<'posted' | 'skipped_state' | 'failed'> => {
-          let activeClaimKey: string | undefined = claimKey;
-          let incurredCostUsd = 0;
-          let calledProvider = false;
-          try {
-            const started = Date.now();
-            calledProvider = true;
-            let llm = await this.callProvider(seat.vendor, sys, usr, 'proposer', images, isDesign, useWebSearch, effectiveModels, isThorough, documents);
-            incurredCostUsd = llm.costUsd;
-            let parsedRes = parseProposerJson(llm.text, isDesign, normalizeVendor(seat.vendor) === 'anthropic');
-
-            if (!parsedRes.ok) {
-              await this.recordTrace(
-                councilId,
-                seat.seatId,
-                'council.hosted_proposer_retry',
-                `Retrying hosted proposer once after invalid JSON: ${parsedRes.error}`,
-                incurredCostUsd,
-                activeClaimKey,
-              );
-              incurredCostUsd = 0;
-              activeClaimKey = undefined;
-              const repair = buildHostedProposerRepairPrompt({
-                originalUserPrompt: usr,
-                rawOutputText: llm.text,
-                isDesign,
-              });
-              const retryImages = repair.useTextOnlyRepair ? [] : images;
-              const retryDocs = repair.useTextOnlyRepair ? [] : documents;
-              const retrySearch = repair.useTextOnlyRepair ? false : useWebSearch;
-              const retryThorough = repair.useTextOnlyRepair ? false : isThorough;
-              const retryUsr = repair.userPrompt;
-              const retryMaxCost = estimateMaxCallCostUsd(
-                seat.vendor,
-                this.getModelForVendor(seat.vendor, effectiveModels),
-                sys,
-                retryUsr,
-                proposerOutTokens,
-                retryImages.length,
-                retrySearch,
-                retryThorough,
-                retryDocs,
-              );
-              const retryClaimKey = `${claimKey}:retry1`;
-              const retryClaim = await this.claimHostedCall(councilId, seat.seatId, retryClaimKey, retryMaxCost, (fresh) => {
-                if (fresh.status !== 'round1_blind' || fresh.briefRevision !== snapshot.briefRevision) return false;
-                if (retrySearch && !isWebGroundingAllowed(fresh)) return false;
-                const liveAsgn = fresh.assignments.find((a) => a.id === assignment.id);
-                return Boolean(liveAsgn && liveAsgn.phase === 'round1_blind' && isAssignmentCurrentlyActive(fresh, liveAsgn));
-              });
-              if (retryClaim.claimed) {
-                activeClaimKey = retryClaimKey;
-                llm = await this.callProvider(seat.vendor, sys, retryUsr, 'proposer', retryImages, isDesign, retrySearch, effectiveModels, retryThorough, retryDocs, proposerOutTokens);
-                incurredCostUsd = llm.costUsd;
-                parsedRes = parseProposerJson(llm.text, isDesign, normalizeVendor(seat.vendor) === 'anthropic');
-              } else if (retryClaim.error && /paused/i.test(retryClaim.error)) {
-                return 'skipped_state';
-              }
-            }
-
-            if (!parsedRes.ok) {
-              await this.recordTrace(councilId, seat.seatId, 'council.hosted_seat_error', parsedRes.error, incurredCostUsd, activeClaimKey);
-              return 'failed';
-            }
-            const zoomOut = await this.maybeRunEvidenceZoomFollowUp({
-              councilId, snapshot, seat, mode: 'proposer', sys, usr, outTokens: proposerOutTokens, isDesign,
-              effectiveModels, cachedFiles, claimKey, activeClaimKey, incurredCostUsd, initialLlm: llm, initialParsed: parsedRes,
-              parseOutput: (rawText) => parseProposerJson(rawText, isDesign, normalizeVendor(seat.vendor) === 'anthropic'),
-              validateFresh: (fresh) => fresh.status === 'round1_blind' && fresh.briefRevision === snapshot.briefRevision &&
-                Boolean(fresh.assignments.find((a) => a.id === assignment.id && a.phase === 'round1_blind' && isAssignmentCurrentlyActive(fresh, a))),
-            });
-            if (zoomOut.paused) return 'skipped_state';
-            ({ llm, parsed: parsedRes, incurredCostUsd, activeClaimKey } = zoomOut);
-            const { summary, body, artifactHtml } = parsedRes;
-            const latencyMs = Date.now() - started;
-
-            let submitErr: unknown = null;
-            const outcome = await this.mutateCas<'posted' | 'skipped_state'>(councilId, 'council.hosted_proposal', seat.seatId, (fresh) => {
-              if (fresh.paused || fresh.briefRevision !== snapshot.briefRevision || fresh.status !== 'round1_blind') {
-                recordSeatCost(fresh, seat.seatId, incurredCostUsd);
-                if (activeClaimKey) appendClaimRelease(fresh, councilId, seat.seatId, activeClaimKey, fresh.paused);
-                return { persist: true, value: 'skipped_state' };
-              }
-              const prevStatus = fresh.status;
-              const seatRef = fresh.seats.find((s) => s.seatId === seat.seatId);
-              if (seatRef) {
-                seatRef.modelId = llm.modelId;
-                seatRef.vendorVerified = true;
-              }
-              if (fresh.seatMetrics[seat.seatId]) fresh.seatMetrics[seat.seatId].modelId = llm.modelId;
-              try {
-                assertWithinBudget(fresh, incurredCostUsd);
-                submitContribution(fresh, {
-                  seatId: seat.seatId,
-                  assignmentId: assignment.id,
-                  expectedBriefRevision: snapshot.briefRevision,
-                  kind: 'proposal',
-                  summary,
-                  body,
-                  ...(artifactHtml ? { artifactHtml } : {}),
-                  latencyMs,
-                  costUsd: incurredCostUsd,
-                  vendorVerified: true,
-                });
-                recordSeatEvidenceDelivery(fresh, seat.seatId, delivery);
-                if (activeClaimKey) appendClaimRelease(fresh, councilId, seat.seatId, activeClaimKey);
-                if (prevStatus === 'round1_blind' && (fresh.status as Council['status']) === 'synthesizing') {
-                  autoUnsealedCouncil = structuredClone(fresh);
-                }
-                return { persist: true, value: 'posted' };
-              } catch (err) {
-                submitErr = err;
-                return { persist: false, value: 'skipped_state' };
-              }
-            });
-            if (submitErr) {
-              await this.recordTrace(
-                councilId,
-                seat.seatId,
-                'council.hosted_seat_error',
-                `Hosted seat submission failed: ${submitErr instanceof Error ? submitErr.message : String(submitErr)}`,
-                incurredCostUsd,
-                activeClaimKey,
-              );
-              return 'failed';
-            }
-            return outcome ?? 'skipped_state';
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            const isDefinitePreBillError = !calledProvider || /not configured|HTTP 4(0[0134]|13|15|22)/i.test(msg);
-            const limCode = classifyProviderLimitation(msg);
-            const limitation: SeatLimitation | undefined = limCode
-              ? {
-                  seatId: seat.seatId,
-                  vendor: seat.vendor,
-                  code: limCode,
-                  disposition: 'declined_participation',
-                  attachmentIds: [...delivery.deliveredDirectly, ...delivery.deliveredViaContactSheet],
-                  message: msg.slice(0, 220),
-                  briefRevision: snapshot.briefRevision,
-                  manifestRevision: delivery.manifestRevision,
-                  recordedAt: new Date().toISOString(),
-                }
-              : undefined;
-            await this.recordTrace(
-              councilId,
-              seat.seatId,
-              'council.hosted_seat_error',
-              `Hosted seat skipped: ${msg}`,
-              incurredCostUsd,
-              incurredCostUsd > 0 || isDefinitePreBillError ? activeClaimKey : undefined,
-              false,
-              limitation,
-            );
-            return 'failed';
-          }
-        }),
-      );
-
-      for (let i = 0; i < results.length; i++) {
-        const res = results[i];
-        if (res.status === 'fulfilled' && res.value === 'posted') {
-          ranProposers += 1;
-        } else if (res.status === 'rejected' || res.value === 'failed') {
-          failedProposerAssignmentIds.push(eligible[i].assignment.id);
-        }
-      }
-      pendingItems = deferredForNextWave.map((d) => d.item);
-      }
-
-      if (failedProposerAssignmentIds.length > 0) {
-        const failedSet = new Set(failedProposerAssignmentIds);
-        await this.mutateCas(councilId, 'council.proposer_failed', 'system', (fresh) => {
-          autoUnsealedCouncil = null;
-          if (fresh.paused || fresh.status !== 'round1_blind' || fresh.briefRevision !== snapshot.briefRevision) {
-            return { persist: false, value: false };
-          }
-          const prevStatus = fresh.status;
-          let mutated = false;
-          for (const a of fresh.assignments) {
-            if (failedSet.has(a.id) && a.status === 'active') {
-              a.status = 'timed_out';
-              if (fresh.seatMetrics[a.seatId]) fresh.seatMetrics[a.seatId].timedOut = true;
-              mutated = true;
-            }
-          }
-          if (retireExpiredAssignments(fresh)) mutated = true;
-          if (prevStatus === 'round1_blind' && (fresh.status as Council['status']) === 'synthesizing') {
-            autoUnsealedCouncil = structuredClone(fresh);
-          }
-          return { persist: mutated, value: mutated };
-        });
-      }
+      ({ ranProposers, autoUnsealedCouncil } = await executeHostedProposersWave(
+        {
+          loadAttachmentsForSeat: (c, s, v, files) => this.loadAttachmentsForSeat(c, s, v, files),
+          getModelForVendor: (v, models) => this.getModelForVendor(v, models),
+          claimHostedCall: (id, s, k, r, vf) => this.claimHostedCall(id, s, k, r, vf),
+          callProvider: (v, sys, usr, m, img, d, w, em, th, docs, maxTok) => this.callProvider(v, sys, usr, m, img, d, w, em, th, docs, maxTok),
+          maybeRunEvidenceZoomFollowUp: (params) => this.maybeRunEvidenceZoomFollowUp(params),
+          mutateCas: (id, ev, actor, fn) => this.mutateCas(id, ev, actor, fn),
+          recordTrace: (id, s, ev, det, cost, key, ret, lim) => this.recordTrace(id, s, ev, det, cost, key, ret, lim),
+        },
+        { councilId, snapshot, activeHosted, isDesign, isThorough, proposerOutTokens, useWebSearch, effectiveModels, cachedFiles },
+      ));
 
       if (autoUnsealedCouncil) {
         const unsealed: Council = autoUnsealedCouncil;
