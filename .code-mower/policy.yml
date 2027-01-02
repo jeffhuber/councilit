@@ -6,7 +6,11 @@ blocking:
 lanes: [codex, claude]
 effort: auto
 gate_publisher: cloud_app
-protected_paths: []
+protected_paths:
+  - packages/shared/src/protocol.ts
+  - apps/hub/src/auth.ts
+  - apps/hub/src/secrets.ts
+  - apps/hub/db/
 budgets:
   max_diff_bytes: 180000
   max_pr_lines: 600
