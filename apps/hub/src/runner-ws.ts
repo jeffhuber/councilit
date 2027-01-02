@@ -118,6 +118,10 @@ export function createRunnerWsHub({ store, getRunnerSecrets }: RunnerWsHubOption
         ws.close(1008, 'Unauthorized runner secret');
         return;
       }
+      if (req.headers['x-runner-probe'] === '1') {
+        ws.close(1000, 'Runner auth verified');
+        return;
+      }
       const prevSock = runnerSockets.get(workspaceId);
       if (prevSock && prevSock !== ws && prevSock.readyState === 1) {
         // Keep the existing live runner uninterrupted; ping it to detect stale half-open sockets and reject the duplicate.

@@ -22,7 +22,7 @@ import { buildCouncilCompletionContract } from './byoo.js';
 import { HostedCloudSeatRunner, type CloudProviderConfig } from './cloud-seats.js';
 import { EmailIntakeService, type EmailIntakeConfig } from './email-intake.js';
 import { getWorkspaceGoogleDocsStatus } from './google-docs.js';
-import { mountMcpEndpoint } from './mcp.js';
+import { HUB_VERSION, mountMcpEndpoint } from './mcp.js';
 import { resolveMailFromAddress } from './mail.js';
 import { mountAdminRoutes } from './routes/admin.js';
 import { mountLegalRoutes } from './routes/legal.js';
@@ -257,9 +257,11 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
         timer.unref?.();
       }),
     ]).finally(() => { if (timer) clearTimeout(timer); });
+    res.setHeader('X-Council-It-Version', HUB_VERSION);
     res.json({
       ok: true,
       service: 'councilit-hub',
+      hubVersion: HUB_VERSION,
       schemaVersion,
       timestamp: new Date().toISOString(),
     });

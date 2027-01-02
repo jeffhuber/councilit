@@ -12,9 +12,52 @@ export interface PairedRunnerConfig {
 export const DEFAULT_RUNNER_CONFIG_DIR = join(homedir(), '.councilit');
 const CONFIG_KEYS = ['hubWsUrl', 'hubHttpUrl', 'workspaceId', 'runnerToken', 'tokenId', 'label', 'pairedAt'] as const;
 
-export function getRunnerConfigPath(workspaceId?: string, configPathOverride?: string): string {
+export interface RunnerRuntimeConfig {
+  pairedConfig: PairedRunnerConfig | null; hubWsUrl: string; hubHttpUrl: string; runnerSecret: string; workspaceId: string;
+}
+
+export const safeUrlOrigin = (raw?: string): string | null => { try { return raw ? new URL(raw).origin : null; } catch { return null; } };
+export const toWorkspaceEnvSegment = (value: string): string =>
+  value.trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase();
+
+export function isCodexSubscriptionAuthJson(raw: string): boolean {
+  try {
+    const p = JSON.parse(raw) as { auth_mode?: unknown; OPENAI_API_KEY?: unknown; tokens?: unknown };
+    if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+    if (typeof p.auth_mode === 'string' && p.auth_mode.toLowerCase().includes('api')) return false;
+    if (typeof p.OPENAI_API_KEY === 'string' && p.OPENAI_API_KEY.trim().length > 0) return false;
+    if (!p.tokens || typeof p.tokens !== 'object' || Array.isArray(p.tokens)) return false;
+    const t = p.tokens as Record<string, unknown>;
+    return (typeof t.access_token === 'string' && t.access_token.trim().length > 0) ||
+      (typeof t.refresh_token === 'string' && t.refresh_token.trim().length > 0);
+  } catch { return false; }
+}
+
+export function resolveCodexSourceHome(workspaceId: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const wsSeg = toWorkspaceEnvSegment(workspaceId);
+  const wsHome = env[`COUNCIL_CLI_HOME_${wsSeg}`];
+  return env[`CODEX_HOME_${wsSeg}`] ?? (wsHome ? join(wsHome, '.codex') : workspaceId === 'personal' && env.HOME ? join(env.HOME, '.codex') : undefined);
+}
+
+export function resolveRunnerRuntimeConfig(env: NodeJS.ProcessEnv, rawPaired: PairedRunnerConfig | null): RunnerRuntimeConfig {
+  const sameOrigin = (a?: string, b?: string): boolean => { const oa = safeUrlOrigin(a); return oa !== null && oa === safeUrlOrigin(b); };
+  const pairedForAuth = env.COUNCIL_RUNNER_SECRET === undefined ? rawPaired : null;
+  const pairedConfig =
+    pairedForAuth &&
+    (env.COUNCIL_HUB_WS_URL === undefined || sameOrigin(env.COUNCIL_HUB_WS_URL, pairedForAuth.hubWsUrl)) &&
+    (env.COUNCIL_HUB_HTTP_URL === undefined || sameOrigin(env.COUNCIL_HUB_HTTP_URL, pairedForAuth.hubHttpUrl))
+      ? pairedForAuth : null;
+  const hubWsUrl = env.COUNCIL_HUB_WS_URL ?? pairedConfig?.hubWsUrl ?? 'ws://localhost:8787/ws/runner';
+  const hubHttpUrl = env.COUNCIL_HUB_HTTP_URL ?? pairedConfig?.hubHttpUrl ??
+    hubWsUrl.replace(/^wss:\/\//i, 'https://').replace(/^ws:\/\//i, 'http://').replace(/\/ws\/runner\/?$/, '');
+  const runnerSecret = env.COUNCIL_RUNNER_SECRET ?? pairedConfig?.runnerToken ?? 'dev-runner-secret';
+  const workspaceId = (env.COUNCIL_RUNNER_WORKSPACE ?? pairedConfig?.workspaceId ?? 'personal').trim().toLowerCase();
+  return { pairedConfig, hubWsUrl, hubHttpUrl, runnerSecret, workspaceId };
+}
+
+export function getRunnerConfigPath(workspaceId?: string, configPathOverride?: string, env: NodeJS.ProcessEnv = process.env): string {
   if (configPathOverride?.trim()) return configPathOverride.trim();
-  if (process.env.COUNCIL_RUNNER_CONFIG_FILE?.trim()) return process.env.COUNCIL_RUNNER_CONFIG_FILE.trim();
+  if (env.COUNCIL_RUNNER_CONFIG_FILE?.trim()) return env.COUNCIL_RUNNER_CONFIG_FILE.trim();
   const safeWs = (workspaceId?.trim().toLowerCase() ?? '').replace(/[^a-z0-9_-]+/g, '');
   return join(DEFAULT_RUNNER_CONFIG_DIR, safeWs && safeWs !== 'personal' ? `runner-${safeWs}.json` : 'runner.json');
 }
