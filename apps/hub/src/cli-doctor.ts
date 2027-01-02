@@ -1,5 +1,6 @@
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { lstat } from 'node:fs/promises';
+import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { z } from 'zod';
@@ -88,6 +89,23 @@ export function resolveHubUrl(raw: string, allowInsecureHttp: boolean): string {
     throw new Error(`Refusing insecure http:// hub URL "${p.origin}" for non-loopback host. Use https:// or pass --allow-insecure-http.`);
   }
   return p.toString().replace(/\/+$/, '');
+}
+
+export function isAllowedOAuthIssuer(hubUrl: string, issuer: string): boolean {
+  const normalizedHub = hubUrl.trim().replace(/\/+$/, '');
+  const normalizedIssuer = issuer.trim().replace(/\/+$/, '');
+  if (!normalizedHub || !normalizedIssuer) return false;
+  let u: URL;
+  try { u = new URL(normalizedHub); } catch { return false; }
+  if ((u.protocol !== 'https:' && u.protocol !== 'http:') || u.username || u.password || u.search || u.hash) return false;
+  if (normalizedIssuer === u.toString().replace(/\/+$/, '')) return true;
+  if (u.protocol !== 'https:' || u.port || (u.pathname !== '' && u.pathname !== '/')) return false;
+  const host = u.hostname.toLowerCase();
+  const bareHost = host.replace(/^\[|\]$/g, '');
+  if (!host || !host.includes('.') || host.endsWith('.') || host === 'localhost' || host.endsWith('.localhost') || isIP(bareHost) !== 0 || host.startsWith('mcp.')) {
+    return false;
+  }
+  return normalizedIssuer === `https://mcp.${host}`;
 }
 
 export function validateLoopbackOllamaUrl(raw: string): { ok: true; origin: string } | { ok: false; error: string } {
@@ -218,7 +236,7 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     const oauthRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/.well-known/oauth-authorization-server`, hubTimeoutMs);
     const parsedOAuth = oauthRes.ok && oauthRes.resOk ? OAuthMetaSchema.safeParse(oauthRes.json) : null;
     if (!oauthRes.ok) add('oauth_discovery', 'OAuth discovery', 'fail', `OAuth discovery request failed (${oauthRes.reason})`);
-    else if (!parsedOAuth?.success || parsedOAuth.data.issuer.replace(/\/+$/, '') !== hubUrl) add('oauth_discovery', 'OAuth discovery', 'fail', `Invalid or mismatched OAuth 2.1 metadata (HTTP ${oauthRes.status})`);
+    else if (!parsedOAuth?.success || !isAllowedOAuthIssuer(hubUrl, parsedOAuth.data.issuer)) add('oauth_discovery', 'OAuth discovery', 'fail', `Invalid or mismatched OAuth 2.1 metadata (HTTP ${oauthRes.status})`);
     else add('oauth_discovery', 'OAuth discovery', 'pass', `OAuth 2.1 DCR ready (${parsedOAuth.data.issuer})`);
   }
 
