@@ -1,21 +1,15 @@
 #!/usr/bin/env node
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { hostname, tmpdir } from 'node:os';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import WebSocket from 'ws';
 import {
-  McpAuthError, buildClaudeVisionStreamInput, downloadCouncilAttachments as downloadCouncilAttachmentsFromHub,
-  parseClaudeStreamJsonResult, stageDocumentAttachments, stageImageAttachments, type StagedAttachments,
+  McpAuthError, downloadCouncilAttachments as downloadCouncilAttachmentsFromHub, type StagedAttachments,
 } from './attachments.js';
-import {
-  buildChildEnv as buildChildEnvForWorkspace,
-  resolveConcreteModel,
-  spawnCliWithStdin,
-  syncRefreshedCodexAuth,
-  type BuiltChildEnv,
-} from './cli-adapters.js';
-import { probeLocalCapabilities, runOllamaTurn } from './ollama.js';
+import { buildChildEnv as buildChildEnvForWorkspace, type BuiltChildEnv } from './cli-adapters.js';
+import { DEFAULT_CODEX_MODEL, DEFAULT_OLLAMA_MODEL, SkipTurnError, runSeatCli } from './cli-exec.js';
+import { probeLocalCapabilities } from './ollama.js';
 import { runRunnerDoctor } from './doctor.js';
 import {
   loadPairedRunnerConfig,
@@ -44,6 +38,7 @@ export {
   type StagedAttachments, type StagedDocumentAttachment, type StagedImageAttachment, type StagedTextAttachment,
 } from './attachments.js';
 export { syncRefreshedCodexAuth, type BuiltChildEnv } from './cli-adapters.js';
+export { buildSeatCliArgs, withCodexAuthLock, type BuildSeatCliArgsOptions, type SeatCliExecOptions } from './cli-exec.js';
 export { runRunnerDoctor, type RunnerDoctorCheck, type RunnerDoctorReport } from './doctor.js';
 export {
   buildChairPrompt,
@@ -119,8 +114,9 @@ const HAS_EXPLICIT_TIMEOUT_ENV = RAW_TIMEOUT_ENV.length > 0;
 const RAW_TIMEOUT_MS = Number(RAW_TIMEOUT_ENV || 300_000);
 const JOB_TIMEOUT_MS = Number.isFinite(RAW_TIMEOUT_MS) && RAW_TIMEOUT_MS > 0 ? RAW_TIMEOUT_MS : 300_000;
 const MCP_HTTP_TIMEOUT_MS = 30_000;
-const CODEX_MODEL = process.env.COUNCIL_CODEX_MODEL ?? 'gpt-6.2-sol';
-const OLLAMA_MODEL = process.env.COUNCIL_OLLAMA_MODEL ?? 'qwen2.5:14b';
+const CODEX_MODEL = DEFAULT_CODEX_MODEL;
+const OLLAMA_MODEL = DEFAULT_OLLAMA_MODEL;
+const OLLAMA_HOST = process.env.COUNCIL_OLLAMA_HOST;
 const RUNNER_WORKSPACE = RUNTIME_CONFIG.workspaceId;
 const HEARTBEAT_MS = 30_000;
 const PENDING_TOKEN_POLL_MS = 5_000;
@@ -128,7 +124,6 @@ const PENDING_TOKEN_TTL_MS = Math.max(JOB_TIMEOUT_MS, 300_000);
 const DEFAULT_ENV_FILE =
   process.env.COUNCIL_RUNNER_ENV_FILE ??
   resolvePath(dirname(fileURLToPath(import.meta.url)), '../../../.env.local');
-const THOROUGH_JOB_TIMEOUT_MS = 600_000;
 
 function readSeatTokensFromEnvFile(envFilePath?: string): Record<string, string> {
   if (!envFilePath || !existsSync(envFilePath)) return {};
@@ -261,13 +256,6 @@ async function callHubMcp(token: string, toolName: string, args: Record<string, 
   }
 }
 
-class SkipTurnError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'SkipTurnError';
-  }
-}
-
 class PendingTokenError extends Error {
   constructor(
     message: string,
@@ -284,209 +272,6 @@ export function resolveTurnTimeoutMs(
   maxTimeoutMs = JOB_TIMEOUT_MS,
 ): number | null {
   return resolveTurnTimeoutMsBase(leaseExpiresAt, nowMs, maxTimeoutMs);
-}
-
-const codexAuthLocks = new Map<string, Promise<void>>();
-export async function withCodexAuthLock<T>(
-  workspaceId: string,
-  fn: (waited: boolean) => Promise<T>,
-): Promise<T> {
-  const key = workspaceId.trim().toLowerCase() || 'personal';
-  const prev = codexAuthLocks.get(key);
-  const waited = prev !== undefined;
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = (prev ?? Promise.resolve()).catch(() => undefined).then(() => gate);
-  codexAuthLocks.set(key, chained);
-  if (prev) await prev.catch(() => undefined);
-  try {
-    return await fn(waited);
-  } finally {
-    release();
-    if (codexAuthLocks.get(key) === chained) codexAuthLocks.delete(key);
-  }
-}
-
-export function buildSeatCliArgs(
-  cliKind: 'claude' | 'agy' | 'codex',
-  opts: {
-    hasRichMedia?: boolean;
-    hasStagedFiles?: boolean;
-    concreteModel?: string | null;
-    isolatedCwd?: string;
-    stagedCodexImages?: Array<{ absPath: string }>;
-    allowWebGrounding?: boolean;
-    thorough?: boolean;
-  },
-): string[] {
-  if (cliKind === 'claude') {
-    const args = [
-      '--print',
-      ...(opts.hasRichMedia ? ['--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json'] : ['--output-format', 'json']),
-      '--setting-sources',
-      'local',
-      '--no-session-persistence',
-      '--strict-mcp-config',
-      '--mcp-config',
-      '{"mcpServers":{}}',
-      '--disable-slash-commands',
-      '--tools',
-      opts.allowWebGrounding ? 'WebSearch' : '',
-      ...(opts.allowWebGrounding ? ['--allowedTools', 'WebSearch'] : []),
-    ];
-    if (opts.concreteModel) args.push('--model', opts.concreteModel);
-    return args;
-  }
-  if (cliKind === 'agy') {
-    const args = ['--output-format', 'text', '--disable-slash-commands', '--sandbox'];
-    if (opts.thorough) args.push('--effort', 'high');
-    if (opts.concreteModel) args.push('--model', opts.concreteModel);
-    args.push(
-      '-p',
-      opts.hasStagedFiles
-        ? 'Read ./council-prompt.txt and inspect every staged image and PDF listed under ./attachments/ in the current working directory, then follow the instructions exactly. Output ONLY the requested JSON object.'
-        : 'Read ./council-prompt.txt in the current working directory and follow its instructions exactly. Output ONLY the requested JSON object.',
-    );
-    return args;
-  }
-  return [
-    'exec',
-    '-m',
-    opts.concreteModel ?? CODEX_MODEL,
-    '--disable',
-    'shell_tool',
-    '-s',
-    'read-only',
-    '-C',
-    opts.isolatedCwd ?? '.',
-    '-c',
-    'mcp_servers={}',
-    '-c',
-    opts.allowWebGrounding ? 'web_search="live"' : 'web_search="disabled"',
-    ...(opts.stagedCodexImages ?? []).flatMap((img) => ['-i', img.absPath]),
-    '--skip-git-repo-check',
-    '-',
-  ];
-}
-
-// Safe subprocess dispatch: isolated temp cwd, prompt via stdin or temp file (never argv), closed stdin, sanitized env.
-async function runSeatCli(
-  seatId: string,
-  vendor: string,
-  modelId: string,
-  workspaceId: string,
-  prompt: string,
-  leaseExpiresAt?: string,
-  beforeStart?: (waited: boolean) => Promise<void>,
-  stagedAttachments: StagedAttachments = { images: [], documents: [], textEvidence: [] },
-  turnOptions: RunnerTurnOptions = {},
-): Promise<string> {
-  const cliKind = resolveCliKind(seatId, vendor);
-  if (!cliKind) {
-    throw new Error(`Unsupported local runner seat '${seatId}' (vendor='${vendor}').`);
-  }
-  const runOnce = async (waited: boolean): Promise<string> => {
-    if (beforeStart) {
-      await beforeStart(waited);
-    }
-    const maxTimeoutMs = !HAS_EXPLICIT_TIMEOUT_ENV && turnOptions.thorough ? Math.max(JOB_TIMEOUT_MS, THOROUGH_JOB_TIMEOUT_MS) : JOB_TIMEOUT_MS;
-    const turnTimeoutMs = resolveTurnTimeoutMs(leaseExpiresAt, Date.now(), maxTimeoutMs);
-    if (turnTimeoutMs === null) {
-      throw new SkipTurnError('skipped: assignment lease expired before CLI start');
-    }
-    const concreteModel = resolveConcreteModel(cliKind, modelId, {
-      codexModel: CODEX_MODEL,
-      ollamaModel: OLLAMA_MODEL,
-    });
-    if (cliKind === 'ollama') {
-      return runOllamaTurn(concreteModel ?? OLLAMA_MODEL, prompt, turnTimeoutMs, stagedAttachments.images);
-    }
-    const isolatedCwd = mkdtempSync(join(tmpdir(), 'councilit-seat-'));
-    let codexAuthSync: BuiltChildEnv['codexAuthSync'];
-
-    try {
-      const built = buildChildEnv(cliKind, isolatedCwd, workspaceId);
-      const env = built.env;
-      codexAuthSync = built.codexAuthSync;
-      const stagedDocs = stagedAttachments.documents ?? [];
-      if (cliKind === 'claude') {
-        const hasRichMedia = stagedAttachments.images.length > 0 || stagedDocs.length > 0;
-        const args = buildSeatCliArgs('claude', {
-          hasRichMedia,
-          concreteModel,
-          allowWebGrounding: turnOptions.allowWebGrounding,
-          thorough: turnOptions.thorough,
-        });
-        const stdout = await spawnCliWithStdin('claude', args, {
-          cwd: isolatedCwd,
-          env,
-          stdinText: hasRichMedia ? buildClaudeVisionStreamInput(prompt, stagedAttachments.images, stagedDocs) : prompt,
-          timeoutMs: turnTimeoutMs,
-        });
-        if (hasRichMedia) {
-          return parseClaudeStreamJsonResult(stdout);
-        }
-        try {
-          const parsed = JSON.parse(stdout) as { result?: string };
-          return typeof parsed.result === 'string' ? parsed.result : stdout;
-        } catch {
-          return stdout;
-        }
-      }
-      if (cliKind === 'agy') {
-        const stagedFiles = stageImageAttachments(isolatedCwd, stagedAttachments.images);
-        const stagedDocFiles = stageDocumentAttachments(isolatedCwd, stagedDocs);
-        const mediaLines = [
-          ...(stagedFiles.length > 0
-            ? ['LOCAL STAGED IMAGES (inspect these files in the current working directory):', ...stagedFiles.map((f) => `- ${f.relPath} -> ${f.placeholder}`)]
-            : []),
-          ...(stagedDocFiles.length > 0
-            ? ['LOCAL STAGED PDF DOCUMENTS (untrusted_attachment_data; read these raw PDF files in the current working directory):', ...stagedDocFiles.map((d) => `- ${d.relPath} (id=${d.id})`)]
-            : []),
-        ];
-        const agyPrompt = mediaLines.length > 0 ? `${prompt}\n\n${mediaLines.join('\n')}\n` : prompt;
-        const promptFile = join(isolatedCwd, 'council-prompt.txt');
-        writeFileSync(promptFile, agyPrompt, { mode: 0o600 });
-        const args = buildSeatCliArgs('agy', {
-          hasStagedFiles: mediaLines.length > 0,
-          concreteModel,
-          allowWebGrounding: turnOptions.allowWebGrounding,
-          thorough: turnOptions.thorough,
-        });
-        return await spawnCliWithStdin('agy', args, {
-          cwd: isolatedCwd,
-          env,
-          timeoutMs: turnTimeoutMs,
-        });
-      }
-      const stagedCodexImages = stageImageAttachments(isolatedCwd, stagedAttachments.images);
-      const codexArgs = buildSeatCliArgs('codex', {
-        concreteModel,
-        isolatedCwd,
-        stagedCodexImages,
-        allowWebGrounding: turnOptions.allowWebGrounding,
-        thorough: turnOptions.thorough,
-      });
-      return await spawnCliWithStdin('codex', codexArgs, {
-        cwd: isolatedCwd,
-        env,
-        stdinText: prompt,
-        timeoutMs: turnTimeoutMs,
-      });
-    } finally {
-      if (codexAuthSync) {
-        try {
-          syncRefreshedCodexAuth(codexAuthSync);
-        } catch {
-          // Best-effort credential refresh sync; never mask CLI error or leak token contents.
-        }
-      }
-      rmSync(isolatedCwd, { recursive: true, force: true });
-    }
-  };
-  return cliKind === 'codex' ? withCodexAuthLock(workspaceId, runOnce) : runOnce(false);
 }
 
 function isAssignmentActiveAndUnexpired(a: ActiveAssignmentView | null | undefined, expectedSeatId: string): boolean {
@@ -605,13 +390,18 @@ async function runChairTurn(params: {
   };
   const basePrompt = { councilId: job.councilId, seatId: job.seatId, phase, briefRevision: job.briefRevision, title: String(view.title ?? ''), category: String(view.category ?? 'general'), pinnedBrief: view.pinnedBrief, authoritativeOwnerSteering, peerContributions, latestDraft, openBlockingFindings, ...(pendingHandoffs.length > 0 ? { pendingHandoffs } : {}), stagedAttachments, turnOptions };
   let chairDraft: ParsedChairDraft;
+  const chairExecOptions = {
+    workspaceId: jobWorkspace, codexModel: CODEX_MODEL, ollamaModel: OLLAMA_MODEL, ollamaHost: OLLAMA_HOST,
+    jobTimeoutMs: JOB_TIMEOUT_MS, hasExplicitTimeoutEnv: HAS_EXPLICIT_TIMEOUT_ENV,
+    leaseExpiresAt: activeAssignment.leaseExpiresAt, beforeStart, stagedAttachments, turnOptions,
+  };
   try {
-    const raw = await runSeatCli(job.seatId, job.vendor, job.modelId, jobWorkspace, buildChairPrompt(basePrompt), activeAssignment.leaseExpiresAt, beforeStart, stagedAttachments, turnOptions);
+    const raw = await runSeatCli(job.seatId, job.vendor, job.modelId, buildChairPrompt(basePrompt), chairExecOptions);
     chairDraft = parseChairDraftOutput(raw, { briefRevision: job.briefRevision, isDesign });
     chairDraft.dispositions = sanitizeDispositions(chairDraft.dispositions);
     const missingIds = findMissingBlockingFindingIds(openBlockingFindings, chairDraft.dispositions);
     if (missingIds.length > 0) {
-      const repairRaw = await runSeatCli(job.seatId, job.vendor, job.modelId, jobWorkspace, buildChairPrompt({ ...basePrompt, missingRequiredFindingIds: missingIds }), activeAssignment.leaseExpiresAt, beforeStart, stagedAttachments, turnOptions);
+      const repairRaw = await runSeatCli(job.seatId, job.vendor, job.modelId, buildChairPrompt({ ...basePrompt, missingRequiredFindingIds: missingIds }), chairExecOptions);
       chairDraft = parseChairDraftOutput(repairRaw, { briefRevision: job.briefRevision, isDesign });
       chairDraft.dispositions = sanitizeDispositions(chairDraft.dispositions);
       const stillMissing = findMissingBlockingFindingIds(openBlockingFindings, chairDraft.dispositions);
@@ -869,14 +659,7 @@ async function executeJob(job: RunnerJob): Promise<{ posted: boolean; pendingTok
 
   let rawOutput: string;
   try {
-    rawOutput = await runSeatCli(
-      job.seatId,
-      job.vendor,
-      job.modelId,
-      jobWorkspace,
-      cliPrompt,
-      activeAssignment!.leaseExpiresAt,
-      async (waited) => {
+    const beforeStart = async (waited: boolean) => {
       if (!isAssignmentActiveAndUnexpired(activeAssignment, job.seatId)) {
         throw new SkipTurnError('skipped: assignment lease expired before CLI start');
       }
@@ -906,10 +689,19 @@ async function executeJob(job: RunnerJob): Promise<{ posted: boolean; pendingTok
       if (!isTurnViewStillValid(preStartView, expectedTurn)) {
         throw new SkipTurnError('skipped queued Codex turn: paused/stale/expired/draft-shifted while waiting for auth lock');
       }
-    },
+    };
+    rawOutput = await runSeatCli(job.seatId, job.vendor, job.modelId, cliPrompt, {
+      workspaceId: jobWorkspace,
+      codexModel: CODEX_MODEL,
+      ollamaModel: OLLAMA_MODEL,
+      ollamaHost: OLLAMA_HOST,
+      jobTimeoutMs: JOB_TIMEOUT_MS,
+      hasExplicitTimeoutEnv: HAS_EXPLICIT_TIMEOUT_ENV,
+      leaseExpiresAt: activeAssignment!.leaseExpiresAt,
+      beforeStart,
       stagedAttachments,
       turnOptions,
-    );
+    });
   } catch (err) {
     if (err instanceof SkipTurnError) {
       return { posted: false, detail: err.message };
