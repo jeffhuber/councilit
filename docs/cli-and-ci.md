@@ -22,7 +22,13 @@ councilit status CI-123456 [--json]
 councilit steer CI-123456 "Require EU residency and < $500/mo."
 councilit accept CI-123456 --hash sha256:abcdef123456
 councilit export CI-123456 --format md|pdf|html [--mode executive|dossier] [--out ./brief.pdf]
+councilit doctor [--workspace personal] [--smoke] [--json]
 ```
+
+## Local Diagnostics (`doctor`)
+
+- **`councilit doctor [--workspace personal] [--smoke] [--json]`:** Verifies Node.js `>= 22`, Hub `/health` & version parity (`hubVersion` / `X-Council-It-Version`), OAuth 2.1 metadata, authenticated workspace capabilities, local CLI binaries (`claude`, `agy`, `codex`) & loopback Ollama, and optional live hosted-provider smoke tests (`--smoke`).
+- **`councilit-runner doctor [--workspace personal] [--json]`:** Run via `npx -w @councilit/runner councilit-runner doctor --workspace personal` to check paired runner config & file permissions, Hub `/health` version drift, live `/ws/runner` (`X-Runner-Probe: 1`) authentication, canonical workspace credential isolation, local CLIs, and loopback Ollama readiness.
 
 ## Reusable GitHub PR Review Action
 
