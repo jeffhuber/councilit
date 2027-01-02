@@ -34,8 +34,14 @@ const CapabilitiesSchema = z.object({
   effectiveHostedModels: z.object({ anthropic: NonEmptyStr, openai: NonEmptyStr, google: NonEmptyStr }),
   hostedProviders: z.object({ anthropic: z.boolean(), openai: z.boolean(), google: z.boolean() }).strict(),
   hostedProviderSources: z.object({ anthropic: ProviderSourceSchema, openai: ProviderSourceSchema, google: ProviderSourceSchema }).strict(),
-  xaiConfigured: z.boolean().optional(), xaiModel: NonEmptyStr.optional(),
-}).refine((d) => d.runnerOnline === d.runnerStatus.online && CORE_PROVIDERS.every((p) => d.hostedProviders[p] === (d.hostedProviderSources[p] !== 'none')) && (!d.xaiConfigured || Boolean(d.xaiModel)));
+  xaiConfigured: z.boolean().optional(), xaiAutoEnabled: z.boolean().optional(), xaiModel: NonEmptyStr.optional(),
+}).refine((d) => {
+  const gw = new Set(CORE_PROVIDERS.map((p) => d.hostedProviderSources[p]).filter((s) => s === 'vercel_ai_gateway' || s === 'openrouter'));
+  const xaiOk = d.xaiConfigured ? (Boolean(d.xaiModel) && typeof d.xaiAutoEnabled === 'boolean') : (d.xaiModel === undefined && d.xaiAutoEnabled === undefined);
+  const gwOk = gw.size === 0 || (gw.size === 1 && CORE_PROVIDERS.every((p) => d.hostedProviderSources[p] !== 'none') && d.xaiConfigured === true);
+  return d.runnerOnline === d.runnerStatus.online && CORE_PROVIDERS.every((p) => d.hostedProviders[p] === (d.hostedProviderSources[p] !== 'none')) && xaiOk && gwOk;
+});
+const OllamaTagsSchema = z.object({ models: z.array(z.object({ name: NonEmptyStr })) });
 const SmokeRowSchema = z.object({
   provider: z.enum(['anthropic', 'openai', 'google', 'xai']), source: SmokeSourceSchema, mode: z.literal('json'),
   model: NonEmptyStr, ok: z.boolean(), latencyMs: z.number().finite().min(0), detail: z.string(),
@@ -235,10 +241,11 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
   if (!ollamaCheck.ok) add('local_ollama', 'Local Ollama', 'fail', ollamaCheck.error);
   else {
     const tagsRes = await fetchJsonBounded(fetchImpl, `${ollamaCheck.origin}/api/tags`, deps.ollamaTimeoutMs ?? 2_000);
+    const parsedTags = tagsRes.ok && tagsRes.resOk ? OllamaTagsSchema.safeParse(tagsRes.json) : null;
     if (!tagsRes.ok) add('local_ollama', 'Local Ollama', 'skip', `Not running at ${ollamaCheck.origin} (optional)`);
     else if (!tagsRes.resOk) add('local_ollama', 'Local Ollama', 'warn', `Ollama at ${ollamaCheck.origin} returned HTTP ${tagsRes.status}`);
-    else if (!Array.isArray(tagsRes.json?.models)) add('local_ollama', 'Local Ollama', 'warn', `Unexpected non-Ollama response at ${ollamaCheck.origin}/api/tags (missing models array)`);
-    else add('local_ollama', 'Local Ollama', 'pass', `Reachable at ${ollamaCheck.origin} (${tagsRes.json.models.length} model(s))`);
+    else if (!parsedTags?.success) add('local_ollama', 'Local Ollama', 'warn', `Unexpected non-Ollama response at ${ollamaCheck.origin}/api/tags (malformed models list)`);
+    else add('local_ollama', 'Local Ollama', 'pass', `Reachable at ${ollamaCheck.origin} (${parsedTags.data.models.length} model(s))`);
   }
 
   const addSmoke = (status: DoctorCheckStatus, summary: string, detail?: string) => add('provider_smoke', 'Provider smoke', status, summary, detail);
@@ -257,14 +264,16 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     if (byProvider.size !== rows.length) return addSmoke('fail', 'Provider smoke returned duplicate provider entries.');
     if (rows.length === 0) return addSmoke('fail', 'No hosted providers configured or returned by smoke check.');
     const caps = verifiedCaps;
-    // Trust the authenticated Hub for server-side gateway routing; verify smoke rows match configured /api/capabilities vendors exactly.
+    const activeGw = CORE_PROVIDERS.map((p) => caps.hostedProviderSources[p]).find((s) => s === 'vercel_ai_gateway' || s === 'openrouter');
+    const xaiRow = byProvider.get('xai');
+    const xaiMismatch = caps.xaiConfigured
+      ? (!xaiRow || xaiRow.model !== caps.xaiModel || (caps.xaiAutoEnabled ? xaiRow.source !== 'direct' : (activeGw ? xaiRow.source !== activeGw : xaiRow.source === 'direct')))
+      : Boolean(xaiRow);
     const capsMismatch = CORE_PROVIDERS.some((p) => {
       const src = caps.hostedProviderSources[p];
       const row = byProvider.get(p);
       return src === 'none' ? Boolean(row) : (!row || row.source !== src || row.model !== caps.effectiveHostedModels[p]);
-    }) || (caps.xaiConfigured
-      ? (!byProvider.has('xai') || byProvider.get('xai')?.model !== caps.xaiModel)
-      : byProvider.has('xai'));
+    }) || xaiMismatch;
     if (capsMismatch) return addSmoke('fail', 'Provider smoke results did not match workspace capabilities.');
     const passed = rows.filter((r) => r.ok).length;
     addSmoke(passed === rows.length ? 'pass' : 'fail', `${passed}/${rows.length} hosted provider(s) passed smoke check`,

@@ -118,6 +118,7 @@ describe('CLI Doctor (councilit doctor)', () => {
       expect(res.out.join('\n')).not.toContain(SECRET_TOKEN);
     }
     expect(checkOf((await runDoc({ ollama: () => new Response('<html>not ollama</html>', { status: 200 }) })).report, 'local_ollama')?.status).toBe('warn');
+    expect(checkOf((await runDoc({ ollama: () => jsonRes({ models: [{ bad: 1 }] }) })).report, 'local_ollama')?.status).toBe('warn');
     expect(checkOf((await runDoc({}, {}, { env: { COUNCIL_TOKEN: SECRET_TOKEN, COUNCIL_OLLAMA_HOST: 'http://[::1]:11434' } })).report, 'local_ollama')?.status).toBe('pass');
 
     const { fetchImpl } = makeMockFetch();
@@ -148,12 +149,11 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect([badMe.code, badMe.calls.some((c) => c.url.includes('smoke-providers'))]).toEqual([1, false]);
     expect((await runDoc({}, { smoke: true })).code).toBe(0);
 
-    // Gateway-backed Hub (including xAI over openrouter) passes without client-side gateway inference
-    const gwOk = await runDoc({
-      capabilities: () => jsonRes({ runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false, effectiveHostedModels: { anthropic: 'c1', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: true }, hostedProviderSources: { anthropic: 'direct', openai: 'openrouter', google: 'openrouter' }, xaiConfigured: true, xaiModel: 'grok-4' }),
-      smoke: () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'c1'), smokeRow('openai', 'o1', 'openrouter'), smokeRow('google', 'g1', 'openrouter'), smokeRow('xai', 'grok-4', 'openrouter')] }),
-    }, { smoke: true });
-    expect(gwOk.code).toBe(0);
+    // Gateway-backed Hub (including xAI over openrouter) passes and rejects mismatched/incomplete xAI gateway claims
+    const gwCaps = () => jsonRes({ runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false, effectiveHostedModels: { anthropic: 'c1', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: true }, hostedProviderSources: { anthropic: 'direct', openai: 'openrouter', google: 'openrouter' }, xaiConfigured: true, xaiAutoEnabled: false, xaiModel: 'grok-4' });
+    expect((await runDoc({ capabilities: gwCaps, smoke: () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'c1'), smokeRow('openai', 'o1', 'openrouter'), smokeRow('google', 'g1', 'openrouter'), smokeRow('xai', 'grok-4', 'openrouter')] }) }, { smoke: true })).code).toBe(0);
+    expect((await runDoc({ capabilities: gwCaps, smoke: () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'c1'), smokeRow('openai', 'o1', 'openrouter'), smokeRow('google', 'g1', 'openrouter'), smokeRow('xai', 'grok-4', 'vercel_ai_gateway')] }) }, { smoke: true })).code).toBe(1);
+    expect((await runDoc({ capabilities: () => jsonRes({ runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false, effectiveHostedModels: { anthropic: 'c1', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: true }, hostedProviderSources: { anthropic: 'direct', openai: 'openrouter', google: 'openrouter' } }) }, { smoke: true })).code).toBe(1);
 
     // Empty, incomplete, extra/unconfigured provider, wrong model/source, duplicate provider, wrong workspace, 429, and invalid source fail closed
     for (const badSmoke of [
