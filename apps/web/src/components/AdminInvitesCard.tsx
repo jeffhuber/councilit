@@ -25,6 +25,7 @@ export interface AdminBetaFunnel {
     signedInUsers: number; startedFirstCouncil: number; deliveredFirstDraft: number; acceptedFirstCouncil: number;
     activationRatePct: number | null;
     outcomes: { totalCouncils: number; accepted: number; needsPreference: number; needsEvidence: number; degraded: number; inProgress: number };
+    decisionImpact?: { totalRated: number; changed: number; refined: number; confirmed: number; noImpact: number; influencedRatePct: number | null };
     repeat7d: FunnelRepeatWindow;
     repeat14d: FunnelRepeatWindow & { windowDays: 14; targetPct: 30; status: 'inconclusive' | 'on_track' | 'below_target' };
     spend: { totalExternalSpendUsd: number; totalExternalCreditCapUsd: number; avgSpendPerActivatedUserUsd: number | null; globalHostedSpendLast24hUsd: number };
@@ -200,6 +201,14 @@ export function AdminInvitesCard({ authHeaders }: Props) {
                 </span>
               ))}
             </div>
+            {funnel.external.decisionImpact && (
+              <div style={{ fontSize: 12, color: 'var(--ink-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                <strong>Decision impact:</strong>{' '}
+                {funnel.external.decisionImpact.totalRated > 0
+                  ? `${fmtPct(funnel.external.decisionImpact.influencedRatePct)} changed/refined (${funnel.external.decisionImpact.totalRated} rated · ${funnel.external.decisionImpact.changed} changed, ${funnel.external.decisionImpact.refined} refined, ${funnel.external.decisionImpact.confirmed} confirmed, ${funnel.external.decisionImpact.noImpact} no impact)`
+                  : 'No ratings yet'}
+              </div>
+            )}
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, fontSize: 12, color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
               <span>
                 External spend: <strong style={{ color: 'var(--ink)' }}>${funnel.external.spend.totalExternalSpendUsd.toFixed(2)}</strong> / ${funnel.external.spend.totalExternalCreditCapUsd.toFixed(2)} cap

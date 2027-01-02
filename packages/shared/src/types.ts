@@ -523,6 +523,16 @@ export interface OutcomeRetro {
   ratedByName?: string;
 }
 
+export const DecisionImpactSchema = z.enum(['changed', 'refined', 'confirmed', 'no_impact']);
+export type DecisionImpact = z.infer<typeof DecisionImpactSchema>;
+
+export interface DecisionImpactRecord {
+  impact: DecisionImpact;
+  recordedAt: string;
+  actorId?: string;
+  actorName?: string;
+}
+
 export interface DecisionRoiSummary {
   totalCouncils: number;
   acceptedCouncils: number;
@@ -629,6 +639,7 @@ export interface Council {
     scopeNote: 'text_only_no_external_action';
   };
   outcomeRetro?: OutcomeRetro;
+  decisionImpact?: DecisionImpactRecord;
   googleDoc?: {
     docId: string;
     lastRevisionId: string;
