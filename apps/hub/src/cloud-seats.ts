@@ -7,7 +7,6 @@ import {
   getCouncilSpentUsd,
   isAssignmentCurrentlyActive,
   normalizeVendor,
-  proposeDraft,
   recordSeatCost,
   resolveModelRate,
   resolveValidModelIdForVendor,
@@ -26,10 +25,11 @@ export { resolveModelRate };
 import type { StoredAttachmentFile } from './attachments.js';
 import { loadAttachmentsForSeat, type LoadedSeatAttachments } from './cloud-seats-media.js';
 import {
-  CHAIR_MAX_OUTPUT_TOKENS, CRITIC_MAX_OUTPUT_TOKENS, DESIGN_CHAIR_MAX_OUTPUT_TOKENS, DESIGN_PROPOSER_MAX_OUTPUT_TOKENS,
-  THOROUGH_CHAIR_MAX_OUTPUT_TOKENS, THOROUGH_CRITIC_MAX_OUTPUT_TOKENS, THOROUGH_PROPOSER_MAX_OUTPUT_TOKENS,
+  CRITIC_MAX_OUTPUT_TOKENS, DESIGN_PROPOSER_MAX_OUTPUT_TOKENS,
+  THOROUGH_CRITIC_MAX_OUTPUT_TOKENS, THOROUGH_PROPOSER_MAX_OUTPUT_TOKENS,
   claimHostedSeatCall, executeHostedProviderCall, type HostedCallClaimResult,
 } from './cloud-seats-calls.js';
+import { executeHostedChairTurn } from './cloud-seats-chair.js';
 import {
   MAX_OUTPUT_TOKENS,
   appendClaimRelease,
@@ -45,13 +45,10 @@ import {
   resolveHostedEvidenceZoomRequests,
 } from './cloud-seats-evidence-zoom.js';
 import {
-  buildHostedChairPrompts,
-  buildHostedChairRepairPrompt,
   buildHostedCriticPrompts,
   buildHostedCriticRepairPrompt,
   buildHostedProposerPrompts,
   buildHostedProposerRepairPrompt,
-  parseHostedChairOutput,
 } from './cloud-seats-prompts.js';
 import {
   appendSeatLimitation,
@@ -1300,268 +1297,19 @@ export class HostedCloudSeatRunner {
     const vendor = this.resolveVendorForChair(chair);
     if (!vendor) return false;
 
-    let incurredCostUsd = 0;
-    let claimedKey: string | undefined;
-    let chairDeliveredIds: string[] = [];
-    let chairManifestRevision: number | undefined;
-    try {
-      const latestDraft = snapshot.drafts[snapshot.drafts.length - 1] ?? null;
-      const isDesign = snapshot.category === 'ui_design';
-      const isThorough = snapshot.deliberationDepth === 'thorough';
-      const chairOutTokens = isDesign ? DESIGN_CHAIR_MAX_OUTPUT_TOKENS : isThorough ? THOROUGH_CHAIR_MAX_OUTPUT_TOKENS : CHAIR_MAX_OUTPUT_TOKENS;
-      const useWebSearch = isWebGroundingAllowed(snapshot);
-      const chairAtt = await this.loadAttachmentsForSeat(snapshot, chair.seatId, vendor);
-      chairDeliveredIds = [...chairAtt.delivery.deliveredDirectly, ...chairAtt.delivery.deliveredViaContactSheet];
-      chairManifestRevision = chairAtt.delivery.manifestRevision;
-      const effectiveModels = await this.getEffectiveModels(snapshot.workspaceId, isThorough);
-
-      const {
-        systemPrompt: sys,
-        userPrompt: usr,
-        openBlockingFindingIds,
-        consumedHandoffIds,
-      } = buildHostedChairPrompts({
-        council: snapshot,
-        chairSeatId: chair.seatId,
-        latestDraft,
-        attachments: chairAtt,
-        isDesign,
-        isThorough,
-        useWebSearch,
-      });
-
-      const maxChairCost = estimateMaxCallCostUsd(
-        vendor,
-        this.getModelForVendor(vendor, effectiveModels),
-        sys,
-        usr,
-        chairOutTokens,
-        chairAtt.images.length,
-        useWebSearch,
-        isThorough,
-        chairAtt.documents,
-      );
-      const claimKey = `hosted_claim:chair:${activeChairAsgn?.id ?? `${snapshot.status}:rev${snapshot.briefRevision}:d${snapshot.drafts.length}`}`;
-      const claim = await this.claimHostedCall(councilId, chair.seatId, claimKey, maxChairCost, (fresh) => {
-        if (fresh.briefRevision !== snapshot.briefRevision) return false;
-        if (useWebSearch && !isWebGroundingAllowed(fresh)) return false;
-        const freshLatestHash = fresh.drafts[fresh.drafts.length - 1]?.draftHash ?? null;
-        if (freshLatestHash !== (latestDraft?.draftHash ?? null)) return false;
-        if (activeChairAsgn) {
-          const liveChairAsgn = fresh.assignments.find((a) => a.id === activeChairAsgn.id);
-          if (!liveChairAsgn || !isAssignmentCurrentlyActive(fresh, liveChairAsgn)) return false;
-          return fresh.status === 'synthesizing' || fresh.status === 'revising' || fresh.status === 'degraded';
-        }
-        return fresh.status === 'synthesizing' || fresh.status === 'revising';
-      });
-      if (!claim.claimed) {
-        if (claim.permanentBudgetBlock && activeChairAsgn) {
-          await this.recordTrace(
-            councilId,
-            chair.seatId,
-            'council.hosted_chair_error',
-            `Built-in Hub Chair skipped: ${claim.error ?? 'budget cap exceeded'}`,
-          );
-          await this.mutateCas(councilId, 'council.chair_budget_blocked', 'system', (fresh) => {
-            if (fresh.paused || fresh.briefRevision !== snapshot.briefRevision) return { persist: false, value: false };
-            const liveAsgn = fresh.assignments.find((a) => a.id === activeChairAsgn.id && a.status === 'active');
-            if (!liveAsgn) return { persist: false, value: false };
-            liveAsgn.status = 'timed_out';
-            if (fresh.seatMetrics[chair.seatId]) fresh.seatMetrics[chair.seatId].timedOut = true;
-            retireExpiredAssignments(fresh);
-            return { persist: true, value: true };
-          });
-          return false;
-        }
-        if (claim.error) throw new Error(claim.error);
-        return false;
-      }
-      claimedKey = claimKey;
-      const started = Date.now();
-
-      const parseChairOutput = (rawText: string) =>
-        parseHostedChairOutput({
-          rawText,
-          stripAnthropicCites: vendor === 'anthropic',
-          isDesign,
-          briefRevision: snapshot.briefRevision,
-        });
-
-      let llm = await this.callProvider(vendor, sys, usr, 'chair', chairAtt.images, isDesign, useWebSearch, effectiveModels, isThorough, chairAtt.documents);
-      incurredCostUsd = llm.costUsd;
-      let chairOut = parseChairOutput(llm.text);
-
-      // If the Chair omitted any open P0/P1 finding ID, run at most 1 budget-reserved repair call listing the exact missing IDs.
-      const missingBlockingIds = openBlockingFindingIds.filter(
-        (id) => !chairOut.dispositions.some((d) => d && typeof d.findingId === 'string' && d.findingId === id),
-      );
-      if (missingBlockingIds.length > 0) {
-        await this.recordTrace(
-          councilId,
-          chair.seatId,
-          'council.hosted_chair_retry',
-          `Retrying Hub Chair once for omitted P0/P1 dispositions: ${missingBlockingIds.join(', ')}`,
-          incurredCostUsd,
-          claimedKey,
-        );
-        incurredCostUsd = 0;
-        claimedKey = undefined;
-        const retryUsr = buildHostedChairRepairPrompt(usr, missingBlockingIds);
-        const retryMaxCost = estimateMaxCallCostUsd(
-          vendor,
-          this.getModelForVendor(vendor, effectiveModels),
-          sys,
-          retryUsr,
-          chairOutTokens,
-          chairAtt.images.length,
-          useWebSearch,
-          isThorough,
-          chairAtt.documents,
-        );
-        const retryClaimKey = `${claimKey}:retry1`;
-        const retryClaim = await this.claimHostedCall(councilId, chair.seatId, retryClaimKey, retryMaxCost, (fresh) => {
-          if (fresh.briefRevision !== snapshot.briefRevision) return false;
-          if (useWebSearch && !isWebGroundingAllowed(fresh)) return false;
-          const freshLatestHash = fresh.drafts[fresh.drafts.length - 1]?.draftHash ?? null;
-          if (freshLatestHash !== (latestDraft?.draftHash ?? null)) return false;
-          if (activeChairAsgn) {
-            const liveChairAsgn = fresh.assignments.find((a) => a.id === activeChairAsgn.id);
-            if (!liveChairAsgn || !isAssignmentCurrentlyActive(fresh, liveChairAsgn)) return false;
-            return fresh.status === 'synthesizing' || fresh.status === 'revising' || fresh.status === 'degraded';
-          }
-          return fresh.status === 'synthesizing' || fresh.status === 'revising';
-        });
-        if (!retryClaim.claimed) {
-          if (retryClaim.permanentBudgetBlock && activeChairAsgn) {
-            await this.recordTrace(councilId, chair.seatId, 'council.hosted_chair_error', `Built-in Hub Chair skipped: ${retryClaim.error ?? 'budget cap exceeded'}`);
-            await this.mutateCas(councilId, 'council.chair_budget_blocked', 'system', (fresh) => {
-              if (fresh.paused || fresh.briefRevision !== snapshot.briefRevision) return { persist: false, value: false };
-              const liveAsgn = fresh.assignments.find((a) => a.id === activeChairAsgn.id && a.status === 'active');
-              if (!liveAsgn) return { persist: false, value: false };
-              liveAsgn.status = 'timed_out';
-              if (fresh.seatMetrics[chair.seatId]) fresh.seatMetrics[chair.seatId].timedOut = true;
-              retireExpiredAssignments(fresh);
-              return { persist: true, value: true };
-            });
-            return false;
-          }
-          throw new Error(retryClaim.error ?? 'Chair disposition repair retry declined.');
-        }
-        claimedKey = retryClaimKey;
-        llm = await this.callProvider(vendor, sys, retryUsr, 'chair', chairAtt.images, isDesign, useWebSearch, effectiveModels, isThorough, chairAtt.documents);
-        incurredCostUsd = llm.costUsd;
-        chairOut = parseChairOutput(llm.text);
-      }
-
-      const { markdown, artifactHtml, whatCouldChange, versionNote, gateOutcomeHint, dispositions } = chairOut;
-      const activeClaimKey = claimedKey ?? claimKey;
-      const expectedDraftHash = latestDraft?.draftHash;
-
-      let draftErr: unknown = null;
-      let critiqueOpenedCouncil: Council | null = null;
-      const posted = await this.mutateCas(councilId, 'council.hosted_chair_draft', chair.seatId, (fresh) => {
-        critiqueOpenedCouncil = null;
-        if (
-          fresh.paused ||
-          fresh.briefRevision !== snapshot.briefRevision ||
-          (fresh.status !== 'synthesizing' && fresh.status !== 'revising' && fresh.status !== 'degraded')
-        ) {
-          recordSeatCost(fresh, chair.seatId, llm.costUsd);
-          appendClaimRelease(fresh, councilId, chair.seatId, activeClaimKey, fresh.paused);
-          return { persist: true, value: false };
-        }
-        try {
-          assertWithinBudget(fresh, llm.costUsd);
-          const chairRef = fresh.seats.find((s) => s.seatId === chair.seatId);
-          if (chairRef) {
-            chairRef.modelId = llm.modelId;
-            chairRef.vendorVerified = true;
-          }
-          if (fresh.seatMetrics[chair.seatId]) {
-            fresh.seatMetrics[chair.seatId].modelId = llm.modelId;
-            fresh.seatMetrics[chair.seatId].latencyMs = Date.now() - started;
-          }
-          recordSeatEvidenceDelivery(fresh, chair.seatId, chairAtt.delivery);
-          // When no findings exist yet (initial Draft v1), ignore stray non-finding entries; when findings exist, pass verbatim so Quorate fails closed.
-          const effectiveDispositions = fresh.findings.length === 0 ? [] : dispositions;
-          const openCritiqueRound =
-            fresh.deliberationDepth === 'thorough' &&
-            fresh.round < Math.min(fresh.maxRounds, HOSTED_MAX_CRITIQUE_ROUNDS) &&
-            fresh.seats.some((s) => s.seatId !== chair.seatId);
-          if (consumedHandoffIds.size > 0 && fresh.handoffs?.length) {
-            const readTs = new Date().toISOString();
-            for (const h of fresh.handoffs) {
-              if (consumedHandoffIds.has(h.id) && h.targetChairSeatId === chair.seatId && (h.status === 'received' || h.status === 'assigned')) {
-                h.status = 'read';
-                h.readAt = readTs;
-              }
-            }
-          }
-          proposeDraft(fresh, {
-            chairSeatId: chair.seatId,
-            assignmentId: activeChairAsgn?.id,
-            expectedBriefRevision: snapshot.briefRevision,
-            expectedDraftHash,
-            markdown,
-            ...(artifactHtml ? { artifactHtml } : {}),
-            whatCouldChange,
-            versionNote,
-            dispositions: effectiveDispositions,
-            gateOutcomeHint,
-            openCritiqueRound,
-            chairVendorVerified: true,
-          });
-          recordSeatCost(fresh, chair.seatId, llm.costUsd);
-          appendClaimRelease(fresh, councilId, chair.seatId, activeClaimKey);
-          if ((fresh.status as Council['status']) === 'critiquing') {
-            critiqueOpenedCouncil = structuredClone(fresh);
-          }
-          return { persist: true, value: true };
-        } catch (err) {
-          draftErr = err;
-          return { persist: false, value: false };
-        }
-      });
-      if (draftErr) {
-        throw draftErr;
-      }
-      if (posted) {
-        // Cost and claim release already persisted atomically inside mutateCas.
-        incurredCostUsd = 0;
-        claimedKey = undefined;
-      }
-      if (posted && critiqueOpenedCouncil && this.onCritiqueOpened) {
-        await this.onCritiqueOpened(critiqueOpenedCouncil).catch(() => undefined);
-      }
-      return Boolean(posted);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isDefinitePreBillError = /not configured|HTTP 4(0[0134]|13|15|22)/i.test(msg);
-      const limCode = classifyProviderLimitation(msg);
-      const limitation: SeatLimitation | undefined = limCode
-        ? {
-            seatId: chair.seatId,
-            vendor,
-            code: limCode,
-            disposition: 'declined_participation',
-            attachmentIds: chairDeliveredIds,
-            message: msg.slice(0, 220),
-            briefRevision: snapshot.briefRevision,
-            ...(chairManifestRevision !== undefined ? { manifestRevision: chairManifestRevision } : {}),
-            recordedAt: new Date().toISOString(),
-          }
-        : undefined;
-      await this.recordTrace(
-        councilId,
-        chair.seatId,
-        'council.hosted_chair_error',
-        `Built-in Hub Chair skipped: ${msg}`,
-        incurredCostUsd,
-        incurredCostUsd > 0 || isDefinitePreBillError ? claimedKey : undefined,
-        false,
-        limitation,
-      );
-      return false;
-    }
+    return executeHostedChairTurn(
+      {
+        loadAttachmentsForSeat: (c, s, v) => this.loadAttachmentsForSeat(c, s, v),
+        getEffectiveModels: (ws, thorough) => this.getEffectiveModels(ws, thorough),
+        getModelForVendor: (v, models) => this.getModelForVendor(v, models),
+        claimHostedCall: (id, s, k, r, vf) => this.claimHostedCall(id, s, k, r, vf),
+        callProvider: (v, sys, usr, m, img, d, w, em, th, docs) => this.callProvider(v, sys, usr, m, img, d, w, em, th, docs),
+        mutateCas: (id, ev, actor, fn) => this.mutateCas(id, ev, actor, fn),
+        recordTrace: (id, s, ev, det, cost, key, ret, lim) => this.recordTrace(id, s, ev, det, cost, key, ret, lim),
+        onCritiqueOpened: this.onCritiqueOpened,
+        maxCritiqueRounds: HOSTED_MAX_CRITIQUE_ROUNDS,
+      },
+      { councilId, snapshot, chair, activeChairAsgn, vendor },
+    );
   }
 }
