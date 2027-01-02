@@ -86,7 +86,7 @@ describe('M15.3 hosted on-demand evidence zoom retrieval', () => {
       requests: [{ attachmentId: 'att_pdf1', pageRange: '2-3' }, { attachmentId: 'att_secret', pageRange: '1' }],
     });
     expect(okRes.deliveredAttachmentIds).toEqual(['att_pdf1']);
-    expect(okRes.excerpts[0]).toMatchObject({ attachmentId: 'att_pdf1', trustLevel: 'untrusted_attachment_data', ok: true, matchedPages: [2, 3] });
+    expect(okRes.excerpts[0]).toMatchObject({ attachmentId: 'att_pdf1', trustLevel: 'untrusted_attachment_data', ok: true, truncated: true, matchedPages: [2, 3] });
     expect(okRes.excerpts[0]?.text).toContain('[Page 2]\nRenewal notice: 90 days');
     expect(okRes.excerpts[0]?.text).toContain('[Page 3]\nSLA cap: $50,000');
     expect(okRes.excerpts[0]?.text).not.toContain('Cover sheet');
@@ -183,25 +183,21 @@ describe('M15.3 hosted on-demand evidence zoom retrieval', () => {
     expect(savedC.contributions[0]?.summary).toBe('Initial kept on claim throw');
     expect(savedC.spentUsd).toBeLessThan(0.025);
 
-    // 4. Base claim stays blocked, scanned PDF fails closed, and critic cannot sign_off with incomplete zoom
+    // 4. Base claim stays blocked, native scanned PDF fails closed, and critic cannot sign_off with malformed/incomplete zoom
     expect(isClaimBlocked(savedA, `hosted_claim:proposer:${councilA.assignments.find((a) => a.seatId === 'cloud-claude')!.id}`)).toBe(true);
     const scannedRes = await resolveHostedEvidenceZoomRequests({
       store: storeA, council: councilA, seatId: 'cloud-claude', requests: [{ attachmentId: 'att_pdf1', pageRange: '1' }],
-      cachedFiles: [makePdfFile(councilA.id, 'att_pdf1', 'vendor-contract.pdf', '[Scanned PDF: 4 pages rendered as images]')],
+      cachedFiles: [makePdfFile(councilA.id, 'att_pdf1', 'vendor-contract.pdf', '[Scanned / image-only PDF (4 pages) — stored natively for direct multimodal PDF analysis]')],
     });
     expect(scannedRes.excerpts[0]?.ok).toBe(false);
 
     proposeDraft(savedA, { chairSeatId: 'hub-chair', expectedBriefRevision: 1, markdown: '# Draft v1', whatCouldChange: 'SLA', versionNote: 'v1', openCritiqueRound: true });
     await storeA.saveCouncil(savedA);
-    let critCalls = 0;
     const runnerCrit = new HostedCloudSeatRunner(storeA, () => {}, {
       anthropicApiKey: 'test-a',
-      fetchImpl: async () => anthropicJson(++critCalls === 1
-        ? { summary: 'Need pages', body: 'Checking.', signOff: false, findings: [], evidenceZoomRequests: [{ attachmentId: 'att_pdf1', pageRange: '2' }, { attachmentId: 'att_pdf1', pageRange: '9' }] }
-        : { summary: 'Approve', body: 'Looks good.', signOff: true, findings: [] }),
+      fetchImpl: async () => anthropicJson({ summary: 'Approve', body: 'Looks good.', signOff: true, findings: [], evidenceZoomRequests: [{ attachmentId: 'att_pdf1', pageRange: 99 }] }),
     });
     await runnerCrit.dispatchForCouncil(councilA.id);
-    const afterCrit = (await storeA.getCouncil(councilA.id))!;
-    expect(afterCrit.contributions.filter((c) => c.seatId === 'cloud-claude').pop()?.kind).toBe('critique');
+    expect((await storeA.getCouncil(councilA.id))!.contributions.filter((c) => c.seatId === 'cloud-claude').pop()?.kind).toBe('critique');
   });
 });

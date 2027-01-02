@@ -491,11 +491,16 @@ export class HostedCloudSeatRunner {
     const keepInitial = (cost = incurredCostUsd, key = activeClaimKey, opts: { paused?: boolean; unresolvedZoom?: boolean } = {}) => ({
       llm: initialLlm, parsed: initialParsed, incurredCostUsd: cost, activeClaimKey: key, ...opts,
     });
-    if (!hasZoomableEvidence(snapshot, seat.seatId)) return keepInitial();
     const stripCites = normalizeVendor(seat.vendor) === 'anthropic';
+    const hasRawZoomField = (obj: Record<string, unknown> | null) =>
+      obj !== null && obj.evidenceZoomRequests !== undefined && obj.evidenceZoomRequests !== null &&
+      (!Array.isArray(obj.evidenceZoomRequests) || obj.evidenceZoomRequests.length > 0);
     const rawInitial = extractJsonObject(initialLlm.text, stripCites);
+    if (!hasRawZoomField(rawInitial)) return keepInitial();
     const requests = parseEvidenceZoomRequests(rawInitial);
-    if (requests.length === 0) return keepInitial();
+    if (!hasZoomableEvidence(snapshot, seat.seatId) || requests.length === 0) {
+      return keepInitial(incurredCostUsd, activeClaimKey, { unresolvedZoom: true });
+    }
     const rawReqCount = Array.isArray(rawInitial?.evidenceZoomRequests) ? rawInitial.evidenceZoomRequests.length : 0;
     const resolved = await resolveHostedEvidenceZoomRequests({
       store: this.store, council: snapshot, seatId: seat.seatId, requests, cachedFiles,
@@ -503,7 +508,7 @@ export class HostedCloudSeatRunner {
     if (!resolved.excerpts.some((e) => e.ok)) return keepInitial(incurredCostUsd, activeClaimKey, { unresolvedZoom: true });
     const hasIncompleteExcerpts =
       rawReqCount > requests.length ||
-      resolved.excerpts.some((e) => !e.ok || e.truncated || (e.missingPages?.length ?? 0) > 0);
+      resolved.excerpts.some((e) => !e.ok || e.truncated || e.hasMore || (e.missingPages?.length ?? 0) > 0);
 
     // Terminally release Call 1's claim before claiming :zoom1 (matching retry1) so concurrent replicas cannot launch duplicate paid calls.
     await this.recordTrace(
@@ -543,8 +548,7 @@ export class HostedCloudSeatRunner {
           ? keepInitial(0, undefined, { unresolvedZoom: true })
           : keepInitial(zoomLlm.costUsd, zoomClaimKey, { unresolvedZoom: true });
       }
-      const followUpZooms = parseEvidenceZoomRequests(extractJsonObject(zoomLlm.text, stripCites));
-      const unresolvedZoom = hasIncompleteExcerpts || followUpZooms.length > 0;
+      const unresolvedZoom = hasIncompleteExcerpts || hasRawZoomField(extractJsonObject(zoomLlm.text, stripCites));
       return { llm: zoomLlm, parsed: zoomParsed, incurredCostUsd: zoomLlm.costUsd, activeClaimKey: zoomClaimKey, ...(unresolvedZoom ? { unresolvedZoom: true } : {}) };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

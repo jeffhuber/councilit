@@ -121,10 +121,11 @@ export async function resolveHostedEvidenceZoomRequests(params: {
     }
     // Never decode raw binary PDF bytes as UTF-8; reject empty or scanned-PDF placeholder text.
     const rawText = file.extractedText ?? (TEXT_MIME_SET.has(file.mimeType) ? file.dataBytes.toString('utf8').replace(/\u0000/g, '') : '');
-    if (!rawText.trim() || /^\[(?:Scanned PDF|PDF has no extractable text)/i.test(rawText.trim())) {
+    if (!rawText.trim() || /^\[(?:Scanned(?:\s*\/\s*image-only)?\s+PDF|PDF has no extractable text)/i.test(rawText.trim())) {
       excerpts.push(fail(meta.id, `Attachment '${meta.filename}' has no extractable text.`, { filename: meta.filename }));
       continue;
     }
+    const sourceTruncated = meta.evidenceStatus === 'truncated' || TRUNCATED_SUFFIX_RE.test(rawText);
     const perReqCap = Math.min(MAX_EVIDENCE_ZOOM_CHARS_PER_REQUEST, remainingTotalChars);
     if (perReqCap <= 0) { excerpts.push(fail(meta.id, 'Evidence zoom character budget exhausted for this turn.', { filename: meta.filename })); continue; }
     if (req.pageRange !== undefined) {
@@ -137,8 +138,8 @@ export async function resolveHostedEvidenceZoomRequests(params: {
         continue;
       }
       const cap = Math.min(req.limit ?? perReqCap, perReqCap);
-      const truncated = extracted.text.length > cap;
-      const text = truncated ? extracted.text.slice(0, cap) : extracted.text;
+      const truncated = extracted.text.length > cap || sourceTruncated;
+      const text = extracted.text.length > cap ? extracted.text.slice(0, cap) : extracted.text;
       remainingTotalChars = Math.max(0, remainingTotalChars - text.length);
       deliveredSet.add(meta.id);
       excerpts.push({
@@ -161,7 +162,7 @@ export async function resolveHostedEvidenceZoomRequests(params: {
     deliveredSet.add(meta.id);
     excerpts.push({
       attachmentId: meta.id, filename: meta.filename, trustLevel: 'untrusted_attachment_data', ok: true,
-      offset, limit, hasMore: offset + text.length < rawText.length, text,
+      offset, limit, hasMore: offset + text.length < rawText.length || sourceTruncated, text,
     });
   }
   return { excerpts, deliveredAttachmentIds: Array.from(deliveredSet) };
