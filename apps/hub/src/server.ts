@@ -57,6 +57,7 @@ export interface HubOptions {
   store?: CouncilStore;
   publicBaseUrl?: string;
   masterSecret?: string;
+  previousMasterSecret?: string;
   ownerAdminKey?: string;
   runnerSecret?: string;
   googleAuth?: GoogleAuthOptions;
@@ -147,13 +148,14 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
   if (!isLocalDev) app.set('trust proxy', 1);
   const secrets = resolveHubSecrets({
     masterSecret: options.masterSecret,
+    previousMasterSecret: options.previousMasterSecret,
     ownerAdminKey: options.ownerAdminKey,
     runnerSecret: options.runnerSecret,
     sessionSecret: options.googleAuth?.sessionSecret,
     isLocalDev,
   });
   const ownerAdminKey = secrets.ownerAdminKey;
-  const gdocsEncSecrets = [...new Set([(options.masterSecret ?? process.env.COUNCIL_MASTER_SECRET ?? '').trim(), secrets.sessionSecret, ...secrets.sessionVerifySecrets].filter(Boolean))];
+  const gdocsEncSecrets = [...secrets.encryptionSecrets];
   const gdocsOpts = { encryptionSecrets: gdocsEncSecrets, oauthFallback: { clientId: options.googleAuth?.clientId, clientSecret: options.googleAuth?.clientSecret } };
 
   const events = new EventEmitter();

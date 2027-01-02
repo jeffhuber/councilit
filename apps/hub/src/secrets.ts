@@ -11,6 +11,7 @@ export function deriveHkdfKey(masterSecret: string, info: string, encoding: 'hex
 
 export interface ResolveHubSecretsInput {
   masterSecret?: string;
+  previousMasterSecret?: string;
   ownerAdminKey?: string;
   runnerSecret?: string;
   sessionSecret?: string;
@@ -24,6 +25,7 @@ export interface ResolvedHubSecrets {
   ownerAdminKeys: string[];
   sessionSecret: string;
   sessionVerifySecrets: string[];
+  encryptionSecrets: string[];
   getRunnerSecrets(workspaceId: string): string[];
   verifyBootstrapSecret(candidate: string): boolean;
 }
@@ -45,27 +47,35 @@ export function resolveHubSecrets(input: ResolveHubSecretsInput): ResolvedHubSec
   if (rawMaster && !input.isLocalDev && (rawMaster.length < MIN_MASTER_SECRET_LENGTH || isPlaceholderSecret(rawMaster))) {
     throw new Error(`COUNCIL_MASTER_SECRET must be at least ${MIN_MASTER_SECRET_LENGTH} characters and non-placeholder in production.`);
   }
-
+  const rawPreviousInput = (input.previousMasterSecret ?? env.COUNCIL_MASTER_SECRET_PREVIOUS ?? '').trim();
+  if (rawPreviousInput && !input.isLocalDev && (rawPreviousInput.length < MIN_MASTER_SECRET_LENGTH || isPlaceholderSecret(rawPreviousInput))) {
+    throw new Error(`COUNCIL_MASTER_SECRET_PREVIOUS must be at least ${MIN_MASTER_SECRET_LENGTH} characters and non-placeholder in production.`);
+  }
   const masterSecretConfigured = rawMaster.length > 0;
+  const prevMaster = masterSecretConfigured && rawPreviousInput && rawPreviousInput !== rawMaster ? rawPreviousInput : '';
   const allowDevOwner = input.isLocalDev || input.ownerAdminKey === 'dev-owner-key';
   const allowDevRunner = input.isLocalDev || input.runnerSecret === 'dev-runner-secret';
 
   const derivedOwner = masterSecretConfigured ? deriveHkdfKey(rawMaster, 'councilit:owner-bootstrap:v1', 'base64url') : '';
+  const prevDerivedOwner = prevMaster ? deriveHkdfKey(prevMaster, 'councilit:owner-bootstrap:v1', 'base64url') : '';
   const rawLegacyOwner = (input.ownerAdminKey ?? env.COUNCIL_OWNER_KEY ?? '').trim();
   const validLegacyOwner = rawLegacyOwner && (allowDevOwner || rawLegacyOwner !== 'dev-owner-key') ? rawLegacyOwner : '';
-  const ownerAdminKeys = dedupe([derivedOwner, validLegacyOwner, !derivedOwner && !validLegacyOwner && input.isLocalDev ? 'dev-owner-key' : '']);
-  const ownerAdminKey = ownerAdminKeys[0] ?? '';
+  const currentOwnerAdminKeys = dedupe([derivedOwner, validLegacyOwner, !derivedOwner && !validLegacyOwner && input.isLocalDev ? 'dev-owner-key' : '']);
+  const ownerAdminKey = currentOwnerAdminKeys[0] ?? '';
+  const ownerAdminKeys = dedupe([...currentOwnerAdminKeys, prevDerivedOwner]);
 
   const derivedSession = masterSecretConfigured ? deriveHkdfKey(rawMaster, 'councilit:session:v1', 'hex') : '';
+  const prevDerivedSession = prevMaster ? deriveHkdfKey(prevMaster, 'councilit:session:v1', 'hex') : '';
   const legacySession = (input.sessionSecret ?? env.COUNCIL_SESSION_SECRET ?? '').trim();
   const ownerDerivedSession = validLegacyOwner
     ? createHash('sha256').update(`ci-session:${validLegacyOwner}`).digest('hex')
     : !derivedSession && !legacySession && ownerAdminKey
       ? createHash('sha256').update(`ci-session:${ownerAdminKey}`).digest('hex')
       : '';
-  const sessionVerifySecrets = dedupe([derivedSession, legacySession, ownerDerivedSession]);
-  const sessionSecret = sessionVerifySecrets[0] ?? randomBytes(32).toString('hex');
-  if (sessionVerifySecrets.length === 0) sessionVerifySecrets.push(sessionSecret);
+  const currentSessionSecrets = dedupe([derivedSession, legacySession, ownerDerivedSession]);
+  const sessionSecret = currentSessionSecrets[0] ?? randomBytes(32).toString('hex');
+  const sessionVerifySecrets = dedupe([sessionSecret, ...currentSessionSecrets, prevDerivedSession]);
+  const encryptionSecrets = dedupe([rawMaster, prevMaster, sessionSecret, ...sessionVerifySecrets]);
 
   const explicitPersonalRunner = (input.runnerSecret ?? env.COUNCIL_RUNNER_SECRET ?? '').trim();
   const getRunnerSecrets = (workspaceId: string): string[] => {
@@ -77,11 +87,12 @@ export function resolveHubSecrets(input: ResolveHubSecretsInput): ResolvedHubSec
     const wsLegacy = (env[wsEnvKey] ?? '').trim();
     const legacyFallback = hasWsOverride ? wsLegacy : normWs === 'personal' ? explicitPersonalRunner : '';
     const derivedWs = masterSecretConfigured ? deriveHkdfKey(rawMaster, `councilit:runner:${normWs}:v1`, 'base64url') : '';
-    const devFallback = !derivedWs && !legacyFallback && !hasWsOverride && normWs === 'personal' && input.isLocalDev ? 'dev-runner-secret' : '';
-    return dedupe([derivedWs, legacyFallback, devFallback]).filter((s) => allowDevRunner || s !== 'dev-runner-secret');
+    const prevDerivedWs = prevMaster ? deriveHkdfKey(prevMaster, `councilit:runner:${normWs}:v1`, 'base64url') : '';
+    const devFallback = !derivedWs && !prevDerivedWs && !legacyFallback && !hasWsOverride && normWs === 'personal' && input.isLocalDev ? 'dev-runner-secret' : '';
+    return dedupe([derivedWs, prevDerivedWs, legacyFallback, devFallback]).filter((s) => allowDevRunner || s !== 'dev-runner-secret');
   };
 
-  const bootstrapCandidates = dedupe([rawMaster, ...ownerAdminKeys]).filter((s) => input.isLocalDev || s !== 'dev-owner-key');
+  const bootstrapCandidates = dedupe([rawMaster, ...currentOwnerAdminKeys]).filter((s) => input.isLocalDev || s !== 'dev-owner-key');
   const verifyBootstrapSecret = (candidate: string): boolean => {
     if (!candidate) return false;
     let matched = false;
@@ -91,5 +102,14 @@ export function resolveHubSecrets(input: ResolveHubSecretsInput): ResolvedHubSec
     return matched;
   };
 
-  return { masterSecretConfigured, ownerAdminKey, ownerAdminKeys, sessionSecret, sessionVerifySecrets, getRunnerSecrets, verifyBootstrapSecret };
+  return {
+    masterSecretConfigured,
+    ownerAdminKey,
+    ownerAdminKeys,
+    sessionSecret,
+    sessionVerifySecrets,
+    encryptionSecrets,
+    getRunnerSecrets,
+    verifyBootstrapSecret,
+  };
 }
