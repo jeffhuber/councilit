@@ -8,7 +8,12 @@ import {
 import { isVisionImageMime } from './attachments.js';
 import type { AuthContext } from './auth.js';
 import { checkRoomScope, resolveReadSeat } from './mcp-scope.js';
-import { addEvidenceBatchToCouncil, removeEvidenceFromCouncil } from './routes/evidence.js';
+import {
+  addEvidenceBatchToCouncil,
+  notifyEvidenceReconsideration,
+  reconsiderCouncilEvidence,
+  removeEvidenceFromCouncil,
+} from './routes/evidence.js';
 import type { CouncilStore } from './store.js';
 import type { WakeDispatcher } from './wakes.js';
 
@@ -135,7 +140,21 @@ export async function handleEvidenceMcpTool(
 
   if (!authCtx.isOwner) throw new ProtocolError('OWNER_ONLY', `Only the owner can run council_evidence action="${action}".`);
 
+  const piiError = (res: { matches: Array<{ field: string; label: string }>; acknowledgmentHash: string }): McpEvidenceHandlerResult => ({
+    handled: true,
+    error: {
+      code: -32000,
+      message: `Sensitive credentials or PII detected (${res.matches.map((m) => `${m.label} in ${m.field}`).join(', ')}). Redact or resend with acknowledgment_hash="${res.acknowledgmentHash}".`,
+      data: { code: 'SENSITIVE_DATA_DETECTED', acknowledgmentHash: res.acknowledgmentHash },
+    },
+  });
+  const notifyReconsideration = (council: Council, reconsideration: Parameters<typeof notifyEvidenceReconsideration>[0]['reconsideration']) =>
+    notifyEvidenceReconsideration({ council, reconsideration, onCouncilMutated: ctx.onCouncilMutated, dispatchWake: ctx.safeDispatchWake, onHostedCloudTrigger: ctx.onHostedCloudTrigger });
+
   if (action === 'add') {
+    if (args.trigger_reconsideration !== undefined && typeof args.trigger_reconsideration !== 'boolean') {
+      throw new ProtocolError('INVALID_INPUT', 'trigger_reconsideration must be a boolean.');
+    }
     const rawAtts = Array.isArray(args.attachments) ? args.attachments : [];
     const result = await addEvidenceBatchToCouncil({
       deps: { store: ctx.store, pdfExtractImpl: ctx.pdfExtractImpl, pdfRenderPagesImpl: ctx.pdfRenderPagesImpl },
@@ -143,19 +162,12 @@ export async function handleEvidenceMcpTool(
       actorId: authCtx.seatId,
       rawAttachments: rawAtts,
       acknowledgmentHash: typeof args.acknowledgment_hash === 'string' ? args.acknowledgment_hash : undefined,
+      reconsider: args.trigger_reconsideration === true ? { note: args.note, seatIds: args.seat_ids } : undefined,
       authorize: (c) => checkRoomScope(authCtx, c, 'owner_control'),
     });
-    if (result.kind === 'pii') {
-      return {
-        handled: true,
-        error: {
-          code: -32000,
-          message: `Sensitive credentials or PII detected (${result.matches.map((m) => `${m.label} in ${m.field}`).join(', ')}). Redact or resend with acknowledgment_hash="${result.acknowledgmentHash}".`,
-          data: { code: 'SENSITIVE_DATA_DETECTED', acknowledgmentHash: result.acknowledgmentHash },
-        },
-      };
-    }
-    ctx.onCouncilMutated(result.council);
+    if (result.kind === 'pii') return piiError(result);
+    const wakes = result.reconsideration ? await notifyReconsideration(result.council, result.reconsideration) : undefined;
+    if (!result.reconsideration) ctx.onCouncilMutated(result.council);
     const { manifest: visibleManifest, seatFilter: addSeat, isUnseatedObserver: addObs } = buildVisibleManifest(result.council, authCtx);
     const visibleAdded = result.added.filter((a) => !a.restrictedSeats || (!addObs && (!addSeat || a.restrictedSeats.includes(addSeat))));
     return {
@@ -169,6 +181,47 @@ export async function handleEvidenceMcpTool(
         deduplicatedCount: result.deduplicated.length,
         added: visibleAdded,
         manifest: visibleManifest,
+        ...(result.reconsideration
+          ? {
+              reconsideration: {
+                id: result.reconsideration.id,
+                status: result.reconsideration.status,
+                briefRevision: result.reconsideration.briefRevision,
+                evidenceRevision: result.reconsideration.evidenceRevision,
+                reawakenedSeats: result.reconsideration.reawakenedSeats,
+                mode: result.reconsideration.mode,
+              },
+              wakes,
+            }
+          : {}),
+      },
+    };
+  }
+
+  if (action === 'reconsider') {
+    const result = await reconsiderCouncilEvidence({
+      store: ctx.store,
+      councilId,
+      actorId: authCtx.seatId,
+      attachmentIds: args.attachment_ids,
+      note: args.note,
+      seatIds: args.seat_ids,
+      acknowledgmentHash: typeof args.acknowledgment_hash === 'string' ? args.acknowledgment_hash : undefined,
+      authorize: (c) => checkRoomScope(authCtx, c, 'owner_control'),
+    });
+    if (result.kind === 'pii') return piiError(result);
+    const wakes = await notifyReconsideration(result.council, result.reconsideration);
+    return {
+      handled: true,
+      payload: {
+        councilId: result.council.id,
+        status: result.reconsideration.status,
+        briefRevision: result.reconsideration.briefRevision,
+        evidenceRevision: result.reconsideration.evidenceRevision,
+        reawakenedSeats: result.reconsideration.reawakenedSeats,
+        mode: result.reconsideration.mode,
+        reconsiderationId: result.reconsideration.id,
+        wakes,
       },
     };
   }

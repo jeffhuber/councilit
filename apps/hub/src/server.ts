@@ -775,7 +775,9 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     auth,
     store,
     requireWarRoomUser,
+    wakes,
     onCouncilMutated: emitCouncilUpdate,
+    onHostedCloudTrigger: triggerHostedCloudAsync,
     pdfExtractImpl: options.pdfExtractImpl,
     pdfRenderPagesImpl: options.pdfRenderPagesImpl,
   });

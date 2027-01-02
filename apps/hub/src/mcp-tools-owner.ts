@@ -208,12 +208,12 @@ export const MCP_OWNER_TOOLS = [
   {
     name: 'council_evidence',
     title: 'Manage Council Evidence Library',
-    description: 'Inspect, incrementally upload (up to 200 files/council, 50 MB/file, 250 MB total, native PDFs & sharp photos), read paginated text extracts (up to 64k chars/chunk), remove (while briefed), or launch a staged council.',
+    description: 'Inspect, incrementally upload (up to 200 files/council, 50 MB/file, 250 MB total, native PDFs & sharp photos), read paginated text extracts (up to 64k chars/chunk), remove (while briefed), launch a staged council, or trigger targeted mid-council reconsideration on new evidence.',
     inputSchema: {
       type: 'object',
       properties: {
         council_id: { type: 'string' },
-        action: { type: 'string', enum: ['list', 'add', 'read', 'remove', 'launch'] },
+        action: { type: 'string', enum: ['list', 'add', 'read', 'remove', 'launch', 'reconsider'] },
         attachments: {
           type: 'array',
           maxItems: 20,
@@ -231,6 +231,27 @@ export const MCP_OWNER_TOOLS = [
           },
         },
         attachment_id: { type: 'string', description: 'Target attachment ID for action="read" or action="remove".' },
+        attachment_ids: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: 'Attachment IDs to reconsider when action="reconsider".',
+        },
+        note: {
+          type: 'string',
+          maxLength: 4000,
+          description: 'Optional owner reconsideration note (PII-screened fail-closed) for action="reconsider" or action="add" with trigger_reconsideration=true.',
+        },
+        seat_ids: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: 'Optional non-Chair participant seat IDs to reawaken for reconsideration.',
+        },
+        trigger_reconsideration: {
+          type: 'boolean',
+          description: 'When true with action="add", atomically triggers mid-council reconsideration on the added/deduplicated attachments.',
+        },
         page_range: { type: 'string', description: 'Optional PDF page range for action="read" (e.g. "1-3", "2,5-7", max 50 pages).' },
         offset: { type: 'number', minimum: 0, description: 'Character offset for paginated action="read" (default 0).' },
         limit: { type: 'number', minimum: 1, maximum: 64000, description: 'Max characters to return for action="read" (default 12000, max 64000).' },
