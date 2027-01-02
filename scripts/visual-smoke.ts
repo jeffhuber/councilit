@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { createHubApp, type HubInstance } from '../apps/hub/src/server.js';
 import { MemoryCouncilStore } from '../apps/hub/src/store.js';
+import { isAllowedSmokeRequestUrl, LOOPBACK_HOSTS, redactUrlForLog } from './smoke-url-guard.mjs';
+export { isAllowedSmokeRequestUrl, redactUrlForLog };
 
 export type SmokeViewportName = 'desktop' | 'mobile';
 export interface SmokeViewport { width: number; height: number }
@@ -52,7 +54,6 @@ export interface VisualSmokeResult {
   status: number | null; overflowPx: number; latencyMs: number; screenshotPath: string | null; detail: string;
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const USAGE_TEXT = `Usage: npm run smoke:visual -- [options]
@@ -96,10 +97,6 @@ export function parseVisualSmokeArgs(argv: readonly string[]): VisualSmokeArgs {
   return args;
 }
 
-export function redactUrlForLog(rawUrl: string): string {
-  try { const u = new URL(rawUrl); return `${u.protocol}//${u.host}`; } catch { return '[invalid-url]'; }
-}
-
 const SMOKE_API_SCHEMAS: Record<string, z.ZodTypeAny> = {
   '/auth/me': z.object({ authenticated: z.literal(false), needsBootstrap: z.literal(false), user: z.null() }),
   '/api/capabilities': z.object({ needsBootstrap: z.literal(false), googleSignInEnabled: z.boolean(), magicLinkEnabled: z.boolean() }),
@@ -136,20 +133,6 @@ export function assertSafeSmokeBaseUrl(rawUrl: string, allowRemote = false): str
   const host = parsed.hostname.toLowerCase();
   if (!allowRemote && !LOOPBACK_HOSTS.has(host)) throw new Error(`Refusing non-loopback host "${host}" without --allow-remote`);
   return parsed.origin;
-}
-
-export function isAllowedSmokeRequestUrl(rawUrl: string, allowRemote: boolean, isNavigation: boolean, expectedOrigin?: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      if (parsed.username || parsed.password) return false;
-      if (isNavigation && expectedOrigin && parsed.origin !== expectedOrigin) return false;
-      return allowRemote || LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
-    }
-    return !isNavigation && (parsed.protocol === 'data:' || parsed.protocol === 'blob:');
-  } catch {
-    return false;
-  }
 }
 
 export function sanitizeScreenshotFilename(checkId: string, viewport: SmokeViewportName): string {
