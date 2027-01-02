@@ -108,18 +108,12 @@ export async function resolveHostedEvidenceZoomRequests(params: {
 
   for (const req of requests.slice(0, MAX_EVIDENCE_ZOOM_REQUESTS)) {
     const meta = byMetaId.get(req.attachmentId);
-    if (!meta) {
-      excerpts.push(fail(req.attachmentId, `Attachment '${req.attachmentId}' not found.`, req.pageRange ? { pageRange: req.pageRange } : {}));
-      continue;
-    }
+    if (!meta) { excerpts.push(fail(req.attachmentId, `Attachment '${req.attachmentId}' not found.`, req.pageRange ? { pageRange: req.pageRange } : {})); continue; }
     if (!seatId || (meta.restrictedSeats && !meta.restrictedSeats.includes(seatId))) {
       excerpts.push(fail(req.attachmentId, `Attachment '${req.attachmentId}' is restricted for this seat.`, req.pageRange ? { pageRange: req.pageRange } : {}));
       continue;
     }
-    if (isVisionImageMime(meta.mimeType)) {
-      excerpts.push(fail(meta.id, 'Image attachments do not support text or page_range zoom.', { filename: meta.filename }));
-      continue;
-    }
+    if (isVisionImageMime(meta.mimeType)) { excerpts.push(fail(meta.id, 'Image attachments do not support text or page_range zoom.', { filename: meta.filename })); continue; }
     const file = cachedById?.get(meta.id) ?? (await store.getAttachmentFile(council.id, meta.id));
     if (!file || file.workspaceId !== council.workspaceId || file.councilId !== council.id || isVisionImageMime(file.mimeType)) {
       excerpts.push(fail(meta.id, `Attachment '${meta.id}' is unavailable.`));
@@ -132,16 +126,10 @@ export async function resolveHostedEvidenceZoomRequests(params: {
       continue;
     }
     const perReqCap = Math.min(MAX_EVIDENCE_ZOOM_CHARS_PER_REQUEST, remainingTotalChars);
-    if (perReqCap <= 0) {
-      excerpts.push(fail(meta.id, 'Evidence zoom character budget exhausted for this turn.', { filename: meta.filename }));
-      continue;
-    }
+    if (perReqCap <= 0) { excerpts.push(fail(meta.id, 'Evidence zoom character budget exhausted for this turn.', { filename: meta.filename })); continue; }
     if (req.pageRange !== undefined) {
       const extracted = extractEvidencePageRange(rawText, req.pageRange, meta.pageCount);
-      if (!extracted.ok) {
-        excerpts.push(fail(meta.id, extracted.error, { filename: meta.filename, pageRange: req.pageRange }));
-        continue;
-      }
+      if (!extracted.ok) { excerpts.push(fail(meta.id, extracted.error, { filename: meta.filename, pageRange: req.pageRange })); continue; }
       if (extracted.matchedPages.length === 0) {
         excerpts.push(fail(meta.id, `Requested page(s) '${req.pageRange}' had no extracted text in '${meta.filename}'.`, {
           filename: meta.filename, pageRange: req.pageRange, pages: extracted.pages, matchedPages: [], missingPages: extracted.missingPages,

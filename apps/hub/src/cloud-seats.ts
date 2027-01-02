@@ -492,12 +492,18 @@ export class HostedCloudSeatRunner {
       llm: initialLlm, parsed: initialParsed, incurredCostUsd: cost, activeClaimKey: key, ...opts,
     });
     if (!hasZoomableEvidence(snapshot, seat.seatId)) return keepInitial();
-    const requests = parseEvidenceZoomRequests(extractJsonObject(initialLlm.text, normalizeVendor(seat.vendor) === 'anthropic'));
+    const stripCites = normalizeVendor(seat.vendor) === 'anthropic';
+    const rawInitial = extractJsonObject(initialLlm.text, stripCites);
+    const requests = parseEvidenceZoomRequests(rawInitial);
     if (requests.length === 0) return keepInitial();
+    const rawReqCount = Array.isArray(rawInitial?.evidenceZoomRequests) ? rawInitial.evidenceZoomRequests.length : 0;
     const resolved = await resolveHostedEvidenceZoomRequests({
       store: this.store, council: snapshot, seatId: seat.seatId, requests, cachedFiles,
     });
     if (!resolved.excerpts.some((e) => e.ok)) return keepInitial(incurredCostUsd, activeClaimKey, { unresolvedZoom: true });
+    const hasIncompleteExcerpts =
+      rawReqCount > requests.length ||
+      resolved.excerpts.some((e) => !e.ok || e.truncated || (e.missingPages?.length ?? 0) > 0);
 
     // Terminally release Call 1's claim before claiming :zoom1 (matching retry1) so concurrent replicas cannot launch duplicate paid calls.
     await this.recordTrace(
@@ -516,13 +522,13 @@ export class HostedCloudSeatRunner {
       zoomClaim = await this.claimHostedCall(councilId, seat.seatId, zoomClaimKey, zoomMaxCost, validateFresh);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_skipped', `Skipped evidence zoom follow-up after reservation error (keeping initial response): ${msg}`);
+      await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_skipped', `Skipped evidence zoom follow-up after reservation error (keeping initial response): ${msg}`).catch(() => undefined);
       return keepInitial(0, undefined, { unresolvedZoom: true });
     }
     if (!zoomClaim.claimed) {
       if (zoomClaim.error && /paused/i.test(zoomClaim.error)) return keepInitial(0, undefined, { paused: true });
       if (zoomClaim.error) {
-        await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_skipped', `Skipped evidence zoom follow-up (keeping initial response): ${zoomClaim.error}`);
+        await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_skipped', `Skipped evidence zoom follow-up (keeping initial response): ${zoomClaim.error}`).catch(() => undefined);
       }
       return keepInitial(0, undefined, { unresolvedZoom: true });
     }
@@ -530,14 +536,20 @@ export class HostedCloudSeatRunner {
       const zoomLlm = await this.callProvider(seat.vendor, sys, zoomUsr, mode, [], isDesign, false, effectiveModels, false, [], outTokens);
       const zoomParsed = parseOutput(zoomLlm.text);
       if (!zoomParsed.ok) {
-        await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_fallback', `Evidence zoom follow-up returned invalid JSON (keeping initial response): ${zoomParsed.error}`, zoomLlm.costUsd, zoomClaimKey);
-        return keepInitial(0, undefined, { unresolvedZoom: true });
+        const settled = await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_fallback', `Evidence zoom follow-up returned invalid JSON (keeping initial response): ${zoomParsed.error}`, zoomLlm.costUsd, zoomClaimKey)
+          .then(() => true)
+          .catch(() => false);
+        return settled
+          ? keepInitial(0, undefined, { unresolvedZoom: true })
+          : keepInitial(zoomLlm.costUsd, zoomClaimKey, { unresolvedZoom: true });
       }
-      return { llm: zoomLlm, parsed: zoomParsed, incurredCostUsd: zoomLlm.costUsd, activeClaimKey: zoomClaimKey };
+      const followUpZooms = parseEvidenceZoomRequests(extractJsonObject(zoomLlm.text, stripCites));
+      const unresolvedZoom = hasIncompleteExcerpts || followUpZooms.length > 0;
+      return { llm: zoomLlm, parsed: zoomParsed, incurredCostUsd: zoomLlm.costUsd, activeClaimKey: zoomClaimKey, ...(unresolvedZoom ? { unresolvedZoom: true } : {}) };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isDefinitePreBillError = /not configured|HTTP 4(0[0134]|13|15|22)/i.test(msg);
-      await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_fallback', `Evidence zoom follow-up failed (keeping initial response): ${msg}`, 0, isDefinitePreBillError ? zoomClaimKey : undefined);
+      await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_fallback', `Evidence zoom follow-up failed (keeping initial response): ${msg}`, 0, isDefinitePreBillError ? zoomClaimKey : undefined).catch(() => undefined);
       return keepInitial(0, undefined, { unresolvedZoom: true });
     }
   }
