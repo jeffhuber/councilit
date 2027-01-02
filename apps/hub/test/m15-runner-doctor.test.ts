@@ -141,6 +141,20 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
       }).deps);
       expect(chk(rSym, 'workspace_isolation')?.status).toBe('warn');
 
+      // Symlinked .gemini dir inside separate COUNCIL_CLI_HOME_* and empty COUNCIL_CLI_HOME_PERSONAL fallback must warn
+      mkdirSync(join(dirC, '.gemini'));
+      symlinkSync(join(dirC, '.gemini'), join(dirA, '.gemini'));
+      const rSymGemini = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
+        env: { ...workEnv, HOME: dirC, COUNCIL_CLI_HOME_WORK: dirA, CODEX_HOME_WORK: dirA, CODEX_HOME_FAMILY: dirC },
+        loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: undefined,
+      }).deps);
+      expect(chk(rSymGemini, 'workspace_isolation')?.status).toBe('warn');
+      const rEmptyPersonalCli = await runRunnerDoctor([], makeDeps({
+        env: { PATH: '/usr/bin', HOME: dirC, COUNCIL_CLI_HOME_PERSONAL: '', COUNCIL_CLI_HOME_WORK: dirC },
+      }).deps);
+      expect(chk(rEmptyPersonalCli, 'workspace_isolation')?.status).toBe('warn');
+
+      rmSync(join(dirA, '.gemini'), { force: true });
       const validRun = makeDeps({
         env: { ...workEnv, HOME: dirC, CODEX_HOME_WORK: dirA, CODEX_HOME_FAMILY: dirC },
         loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: undefined,

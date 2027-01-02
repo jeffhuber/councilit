@@ -191,8 +191,15 @@ function checkWorkspaceIsolation(
   if (!workspaceValid) return mk('fail', 'Invalid workspace ID (must be 1-32 lowercase letters/digits with optional single interior underscores).');
 
   const isPersonal = workspaceId === 'personal', wsSeg = toWorkspaceEnvSegment(workspaceId);
-  const otherHomes = new Set<string>(), otherCodexDirs = new Set<string>(), otherClaude = new Set<string>();
+  const otherHomes = new Set<string>(), otherGemini = new Set<string>(), otherCodexDirs = new Set<string>(), otherClaude = new Set<string>();
   const otherAuthPaths = new Set<string>(), otherAuthFps = new Set<string>();
+  const addCliHome = (dir?: string) => {
+    const p = normPath(dir);
+    if (!p) return;
+    otherHomes.add(p);
+    const g = normPath(join(p, '.gemini'));
+    if (g) otherGemini.add(g);
+  };
   const addCodexDir = (dir?: string) => {
     const p = normPath(dir);
     if (!p) return;
@@ -206,7 +213,7 @@ function checkWorkspaceIsolation(
   for (const [k, v] of Object.entries(env)) {
     if (!v?.trim()) continue;
     if (k.startsWith('COUNCIL_CLI_HOME_') && k !== `COUNCIL_CLI_HOME_${wsSeg}`) {
-      const p = normPath(v); if (p) otherHomes.add(p);
+      addCliHome(v);
       otherWsSegs.add(k.slice('COUNCIL_CLI_HOME_'.length));
     } else if (k.startsWith('CODEX_HOME_') && k !== `CODEX_HOME_${wsSeg}`) {
       otherWsSegs.add(k.slice('CODEX_HOME_'.length));
@@ -215,21 +222,22 @@ function checkWorkspaceIsolation(
     }
   }
   if (!isPersonal) {
-    const homeP = normPath(env.HOME);
-    if (homeP) otherHomes.add(homeP);
+    addCliHome(env.HOME);
     addCodexDir(resolveCodexSourceHome('personal', env));
     if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) otherClaude.add(env.CLAUDE_CODE_OAUTH_TOKEN.trim());
   }
   for (const seg of otherWsSegs) {
     if (seg === 'PERSONAL' && !isPersonal) continue;
-    const cliHome = env[`COUNCIL_CLI_HOME_${seg}`];
-    addCodexDir(env[`CODEX_HOME_${seg}`] ?? (cliHome ? join(cliHome, '.codex') : undefined));
+    const cliHome = env[`COUNCIL_CLI_HOME_${seg}`]?.trim();
+    addCodexDir(env[`CODEX_HOME_${seg}`]?.trim() || (cliHome ? join(cliHome, '.codex') : undefined));
   }
 
-  const wsCliHome = normPath(env[`COUNCIL_CLI_HOME_${wsSeg}`] ?? (isPersonal ? env.HOME : undefined));
+  const wsCliHomeRaw = env[`COUNCIL_CLI_HOME_${wsSeg}`]?.trim() || (isPersonal ? env.HOME?.trim() : undefined);
+  const wsCliHome = normPath(wsCliHomeRaw);
+  const wsGemini = wsCliHomeRaw ? normPath(join(wsCliHomeRaw, '.gemini')) : null;
   const wsCodexHomeRaw = resolveCodexSourceHome(workspaceId, env);
   const wsCodexHome = normPath(wsCodexHomeRaw);
-  const wsClaude = (env[`CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`] ?? (isPersonal ? env.CLAUDE_CODE_OAUTH_TOKEN : undefined))?.trim() ?? '';
+  const wsClaude = env[`CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`]?.trim() || (isPersonal ? env.CLAUDE_CODE_OAUTH_TOKEN?.trim() : '') || '';
 
   let codexOk = true, codexReason: string | undefined, codexShared = false;
   if (availableClis.includes('codex')) {
@@ -249,7 +257,7 @@ function checkWorkspaceIsolation(
   const sharedByCli: Record<string, boolean> = {
     claude: Boolean(wsClaude && otherClaude.has(wsClaude)),
     codex: codexShared,
-    agy: Boolean(wsCliHome && otherHomes.has(wsCliHome)),
+    agy: Boolean((wsCliHome && otherHomes.has(wsCliHome)) || (wsGemini && otherGemini.has(wsGemini))),
   };
   const configuredByCli: Record<string, boolean> = { claude: isPersonal || Boolean(wsClaude), codex: codexOk, agy: isPersonal || Boolean(wsCliHome) };
   const neededByCli: Record<string, string> = {
