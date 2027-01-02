@@ -30,6 +30,7 @@ import {
 } from './types.js';
 import { runSyncPrecheck } from './prechecks.js';
 import { normalizeArtifactHtml } from './design.js';
+import { validateEvidenceCitations } from './evidence.js';
 
 export class ProtocolError extends Error {
   constructor(
@@ -1559,6 +1560,16 @@ export function proposeDraft(council: Council, input: ProposeDraftInput, now?: D
       );
     }
     resolvedTargets.push({ disp, finding });
+  }
+
+  const citationCheck = validateEvidenceCitations(council, [input.markdown, input.whatCouldChange, ...parsedDispositions.map((d) => d.reason)], { seatId: input.chairSeatId });
+  const citationIssues = [
+    ...(citationCheck.unknownAttachmentIds.length > 0 ? [`unknown attachment ID(s): ${citationCheck.unknownAttachmentIds.join(', ')}`] : []),
+    ...(citationCheck.restrictedAttachmentIds.length > 0 ? [`${citationCheck.restrictedAttachmentIds.length} restricted attachment reference(s) not visible to Chair '${input.chairSeatId}'`] : []),
+    ...(citationCheck.outOfRangePages.length > 0 ? [`out-of-range page citation(s): ${citationCheck.outOfRangePages.map((p) => `${p.attachmentId} (${p.filename}) p. ${p.page} (valid: 1-${p.pageCount})`).join(', ')}`] : []),
+  ];
+  if (citationIssues.length > 0) {
+    throw new ProtocolError('INVALID_EVIDENCE_CITATION', `Merge rejected due to invalid evidence citation(s): ${citationIssues.join('; ')}.`);
   }
 
   const nextVersion = council.drafts.length + 1;
