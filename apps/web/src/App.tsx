@@ -1,5 +1,5 @@
 import React, { Suspense, useEffect, useRef, useState } from 'react';
-import type { Council, CouncilDeltaSummary } from '@councilit/shared';
+import type { Council, CouncilDeltaSummary, DecisionImpact } from '@councilit/shared';
 import { AnalyticsView, DecisionCanvas, type CouncilDiagnostics, type CouncilSubTab } from './components/DecisionCanvas';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { LandingView, PENDING_DRAFT_STORAGE_KEY, PENDING_EVIDENCE_STORAGE_KEY, PENDING_INVITE_STORAGE_KEY, type InvitePreview } from './components/LandingView';
@@ -286,6 +286,34 @@ function StudioApp() {
     setSteerText, setSteerPiiState, setNotice, setExportOpen, setMobileExportSheetOpen, setShareModal,
     safeHttpsUrl, loadData,
   });
+
+  const handleRecordDecisionImpact = async (impact: DecisionImpact) => {
+    if (!activeCouncil) return;
+    const reqWorkspace = workspace;
+    const councilId = activeCouncil.id;
+    try {
+      const res = await fetch(`/api/councils/${encodeURIComponent(councilId)}/decision-impact`, {
+        method: 'POST',
+        headers: authHeaders,
+        credentials: 'include',
+        body: JSON.stringify({ impact }),
+      });
+      if (workspaceRef.current !== reqWorkspace) return;
+      const data = (await res.json().catch(() => ({}))) as { council?: Council; error?: string };
+      if (!res.ok) {
+        setNotice(data.error ?? 'Could not save decision impact.');
+        return;
+      }
+      if (data.council) {
+        const updated = data.council;
+        setCouncils((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+      } else {
+        await loadDataRef.current();
+      }
+    } catch {
+      if (workspaceRef.current === reqWorkspace) setNotice('Unable to reach Council It Hub API.');
+    }
+  };
 
   const handleRunRubricJudge = async (allowPaidOverride?: boolean) => {
     if (!activeCouncil || activeCouncil.status !== 'accepted') return;
@@ -620,6 +648,7 @@ function StudioApp() {
                   onBlindVote={handleBlindVote}
                   onVerifyCrux={handleVerifyCrux}
                   onRecordRetro={handleRecordRetro}
+                  onRecordDecisionImpact={canFinalizeActiveCouncil ? handleRecordDecisionImpact : undefined}
                   onFollowUp={handleFollowUp}
                   onRecoverChair={handleRecoverChair}
                 />

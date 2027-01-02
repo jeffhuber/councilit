@@ -24,16 +24,28 @@ export interface BetaFunnelRepeat14d extends BetaFunnelRepeatWindow {
   windowDays: 14; targetPct: 30; status: 'inconclusive' | 'on_track' | 'below_target';
 }
 
+export interface BetaFunnelDecisionImpact {
+  totalRated: number;
+  changed: number;
+  refined: number;
+  confirmed: number;
+  noImpact: number;
+  influencedRatePct: number | null;
+}
+
+export interface BetaFunnelExternal {
+  invitesCreated: number; activeInvites: number; inviteRedemptions: number;
+  signedInUsers: number; startedFirstCouncil: number; deliveredFirstDraft: number; acceptedFirstCouncil: number;
+  activationRatePct: number | null;
+  outcomes: { totalCouncils: number; accepted: number; needsPreference: number; needsEvidence: number; degraded: number; inProgress: number };
+  decisionImpact: BetaFunnelDecisionImpact;
+  repeat7d: BetaFunnelRepeatWindow;
+  repeat14d: BetaFunnelRepeat14d;
+  spend: { totalExternalSpendUsd: number; totalExternalCreditCapUsd: number; avgSpendPerActivatedUserUsd: number | null; globalHostedSpendLast24hUsd: number };
+}
+
 export interface BetaFunnelSnapshot {
-  external: {
-    invitesCreated: number; activeInvites: number; inviteRedemptions: number;
-    signedInUsers: number; startedFirstCouncil: number; deliveredFirstDraft: number; acceptedFirstCouncil: number;
-    activationRatePct: number | null;
-    outcomes: { totalCouncils: number; accepted: number; needsPreference: number; needsEvidence: number; degraded: number; inProgress: number };
-    repeat7d: BetaFunnelRepeatWindow;
-    repeat14d: BetaFunnelRepeat14d;
-    spend: { totalExternalSpendUsd: number; totalExternalCreditCapUsd: number; avgSpendPerActivatedUserUsd: number | null; globalHostedSpendLast24hUsd: number };
-  };
+  external: BetaFunnelExternal;
   internal: { workspaces: number; totalCouncils: number; acceptedCouncils: number };
 }
 
@@ -104,6 +116,7 @@ export function computeBetaFunnel(input: BetaFunnelInput): BetaFunnelSnapshot {
 
   const externalByWs = new Map<string, Council[]>();
   const outcomes = { totalCouncils: 0, accepted: 0, needsPreference: 0, needsEvidence: 0, degraded: 0, inProgress: 0 };
+  const impactCounts = { totalRated: 0, changed: 0, refined: 0, confirmed: 0, noImpact: 0 };
   const internalWs = new Set<string>();
   let internalTotal = 0, internalAccepted = 0;
 
@@ -118,6 +131,11 @@ export function computeBetaFunnel(input: BetaFunnelInput): BetaFunnelSnapshot {
       else if (c.status === 'needs_evidence') outcomes.needsEvidence += 1;
       else if (c.status === 'degraded') outcomes.degraded += 1;
       else if (IN_PROGRESS.has(c.status)) outcomes.inProgress += 1;
+      const imp = c.decisionImpact?.impact;
+      if (imp === 'changed') { impactCounts.changed += 1; impactCounts.totalRated += 1; }
+      else if (imp === 'refined') { impactCounts.refined += 1; impactCounts.totalRated += 1; }
+      else if (imp === 'confirmed') { impactCounts.confirmed += 1; impactCounts.totalRated += 1; }
+      else if (imp === 'no_impact') { impactCounts.noImpact += 1; impactCounts.totalRated += 1; }
     } else {
       internalWs.add(c.workspaceId);
       internalTotal += 1;
@@ -159,7 +177,12 @@ export function computeBetaFunnel(input: BetaFunnelInput): BetaFunnelSnapshot {
       invitesCreated: input.invites.length, activeInvites, inviteRedemptions,
       signedInUsers: externalQuotas.length, startedFirstCouncil, deliveredFirstDraft, acceptedFirstCouncil,
       activationRatePct: roundPct(deliveredFirstDraft, externalQuotas.length),
-      outcomes, repeat7d,
+      outcomes,
+      decisionImpact: {
+        ...impactCounts,
+        influencedRatePct: roundPct(impactCounts.changed + impactCounts.refined, impactCounts.totalRated),
+      },
+      repeat7d,
       repeat14d: { ...r14, windowDays: 14, targetPct: REPEAT_14D_TARGET_PCT, status },
       spend: {
         totalExternalSpendUsd: roundUsd(totalExternalSpendRaw),

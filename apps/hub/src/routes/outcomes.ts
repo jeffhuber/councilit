@@ -3,6 +3,7 @@ import {
   acceptDraft,
   computeAnalyticsLeaderboard,
   computeDecisionRoiSummary,
+  DecisionImpactSchema,
   OutcomeRetroRatingSchema,
   ProtocolError,
   recordBlindVote,
@@ -10,6 +11,7 @@ import {
   type AnalyticsScope,
   type AnalyticsWindow,
   type Council,
+  type DecisionImpactRecord,
   type ProblemCategory,
   type WorkspaceId,
 } from '@councilit/shared';
@@ -169,6 +171,46 @@ export function mountOutcomeRoutes(app: Express, deps: OutcomeRouteDeps): void {
             ? 409
             : 400;
       res.status(status).json({ error: err instanceof Error ? err.message : 'Retro failed' });
+    }
+  });
+
+  app.post('/api/councils/:id/decision-impact', async (req: Request, res: Response) => {
+    const user = await requireWarRoomUser(req, res, true);
+    if (!user) return;
+    const parsedImpact = DecisionImpactSchema.safeParse(req.body?.impact);
+    if (!parsedImpact.success) { res.status(400).json({ error: 'invalid_decision_impact' }); return; }
+    const allowedStatuses = new Set(['accepted', 'killed', 'ready_to_accept', 'needs_preference', 'needs_evidence', 'degraded']);
+    try {
+      const locked = await mutateAuthorizedCouncilCas(user, String(req.params.id), 'council.decision_impact_recorded', (council) => {
+        if (!user.isAdmin && !user.finalizeWorkspaces.includes(council.workspaceId)) {
+          throw new ProtocolError('ADMIN_REQUIRED', 'Only workspace admins or members with finalize permission can record decision impact.');
+        }
+        if (!allowedStatuses.has(council.status)) {
+          throw new ProtocolError('COUNCIL_NOT_DECIDED', 'Decision impact can only be recorded after a council reaches a decision, gate, or close.');
+        }
+        const prevMs = Date.parse(council.updatedAt);
+        const recordedAt = new Date(Number.isFinite(prevMs) ? Math.max(Date.now(), prevMs + 1) : Date.now()).toISOString();
+        const record: DecisionImpactRecord = {
+          impact: parsedImpact.data,
+          recordedAt,
+          actorId: user.actorId,
+          actorName: user.name || user.email,
+        };
+        council.decisionImpact = record;
+        council.updatedAt = recordedAt;
+        council.nextCursor += 1;
+        return record;
+      });
+      if (!locked) { res.status(404).json({ error: 'not_found' }); return; }
+      res.json({ council: locked.council, decisionImpact: locked.value });
+    } catch (err) {
+      const status =
+        err instanceof ProtocolError && (err.code === 'FORBIDDEN_WORKSPACE' || err.code === 'ADMIN_REQUIRED')
+          ? 403
+          : err instanceof ProtocolError && (err.code === 'COUNCIL_NOT_DECIDED' || err.code === 'CONCURRENT_MODIFICATION')
+            ? 409
+            : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : 'Decision impact failed' });
     }
   });
 

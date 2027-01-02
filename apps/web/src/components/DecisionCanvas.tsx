@@ -6,6 +6,7 @@ import type {
   AnalyticsWindow,
   Council,
   CouncilDeltaSummary,
+  DecisionImpact,
   DecisionRoiSummary,
   LeaderboardRow,
   OutcomeRetroRating,
@@ -60,6 +61,7 @@ interface CanvasProps {
   onBlindVote: (seatId: string) => Promise<void>;
   onVerifyCrux: () => Promise<void>;
   onRecordRetro: (rating: OutcomeRetroRating, notes: string) => Promise<void>;
+  onRecordDecisionImpact?: (impact: DecisionImpact) => Promise<void>;
   onFollowUp?: (question: string) => Promise<boolean>;
   onRecoverChair?: (action: 'retry_assignment' | 'reassign_chair' | 'open_critique', chair?: string, budgetCapUsd?: number) => Promise<void>;
 }
@@ -69,6 +71,13 @@ const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
   mixed: 'Mixed',
   reversed: 'Reversed',
 };
+
+const DECISION_IMPACT_OPTIONS: ReadonlyArray<{ value: DecisionImpact; label: string }> = [
+  { value: 'changed', label: 'Changed my choice' },
+  { value: 'refined', label: 'Refined my plan' },
+  { value: 'confirmed', label: 'Confirmed my view' },
+  { value: 'no_impact', label: 'No impact' },
+];
 
 function formatRunnerTimestamp(iso?: string | null): string | null {
   if (!iso) return null;
@@ -112,12 +121,13 @@ function detectSpendCapGuidance(council: Council, diagnostics?: CouncilDiagnosti
   return null;
 }
 
-export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, councilDelta, canSwitchToHubChair, runnerOnline, runnerStatus, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onFollowUp, onRecoverChair }: CanvasProps) {
+export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, councilDelta, canSwitchToHubChair, runnerOnline, runnerStatus, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onRecordDecisionImpact, onFollowUp, onRecoverChair }: CanvasProps) {
   const [verifyingCrux, setVerifyingCrux] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [retroRating, setRetroRating] = useState<OutcomeRetroRating | null>(council.outcomeRetro?.rating ?? null);
   const [retroNotes, setRetroNotes] = useState(council.outcomeRetro?.notes ?? '');
   const [savingRetro, setSavingRetro] = useState(false);
+  const [savingImpact, setSavingImpact] = useState<{ councilId: string; impact: DecisionImpact } | null>(null);
   const [followUpText, setFollowUpText] = useState('');
   const [sendingFollowUp, setSendingFollowUp] = useState(false);
   const [uiState, setUiState] = useState<{
@@ -215,6 +225,49 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
   const showRunnerOnlineStrip =
     usesRunnerSeats && !isTerminalCouncil && !runnerOfflineFlag && (runnerStatus?.online === true || runnerOnline === true);
   const spendCapGuidance = useMemo(() => detectSpendCapGuidance(council, diagnostics), [council, diagnostics]);
+  const isSavingImpact = savingImpact?.councilId === council.id;
+  const decisionImpactCard = isTerminalCouncil ? (
+    <div className="card-subtle no-print" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <span style={{ fontSize: 12, fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em', color: 'var(--ink-secondary)' }}>
+          Did this council change your decision?
+        </span>
+        {isSavingImpact ? (
+          <span className="pill">Saving...</span>
+        ) : council.decisionImpact ? (
+          <span className="pill pill-ok">
+            <CheckCircle2 size={11} /> Saved
+          </span>
+        ) : null}
+      </div>
+      <div role="group" aria-label="Did this council change your decision?" style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        {DECISION_IMPACT_OPTIONS.map((opt) => {
+          const active = council.decisionImpact?.impact === opt.value;
+          return (
+            <button
+              key={opt.value}
+              type="button"
+              className={`btn btn-sm ${active ? 'btn-primary' : ''}`}
+              aria-pressed={active}
+              disabled={isSavingImpact || !onRecordDecisionImpact}
+              onClick={async () => {
+                if (!onRecordDecisionImpact || active) return;
+                const targetId = council.id;
+                setSavingImpact({ councilId: targetId, impact: opt.value });
+                try {
+                  await onRecordDecisionImpact(opt.value);
+                } finally {
+                  setSavingImpact((cur) => (cur?.councilId === targetId ? null : cur));
+                }
+              }}
+            >
+              {opt.label}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  ) : null;
 
   return (
     <div className="editorial-measure">
@@ -603,6 +656,8 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                 </div>
               )}
 
+              {decisionImpactCard}
+
               {council.status === 'accepted' && (!council.accepted || activeDraft.draftHash === council.accepted.draftHash) && (
                 <div className="card-subtle no-print" style={{ padding: '14px 18px', display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
@@ -683,9 +738,12 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
               )}
             </>
           ) : !isInFlight ? (
-            <div className="card" style={{ color: 'var(--muted)' }}>
-              Awaiting Chair synthesis draft.
-            </div>
+            <>
+              <div className="card" style={{ color: 'var(--muted)' }}>
+                Awaiting Chair synthesis draft.
+              </div>
+              {decisionImpactCard}
+            </>
           ) : null}
         </div>
       )}
