@@ -10,9 +10,11 @@ const SECRET_TOKEN = 'ci_tok_super_secret_doctor_test_value_998877';
 const RUNNER_SECRET = 'runner_tok_must_never_be_read_or_logged_445566';
 const jsonRes = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+const smokeRow = (provider: string, model: string, source = 'direct', ok = true) =>
+  ({ provider, source, mode: 'json', model, ok, latencyMs: 120, detail: ok ? 'ok' : 'err' });
 const checkOf = (r: DoctorReport, id: string) => r.checks.find((c) => c.id === id);
 
-type FetchOverrides = Partial<Record<'health' | 'capabilities' | 'authMe' | 'ollama', (init?: RequestInit) => Promise<Response> | Response>>;
+type FetchOverrides = Partial<Record<'health' | 'oauth' | 'capabilities' | 'authMe' | 'ollama' | 'smoke', (init?: RequestInit) => Promise<Response> | Response>>;
 
 function makeMockFetch(overrides: FetchOverrides = {}) {
   const calls: Array<{ url: string; method: string; auth?: string }> = [];
@@ -20,6 +22,13 @@ function makeMockFetch(overrides: FetchOverrides = {}) {
     const url = String(input), hdrs = init?.headers as Record<string, string> | undefined;
     calls.push({ url, method: init?.method ?? 'GET', auth: hdrs?.Authorization });
     if (url.endsWith('/health')) return overrides.health ? overrides.health(init) : jsonRes({ ok: true, service: 'councilit-hub', schemaVersion: '012_test' }, 200, { 'X-Council-It-Version': HUB_VERSION });
+    if (url.endsWith('/.well-known/oauth-authorization-server')) {
+      return overrides.oauth ? overrides.oauth(init) : jsonRes({
+        issuer: 'https://councilit.ai', authorization_endpoint: 'https://councilit.ai/oauth/authorize',
+        token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register',
+        code_challenge_methods_supported: ['S256'],
+      });
+    }
     if (url.endsWith('/auth/me')) return overrides.authMe ? overrides.authMe(init) : jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'owner_key' } });
     if (url.includes('/api/capabilities')) {
       return overrides.capabilities ? overrides.capabilities(init) : jsonRes({
@@ -29,6 +38,9 @@ function makeMockFetch(overrides: FetchOverrides = {}) {
       });
     }
     if (url.endsWith('/api/tags')) return overrides.ollama ? overrides.ollama(init) : jsonRes({ models: [{ name: 'qwen2.5:14b' }, { name: 'llama3.2:latest' }] });
+    if (url.endsWith('/api/settings/smoke-providers')) {
+      return overrides.smoke ? overrides.smoke(init) : jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6'), smokeRow('openai', 'gpt-4.1-mini')] });
+    }
     throw new Error(`Unexpected fetch URL: ${url}`);
   }) as typeof fetch;
   return { fetchImpl, calls };
@@ -61,10 +73,11 @@ describe('CLI Doctor (councilit doctor)', () => {
     const textRun = await runDoc();
     expect([textRun.code, textRun.report.ok]).toEqual([0, true]);
     const textOut = textRun.out.join('\n');
-    for (const expected of ['[PASS] Node runtime', '[PASS] Hub health', '[PASS] Version alignment', '[PASS] Auth & capabilities', '[PASS] Local Ollama: Reachable at http://127.0.0.1:11434 (2 model(s))']) {
+    for (const expected of ['[PASS] Node runtime', '[PASS] Hub health', '[PASS] Version alignment', '[PASS] OAuth discovery', '[PASS] Auth & capabilities', '[PASS] Local Ollama: Reachable at http://127.0.0.1:11434 (2 model(s))', '[SKIP] Provider smoke']) {
       expect(textOut).toContain(expected);
     }
     expect(textOut).not.toContain(SECRET_TOKEN);
+    expect(textRun.calls.some((c) => c.url.includes('smoke-providers'))).toBe(false);
 
     const outJson: string[] = [];
     const cliCode = await runCli(['doctor', '--hub', 'https://councilit.ai', '--json'], {
@@ -75,7 +88,7 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect(outJson.join('\n')).not.toContain(SECRET_TOKEN);
     const parsed = JSON.parse(outJson.join('\n')) as DoctorReport;
     expect(parsed.ok).toBe(true);
-    expect(parsed.checks.map((c) => c.id)).toEqual(['node_runtime', 'hub_health', 'version_drift', 'auth_capabilities', 'runner_config', 'local_clis', 'local_ollama']);
+    expect(parsed.checks.map((c) => c.id)).toEqual(['node_runtime', 'hub_health', 'version_drift', 'oauth_discovery', 'auth_capabilities', 'runner_config', 'local_clis', 'local_ollama', 'provider_smoke']);
   });
 
   it('emits version drift warning, rejects non-Hub /health, fails on Node < 22, and sanitizes fetch errors', async () => {
@@ -101,7 +114,7 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect((await runDoc({ capabilities: () => jsonRes({ runnerOnline: false, hostedProviders: { anthropic: true } }) })).code).toBe(1);
     const forbid = await runDoc({ capabilities: () => jsonRes({ runnerOnline: false, runnerStatus: { online: false }, hostedProviders: { anthropic: true } }) }, { workspaceId: 'team' });
     expect([forbid.code, checkOf(forbid.report, 'auth_capabilities')?.summary]).toEqual([1, expect.stringContaining('not authorized')]);
-    const badShape = await runDoc({ capabilities: () => jsonRes({ runnerOnline: true, runnerStatus: { online: true }, effectiveHostedModels: { anthropic: '', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: false } }) });
+    const badShape = await runDoc({ capabilities: () => jsonRes({ needsBootstrap: false, runnerOnline: true, runnerStatus: { online: true }, effectiveHostedModels: { anthropic: '', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: false } }) });
     expect([badShape.code, checkOf(badShape.report, 'auth_capabilities')?.summary]).toEqual([1, expect.stringContaining('Malformed')]);
     const reflect = await runDoc({ capabilities: () => jsonRes({ error: SECRET_TOKEN }, 401) });
     expect(reflect.code).toBe(1);
@@ -135,5 +148,26 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect([cfgRes.code, checkOf(cfgRes.report, 'local_ollama')?.status]).toEqual([0, 'skip']);
     expect(checkOf(cfgRes.report, 'runner_config')).toMatchObject({ status: 'warn', summary: expect.stringContaining('0644') });
     expect(cfgRes.out.join('\n')).not.toContain(RUNNER_SECRET);
+  });
+
+  it('validates OAuth 2.1 DCR metadata and opt-in --smoke provider probes fail-closed', async () => {
+    const badOAuth = await runDoc({ oauth: () => jsonRes({ issuer: 'https://councilit.ai', authorization_endpoint: 'https://evil.example/oauth/authorize', token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register', code_challenge_methods_supported: ['S256'] }) });
+    expect([badOAuth.code, checkOf(badOAuth.report, 'oauth_discovery')?.status]).toEqual([1, 'fail']);
+
+    const noTok = await runDoc({}, { smoke: true }, { env: {} });
+    expect([noTok.code, noTok.calls.some((c) => c.url.includes('smoke-providers'))]).toEqual([1, false]);
+    expect((await runDoc({}, { smoke: true })).code).toBe(0);
+
+    for (const badSmoke of [
+      () => jsonRes({ workspaceId: 'personal', results: [] }),
+      () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6')] }),
+      () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6'), smokeRow('openai', 'gpt-4.1-mini'), smokeRow('google', 'gemini-2.5-flash')] }),
+      () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'wrong-model'), smokeRow('openai', 'gpt-4.1-mini')] }),
+      () => jsonRes({ workspaceId: 'other', results: [smokeRow('anthropic', 'claude-sonnet-4-6'), smokeRow('openai', 'gpt-4.1-mini')] }),
+      () => jsonRes({ error: 'rate_limited' }, 429),
+      () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6'), smokeRow('openai', 'gpt-4.1-mini', 'direct', false)] }),
+    ]) {
+      expect((await runDoc({ smoke: badSmoke }, { smoke: true })).code).toBe(1);
+    }
   });
 });

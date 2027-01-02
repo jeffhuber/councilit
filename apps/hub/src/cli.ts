@@ -42,7 +42,7 @@ const HELP = `Usage: councilit <command> [options]
   attach <councilId> <file-or-dir>... [--git-root <dir>] [--tier required|supporting] [--launch] [--json]
   status <councilId> [--json]  |  steer <councilId> "<message>"  |  accept <councilId> --hash <draftHash>
   export <councilId> [--format md|pdf|html] [--mode executive|dossier] [--out <path>]
-  doctor [--workspace personal] [--json]
+  doctor [--workspace personal] [--smoke] [--json]
 Options: --hub <url> (COUNCIL_HUB_URL)  --token <tok> (COUNCIL_API_TOKEN|COUNCIL_TOKEN|COUNCIL_OWNER_KEY)  --allow-insecure-http  -h,--help`;
 
 interface CliAttachmentPayload {
@@ -223,7 +223,7 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
         defer: { type: 'boolean', default: false }, launch: { type: 'boolean', default: false },
         'git-root': { type: 'string' }, tier: { type: 'string' },
         web: { type: 'boolean', default: false }, paid: { type: 'boolean', default: false }, budget: { type: 'string' },
-        wait: { type: 'boolean', default: false }, json: { type: 'boolean', default: false }, hash: { type: 'string' },
+        wait: { type: 'boolean', default: false }, json: { type: 'boolean', default: false }, smoke: { type: 'boolean', default: false }, hash: { type: 'string' },
         format: { type: 'string', default: 'md' }, mode: { type: 'string', default: 'executive' }, out: { type: 'string' },
       },
     });
@@ -238,12 +238,12 @@ export async function runCli(argv: string[], deps: CliDeps = {}): Promise<number
   try { hubUrl = resolveHubUrl(explicitHub || DEFAULT_HUB_URL, Boolean(v['allow-insecure-http'])); }
   catch (e) { err(e instanceof Error ? e.message : 'Invalid hub URL.'); return 1; }
   if (cmd === 'doctor') {
-    if (rest.length > 0) { err('Usage: councilit doctor [--workspace personal] [--json]'); return 1; }
+    if (rest.length > 0) { err('Usage: councilit doctor [--workspace personal] [--smoke] [--json]'); return 1; }
     const workspaceId = String(v.workspace ?? 'personal').trim().toLowerCase();
     if (!WORKSPACE_RE.test(workspaceId)) { err(`Invalid --workspace "${workspaceId}".`); return 1; }
     const { runDoctorCommand } = await import('./cli-doctor.js');
     const { code } = await runDoctorCommand(
-      { hubUrl, explicitHub: Boolean(explicitHub), allowInsecureHttp: Boolean(v['allow-insecure-http']), token: typeof v.token === 'string' ? v.token : undefined, workspaceId, json: Boolean(v.json) },
+      { hubUrl, explicitHub: Boolean(explicitHub), allowInsecureHttp: Boolean(v['allow-insecure-http']), token: typeof v.token === 'string' ? v.token : undefined, workspaceId, smoke: Boolean(v.smoke), json: Boolean(v.json) },
       { env, fetchImpl, stdout: out, ...deps.doctorDeps },
     );
     return code;

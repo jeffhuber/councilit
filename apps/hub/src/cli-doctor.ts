@@ -8,12 +8,12 @@ import { HUB_VERSION } from './mcp.js';
 export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'info' | 'skip';
 export interface DoctorCheck { id: string; name: string; status: DoctorCheckStatus; summary: string; detail?: string; }
 export interface DoctorReport { ok: boolean; cliVersion: string; hubUrl: string; workspaceId: string; checkedAt: string; summary: Record<DoctorCheckStatus, number>; checks: DoctorCheck[]; }
-export interface DoctorOptions { hubUrl: string; explicitHub: boolean; allowInsecureHttp?: boolean; token?: string; workspaceId?: string; json?: boolean; }
+export interface DoctorOptions { hubUrl: string; explicitHub: boolean; allowInsecureHttp?: boolean; token?: string; workspaceId?: string; smoke?: boolean; json?: boolean; }
 export interface DoctorDeps {
   env?: Record<string, string | undefined>; fetchImpl?: typeof fetch; stdout?: (text: string) => void;
   nodeVersion?: string; cliVersion?: string; platform?: NodeJS.Platform; homeDir?: string;
   statFile?: (filePath: string) => Promise<{ mode: number; isFile: () => boolean } | null>;
-  hasBinary?: (name: string, pathEnv: string) => boolean; hubTimeoutMs?: number; ollamaTimeoutMs?: number;
+  hasBinary?: (name: string, pathEnv: string) => boolean; hubTimeoutMs?: number; ollamaTimeoutMs?: number; smokeTimeoutMs?: number;
 }
 
 const DEFAULT_OLLAMA_HOST = 'http://127.0.0.1:11434';
@@ -21,6 +21,7 @@ const WORKSPACE_RE = /^[a-z0-9](?:[a-z0-9]|_(?=[a-z0-9])){0,31}$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,20})?$/;
 const SCHEMA_RE = /^\d{3}_[a-z0-9_]{1,64}$/;
 const LOCAL_CLI_BINS = ['claude', 'agy', 'codex'] as const;
+const CORE_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
 const NonEmptyStr = z.string().trim().min(1);
 const AuthMeSchema = z.object({
   authenticated: z.literal(true),
@@ -33,8 +34,31 @@ const CapabilitiesSchema = z.object({
   effectiveHostedModels: z.object({ anthropic: NonEmptyStr, openai: NonEmptyStr, google: NonEmptyStr }),
   hostedProviders: z.object({ anthropic: z.boolean(), openai: z.boolean(), google: z.boolean() }).strict(),
   xaiConfigured: z.boolean().optional(),
-}).refine((d) => d.runnerOnline === d.runnerStatus.online);
+  xaiModel: NonEmptyStr.optional(),
+}).refine((d) => d.runnerOnline === d.runnerStatus.online && (!d.xaiConfigured || Boolean(d.xaiModel)));
+const OAuthMetaSchema = z.object({
+  issuer: NonEmptyStr,
+  authorization_endpoint: NonEmptyStr,
+  token_endpoint: NonEmptyStr,
+  registration_endpoint: NonEmptyStr,
+  code_challenge_methods_supported: z.array(z.string()).refine((a) => a.includes('S256')),
+}).refine((d) => {
+  try {
+    const iss = new URL(d.issuer);
+    if (iss.protocol !== 'https:' && iss.protocol !== 'http:') return false;
+    return [d.authorization_endpoint, d.token_endpoint, d.registration_endpoint].every((ep) => new URL(ep).origin === iss.origin);
+  } catch { return false; }
+});
 const OllamaTagsSchema = z.object({ models: z.array(z.object({ name: NonEmptyStr })) });
+const SmokeRowSchema = z.object({
+  provider: z.enum(['anthropic', 'openai', 'google', 'xai']),
+  source: z.enum(['direct', 'vercel_ai_gateway', 'openrouter']),
+  mode: z.literal('json'),
+  model: NonEmptyStr,
+  ok: z.boolean(),
+  latencyMs: z.number().finite().min(0),
+  detail: z.string(),
+});
 const KNOWN_ERROR_CODES = new Set(['unauthorized', 'forbidden', 'admin_required', 'invalid_workspace', 'forbidden_workspace', 'rate_limited']);
 const MAX_BODY_BYTES = 1_048_576;
 const STATUS_TAG: Record<DoctorCheckStatus, string> = { pass: 'PASS', warn: 'WARN', fail: 'FAIL', info: 'INFO', skip: 'SKIP' };
@@ -103,14 +127,15 @@ async function readBoundedBytes(res: Response, maxBytes: number): Promise<Uint8A
 }
 
 async function fetchJsonBounded(
-  fetchImpl: typeof fetch, url: string, timeoutMs: number, headers?: Record<string, string>,
+  fetchImpl: typeof fetch, url: string, timeoutMs: number,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
 ): Promise<{ ok: true; status: number; resOk: boolean; headers: Headers; json: Record<string, unknown> | null } | { ok: false; reason: string }> {
   const controller = new AbortController();
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
   timer.unref?.();
   try {
-    const res = await fetchImpl(url, { method: 'GET', headers, redirect: 'error', signal: controller.signal });
+    const res = await fetchImpl(url, { method: init.method ?? 'GET', headers: init.headers, body: init.body, redirect: 'error', signal: controller.signal });
     const buf = await readBoundedBytes(res, MAX_BODY_BYTES);
     if (!buf) return { ok: false, reason: 'response exceeded size limit' };
     let json: Record<string, unknown> | null = null;
@@ -174,34 +199,45 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
   else if (hubVersion === cliVersion) add('version_drift', 'Version alignment', 'pass', `CLI v${cliVersion} matches Hub v${hubVersion}`);
   else add('version_drift', 'Version alignment', 'warn', `Version drift: CLI v${cliVersion} vs Hub v${hubVersion}`, 'Upgrade your local CLI/runner or redeploy Hub so versions match.');
 
-  // 3. Bearer-token auth (/auth/me -> owner_key) & /api/capabilities
+  // 3. OAuth 2.1 DCR discovery (/.well-known/oauth-authorization-server)
+  if (!hubReachable) add('oauth_discovery', 'OAuth discovery', 'skip', 'Skipped (Hub unreachable)');
+  else {
+    const oauthRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/.well-known/oauth-authorization-server`, hubTimeoutMs);
+    const parsedOAuth = oauthRes.ok && oauthRes.resOk ? OAuthMetaSchema.safeParse(oauthRes.json) : null;
+    if (!oauthRes.ok) add('oauth_discovery', 'OAuth discovery', 'fail', `OAuth discovery request failed (${oauthRes.reason})`);
+    else if (!parsedOAuth?.success || parsedOAuth.data.issuer.replace(/\/+$/, '') !== hubUrl) add('oauth_discovery', 'OAuth discovery', 'fail', `Invalid or mismatched OAuth 2.1 metadata (HTTP ${oauthRes.status})`);
+    else add('oauth_discovery', 'OAuth discovery', 'pass', `OAuth 2.1 DCR ready (${parsedOAuth.data.issuer})`);
+  }
+
+  // 4. Bearer-token auth (/auth/me -> owner_key) & /api/capabilities
   const addAuth = (status: DoctorCheckStatus, summary: string, detail?: string) => add('auth_capabilities', 'Auth & capabilities', status, summary, detail);
   const explicitToken = opts.token?.trim() || env.COUNCIL_API_TOKEN?.trim() || env.COUNCIL_TOKEN?.trim() || '';
   const ownerFallback = (env.COUNCIL_OWNER_KEY ?? '').trim();
   const ownerBlocked = !explicitToken && Boolean(ownerFallback) && !opts.explicitHub;
   const effectiveToken = ownerBlocked ? '' : (explicitToken || ownerFallback);
-  await (async () => {
-    if (ownerBlocked) return addAuth('fail', 'Refusing to send COUNCIL_OWNER_KEY to default public Hub.', 'Pass --token / set COUNCIL_TOKEN (or COUNCIL_API_TOKEN), or specify --hub / COUNCIL_HUB_URL.');
-    if (!effectiveToken) return addAuth('warn', 'No auth token configured; skipped authenticated capabilities check.', 'Pass --token <token> or set COUNCIL_TOKEN / COUNCIL_API_TOKEN.');
-    if (!hubReachable) return addAuth('skip', 'Skipped (Hub unhealthy/unreachable)');
+  const authResult = await (async (): Promise<{ caps: z.infer<typeof CapabilitiesSchema> | null; isAdmin: boolean }> => {
+    if (ownerBlocked) { addAuth('fail', 'Refusing to send COUNCIL_OWNER_KEY to default public Hub.', 'Pass --token / set COUNCIL_TOKEN (or COUNCIL_API_TOKEN), or specify --hub / COUNCIL_HUB_URL.'); return { caps: null, isAdmin: false }; }
+    if (!effectiveToken) { addAuth('warn', 'No auth token configured; skipped authenticated capabilities check.', 'Pass --token <token> or set COUNCIL_TOKEN / COUNCIL_API_TOKEN.'); return { caps: null, isAdmin: false }; }
+    if (!hubReachable) { addAuth('skip', 'Skipped (Hub unhealthy/unreachable)'); return { caps: null, isAdmin: false }; }
     const authHeaders = { Authorization: `Bearer ${effectiveToken}` };
-    const meRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/auth/me`, hubTimeoutMs, authHeaders);
+    const meRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/auth/me`, hubTimeoutMs, { headers: authHeaders });
     const parsedMe = meRes.ok && meRes.resOk ? AuthMeSchema.safeParse(meRes.json) : null;
-    if (!meRes.ok) return addAuth('fail', `Auth verification failed (${meRes.reason})`);
-    if (!parsedMe?.success) return addAuth('fail', 'Bearer token rejected or non-owner_key /auth/me response from Hub.');
-    const capRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/capabilities?workspace=${encodeURIComponent(workspaceId)}`, hubTimeoutMs, authHeaders);
-    if (!capRes.ok) return addAuth('fail', `Capabilities request failed (${capRes.reason})`);
-    if (!capRes.resOk || !capRes.json) return addAuth('fail', `Authentication failed (HTTP ${capRes.status}${safeErrorCode(capRes.json) ? `: ${safeErrorCode(capRes.json)}` : ''})`);
-    if (capRes.json.runnerStatus === undefined) return addAuth('fail', 'Token rejected by Hub (unauthenticated /api/capabilities response).');
-    if (capRes.json.effectiveHostedModels === undefined) return addAuth('fail', `Workspace "${workspaceId}" is not authorized for this token.`);
+    if (!meRes.ok) { addAuth('fail', `Auth verification failed (${meRes.reason})`); return { caps: null, isAdmin: false }; }
+    if (!parsedMe?.success) { addAuth('fail', 'Bearer token rejected or non-owner_key /auth/me response from Hub.'); return { caps: null, isAdmin: false }; }
+    const capRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/capabilities?workspace=${encodeURIComponent(workspaceId)}`, hubTimeoutMs, { headers: authHeaders });
+    if (!capRes.ok) { addAuth('fail', `Capabilities request failed (${capRes.reason})`); return { caps: null, isAdmin: false }; }
+    if (!capRes.resOk || !capRes.json) { addAuth('fail', `Authentication failed (HTTP ${capRes.status}${safeErrorCode(capRes.json) ? `: ${safeErrorCode(capRes.json)}` : ''})`); return { caps: null, isAdmin: false }; }
+    if (capRes.json.runnerStatus === undefined) { addAuth('fail', 'Token rejected by Hub (unauthenticated /api/capabilities response).'); return { caps: null, isAdmin: false }; }
+    if (capRes.json.effectiveHostedModels === undefined) { addAuth('fail', `Workspace "${workspaceId}" is not authorized for this token.`); return { caps: null, isAdmin: false }; }
     const parsedCaps = CapabilitiesSchema.safeParse(capRes.json);
-    if (!parsedCaps.success) return addAuth('fail', 'Malformed /api/capabilities payload from Hub.');
+    if (!parsedCaps.success) { addAuth('fail', 'Malformed /api/capabilities payload from Hub.'); return { caps: null, isAdmin: false }; }
     const caps = parsedCaps.data;
     const hostedCount = Object.values(caps.hostedProviders).filter(Boolean).length + (caps.xaiConfigured ? 1 : 0);
     const ready = !caps.needsBootstrap && (caps.runnerOnline || hostedCount > 0);
     addAuth(ready ? 'pass' : 'warn',
       `Authenticated; runner ${caps.runnerOnline ? 'online' : 'offline'}; ${hostedCount} hosted provider(s)${caps.needsBootstrap ? '; Hub needs bootstrap' : ''}`,
       ready ? undefined : 'Connect a local runner or configure a hosted provider for this workspace.');
+    return { caps, isAdmin: parsedMe.data.user.isAdmin };
   })();
 
   // 4. Local runner config permissions (metadata only, never reads contents)
@@ -234,6 +270,33 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     else if (!parsedTags?.success) add('local_ollama', 'Local Ollama', 'warn', `Unexpected non-Ollama response at ${ollamaCheck.origin}/api/tags (malformed models list)`);
     else add('local_ollama', 'Local Ollama', 'pass', `Reachable at ${ollamaCheck.origin} (${parsedTags.data.models.length} model(s))`);
   }
+
+  // 6. Opt-in hosted provider smoke check (--smoke; trusts authenticated Hub routing, verifies configured vendors and models)
+  const addSmoke = (status: DoctorCheckStatus, summary: string, detail?: string) => add('provider_smoke', 'Provider smoke', status, summary, detail);
+  await (async () => {
+    if (!opts.smoke) return addSmoke('skip', 'Skipped (pass --smoke to probe hosted providers)');
+    if (!effectiveToken || !authResult.caps || !authResult.isAdmin) return addSmoke('fail', '--smoke requires a verified owner_key Hub admin token.');
+    const smokeRes = await fetchJsonBounded(fetchImpl, `${hubUrl}/api/settings/smoke-providers`, deps.smokeTimeoutMs ?? 30_000, {
+      method: 'POST', headers: { Authorization: `Bearer ${effectiveToken}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ workspaceId }),
+    });
+    if (!smokeRes.ok) return addSmoke('fail', `Provider smoke request failed (${smokeRes.reason})`);
+    if (!smokeRes.resOk || !Array.isArray(smokeRes.json?.results)) return addSmoke('fail', `Provider smoke failed (HTTP ${smokeRes.status}${safeErrorCode(smokeRes.json) ? `: ${safeErrorCode(smokeRes.json)}` : ''})`);
+    if (smokeRes.json.workspaceId !== workspaceId) return addSmoke('fail', 'Provider smoke returned mismatched workspace.');
+    const parsedRows = z.array(SmokeRowSchema).safeParse(smokeRes.json.results);
+    if (!parsedRows.success) return addSmoke('fail', 'Provider smoke returned malformed result entries.');
+    const rows = parsedRows.data, byProvider = new Map(rows.map((r) => [r.provider, r]));
+    if (byProvider.size !== rows.length) return addSmoke('fail', 'Provider smoke returned duplicate provider entries.');
+    if (rows.length === 0) return addSmoke('fail', 'No hosted providers configured or returned by smoke check.');
+    const caps = authResult.caps;
+    const mismatch = CORE_PROVIDERS.some((p) => {
+      const row = byProvider.get(p);
+      return caps.hostedProviders[p] ? (!row || row.model !== caps.effectiveHostedModels[p]) : Boolean(row);
+    }) || (caps.xaiConfigured ? (!byProvider.has('xai') || byProvider.get('xai')?.model !== caps.xaiModel) : byProvider.has('xai'));
+    if (mismatch) return addSmoke('fail', 'Provider smoke results did not match configured workspace providers.');
+    const passed = rows.filter((r) => r.ok).length;
+    addSmoke(passed === rows.length ? 'pass' : 'fail', `${passed}/${rows.length} hosted provider(s) passed smoke check`,
+      rows.map((r) => `${r.provider}:${r.ok ? 'pass' : 'fail'}(${r.source},${r.latencyMs}ms)`).join(', '));
+  })();
 
   const summary: Record<DoctorCheckStatus, number> = { pass: 0, warn: 0, fail: 0, info: 0, skip: 0 };
   for (const c of checks) summary[c.status] += 1;
