@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join, resolve as resolvePath } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 import { WORKSPACE_ID_PATTERN } from '@councilit/shared';
 import { isExecutableInPath, probeLocalCapabilities, validateLoopbackOllamaHost } from './ollama.js';
 import {
@@ -25,7 +25,18 @@ const HUB_HEALTH_TIMEOUT_MS = 8_000;
 const MAX_HEALTH_BODY_BYTES = 64 * 1024;
 const isLoopbackHost = (host: string): boolean => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host.toLowerCase());
 const normVer = (v: string): string => v.trim().replace(/^v/i, '').trim();
-const normPath = (p?: string): string | null => (p?.trim() ? resolvePath(p.trim()) : null);
+const normPath = (p?: string): string | null => {
+  if (!p?.trim()) return null;
+  let cur = resolvePath(p.trim());
+  const tail: string[] = [];
+  for (;;) {
+    try { return join(realpathSync(cur), ...tail.reverse()); } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolvePath(p.trim());
+      tail.push(basename(cur)); cur = parent;
+    }
+  }
+};
 const defaultStatMode = (p: string): number | null => { try { const st = statSync(p); return st.isFile() ? st.mode & 0o777 : null; } catch { return null; } };
 const defaultReadTextFile = (p: string): string | null => { try { return readFileSync(p, 'utf8'); } catch { return null; } };
 
@@ -84,9 +95,10 @@ async function checkHubHealth(
   const parsedWsUrl = tryUrl(rawHubWs);
   if (!parsedWsUrl) return make('fail', 'Invalid Hub WebSocket URL (COUNCIL_HUB_WS_URL / paired hubWsUrl).');
   if (hasExtras(parsedWsUrl)) return make('fail', 'Hub WebSocket URL must not contain credentials, query strings, or fragments.');
-  const wsSecureOk = parsedWsUrl.protocol === 'wss:' ||
-    (parsedWsUrl.protocol === 'ws:' && parsedHubUrl.protocol === 'http:' && isLoopbackHost(parsedWsUrl.hostname));
-  if (!wsSecureOk) return make('fail', `Refusing insecure or non-WebSocket Hub WS URL '${parsedWsUrl.protocol}//${parsedWsUrl.host}' (use wss:// or loopback ws://).`);
+  const expectedWsProto = parsedHubUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (parsedWsUrl.protocol !== expectedWsProto) {
+    return make('fail', `Hub WS protocol '${parsedWsUrl.protocol}' does not match Hub HTTP protocol '${parsedHubUrl.protocol}' (expected '${expectedWsProto}').`);
+  }
   const expectedWsPath = `${parsedHubUrl.pathname.replace(/\/+$/, '')}/ws/runner`;
   if (parsedWsUrl.host.toLowerCase() !== parsedHubUrl.host.toLowerCase() || parsedWsUrl.pathname !== expectedWsPath) {
     return make('fail', `Invalid Hub WS endpoint '${parsedWsUrl.host}${parsedWsUrl.pathname}' (expected '${parsedHubUrl.host}${expectedWsPath}').`);
@@ -241,31 +253,36 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
   const codexAuth = availableClis.includes('codex') ? inspectCodexAuth(workspaceId, env, readText) : { ok: true };
   if (!workspaceValid) {
     add('workspace_isolation', 'Workspace isolation', 'fail', 'Invalid workspace ID (must be 1-32 lowercase letters/digits with optional single interior underscores).');
-  } else if (workspaceId === 'personal') {
-    add('workspace_isolation', 'Workspace isolation', codexAuth.ok ? 'pass' : 'warn',
-      codexAuth.ok ? "Personal workspace ('personal') uses standard local CLI credentials." : "Personal workspace ('personal') uses standard local CLI credentials, but Codex subscription auth is unavailable (Codex turns fail closed).",
-      codexAuth.ok ? undefined : codexAuth.reason);
   } else {
+    const isPersonal = workspaceId === 'personal';
     const wsSeg = toWorkspaceEnvSegment(workspaceId);
     const otherHomes = new Set<string>(), otherCodex = new Set<string>(), otherClaude = new Set<string>();
-    const homeP = normPath(env.HOME);
-    if (homeP) { otherHomes.add(homeP); otherCodex.add(join(homeP, '.codex')); }
-    if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) otherClaude.add(env.CLAUDE_CODE_OAUTH_TOKEN.trim());
+    if (!isPersonal) {
+      const homeP = normPath(env.HOME);
+      if (homeP) { otherHomes.add(homeP); otherCodex.add(normPath(join(homeP, '.codex'))!); }
+      if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) otherClaude.add(env.CLAUDE_CODE_OAUTH_TOKEN.trim());
+    }
     for (const [k, v] of Object.entries(env)) {
       if (!v?.trim()) continue;
-      if (k.startsWith('COUNCIL_CLI_HOME_') && k !== `COUNCIL_CLI_HOME_${wsSeg}`) { const p = normPath(v); if (p) { otherHomes.add(p); otherCodex.add(join(p, '.codex')); } }
-      else if (k.startsWith('CODEX_HOME_') && k !== `CODEX_HOME_${wsSeg}`) { const p = normPath(v); if (p) otherCodex.add(p); }
-      else if (k.startsWith('CLAUDE_CODE_OAUTH_TOKEN_') && k !== `CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`) otherClaude.add(v.trim());
+      if (k.startsWith('COUNCIL_CLI_HOME_') && k !== `COUNCIL_CLI_HOME_${wsSeg}`) {
+        const p = normPath(v);
+        if (p) { otherHomes.add(p); otherCodex.add(normPath(join(p, '.codex'))!); }
+      } else if (k.startsWith('CODEX_HOME_') && k !== `CODEX_HOME_${wsSeg}`) {
+        const p = normPath(v);
+        if (p) otherCodex.add(p);
+      } else if (k.startsWith('CLAUDE_CODE_OAUTH_TOKEN_') && k !== `CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`) {
+        otherClaude.add(v.trim());
+      }
     }
-    const wsCliHome = normPath(env[`COUNCIL_CLI_HOME_${wsSeg}`]);
+    const wsCliHome = normPath(env[`COUNCIL_CLI_HOME_${wsSeg}`] ?? (isPersonal ? env.HOME : undefined));
     const wsCodexHome = normPath(resolveCodexSourceHome(workspaceId, env));
-    const wsClaude = env[`CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`]?.trim() ?? '';
+    const wsClaude = (env[`CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`] ?? (isPersonal ? env.CLAUDE_CODE_OAUTH_TOKEN : undefined))?.trim() ?? '';
     const sharedByCli: Record<string, boolean> = {
       claude: Boolean(wsClaude && otherClaude.has(wsClaude)),
       codex: Boolean(wsCodexHome && otherCodex.has(wsCodexHome)),
       agy: Boolean(wsCliHome && otherHomes.has(wsCliHome)),
     };
-    const configuredByCli: Record<string, boolean> = { claude: Boolean(wsClaude), codex: codexAuth.ok, agy: Boolean(wsCliHome) };
+    const configuredByCli: Record<string, boolean> = { claude: isPersonal || Boolean(wsClaude), codex: codexAuth.ok, agy: isPersonal || Boolean(wsCliHome) };
     const neededByCli: Record<string, string> = {
       claude: sharedByCli.claude ? `CLAUDE_CODE_OAUTH_TOKEN_${wsSeg} must not be shared with another workspace` : `CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}`,
       codex: sharedByCli.codex ? `Codex home for '${workspaceId}' must not be shared with another workspace` : (codexAuth.reason ?? `CODEX_HOME_${wsSeg} or COUNCIL_CLI_HOME_${wsSeg}`),
@@ -275,11 +292,12 @@ export async function runRunnerDoctor(argv: string[] = [], deps?: RunnerDoctorDe
     const shared = availableClis.filter((cli) => sharedByCli[cli]);
     const missing = availableClis.filter((cli) => !configuredByCli[cli] && !sharedByCli[cli]);
     if (availableClis.length === 0) {
-      add('workspace_isolation', 'Workspace isolation', ollamaOk ? 'pass' : 'warn',
-        ollamaOk ? `Workspace '${workspaceId}' has no subscription CLIs in PATH (Ollama-only).` : `Workspace '${workspaceId}' has no workspace-scoped CLI env vars set (CLI turns fail closed).`,
-        ollamaOk ? undefined : `Configure CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}, CODEX_HOME_${wsSeg}, and/or COUNCIL_CLI_HOME_${wsSeg}.`);
+      add('workspace_isolation', 'Workspace isolation', isPersonal || ollamaOk ? 'pass' : 'warn',
+        isPersonal ? "Personal workspace ('personal') uses standard local CLI credentials." : ollamaOk ? `Workspace '${workspaceId}' has no subscription CLIs in PATH (Ollama-only).` : `Workspace '${workspaceId}' has no workspace-scoped CLI env vars set (CLI turns fail closed).`,
+        isPersonal || ollamaOk ? undefined : `Configure CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}, CODEX_HOME_${wsSeg}, and/or COUNCIL_CLI_HOME_${wsSeg}.`);
     } else if (shared.length === 0 && missing.length === 0) {
-      add('workspace_isolation', 'Workspace isolation', 'pass', `Workspace '${workspaceId}' has isolated CLI config for all available CLIs (${covered.join(', ')}).`);
+      add('workspace_isolation', 'Workspace isolation', 'pass',
+        isPersonal ? "Personal workspace ('personal') uses standard local CLI credentials." : `Workspace '${workspaceId}' has isolated CLI config for all available CLIs (${covered.join(', ')}).`);
     } else {
       const issues = [missing.length ? `missing usable credentials for ${missing.join(', ')} (fail closed)` : '', shared.length ? `credentials shared with another workspace for ${shared.join(', ')}` : ''].filter(Boolean).join('; ');
       add('workspace_isolation', 'Workspace isolation', 'warn',

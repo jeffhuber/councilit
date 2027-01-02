@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHubApp, type HubInstance } from '../src/server.js';
 import { MemoryCouncilStore } from '../src/store.js';
@@ -86,6 +89,9 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     expect(chk(await runRunnerDoctor([], makeDeps({
       env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/ws/runner/' },
     }).deps), 'hub_health')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'http://localhost:8787', COUNCIL_HUB_WS_URL: 'wss://localhost:8787/ws/runner' },
+    }).deps), 'hub_health')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_RUNNER_WORKSPACE: 'bad-slug' } }).deps), 'workspace_isolation')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: '' }, isExecutable: () => true }).deps), 'ollama')?.status).toBe('fail');
     expect(chk(await runRunnerDoctor([], makeDeps({ probeCapabilities: async () => ({ claude: true, agy: false, codex: false, ollama: false, ollamaModels: [] }) }).deps), 'ollama')?.status).toBe('warn');
@@ -149,8 +155,20 @@ describe('Milestone 15.2 councilit-runner doctor', () => {
     expect(validRun.output.join('\n')).not.toContain('codex_secret_tok');
 
     const rPersonalCodex = await runRunnerDoctor([], makeDeps({
-      env: { PATH: '/usr/bin', HOME: '/tmp/personal-home' }, probeCapabilities: withCodex, readTextFile: () => null,
+      env: { PATH: '/usr/bin', HOME: '/tmp/personal-home', COUNCIL_CLI_HOME_WORK: '/tmp/personal-home' }, probeCapabilities: withCodex, readTextFile: () => null,
     }).deps);
-    expect(chk(rPersonalCodex, 'workspace_isolation')?.status).toBe('warn');
+    expect([chk(rPersonalCodex, 'workspace_isolation')?.status, chk(rPersonalCodex, 'workspace_isolation')?.summary]).toEqual(['warn', expect.stringContaining('shared with another workspace')]);
+
+    // Symlinked credential home pointing at personal HOME must warn
+    const tmp = mkdtempSync(join(tmpdir(), 'ci-doc-sym-'));
+    try {
+      const linkHome = join(tmp, 'work-link');
+      symlinkSync(tmp, linkHome);
+      const rSym = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
+        env: { ...workEnv, HOME: tmp, COUNCIL_CLI_HOME_WORK: linkHome }, loadPairedConfig: workPaired, probeCapabilities: withCodex,
+        readTextFile: (p) => (p === join(linkHome, '.codex', 'auth.json') ? VALID_CODEX_AUTH : null),
+      }).deps);
+      expect(chk(rSym, 'workspace_isolation')?.status).toBe('warn');
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
   });
 });
