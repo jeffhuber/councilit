@@ -14,7 +14,7 @@ import type { CouncilStore } from './store.js';
 import { postWebhookNoRedirect, resolveSafeWebhookTarget, type HostLookup, type SafeWebhookTarget } from './webhook-safety.js';
 
 export interface RunnerCapabilities { claude: boolean; agy: boolean; codex: boolean; ollama: boolean; ollamaModels: string[]; }
-export interface RunnerStatus { online: boolean; version: string | null; hostname: string | null; connectedAt: string | null; capabilities: RunnerCapabilities | null; }
+export interface RunnerStatus { online: boolean; version: string | null; hostname: string | null; connectedAt: string | null; lastSeenAt?: string | null; capabilities: RunnerCapabilities | null; }
 
 export interface RunnerJobPayload {
   jobId: string;

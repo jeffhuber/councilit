@@ -1,6 +1,6 @@
 import React from 'react';
 import type { DecisionMemoryMatch } from '@councilit/shared';
-import { AlertTriangle, Cpu } from 'lucide-react';
+import { AlertTriangle, Cpu, ShieldCheck } from 'lucide-react';
 
 export interface SensitiveMatch {
   kind: string;
@@ -147,6 +147,32 @@ export function ComposerPiiGuardBanner({
         <button type="button" className="btn btn-ghost btn-sm" onClick={onDismiss}>
           Dismiss
         </button>
+      </div>
+    </div>
+  );
+}
+
+export function EvidencePiiDisclosure() {
+  return (
+    <div className="evidence-pii-disclosure" style={{ display: 'flex', alignItems: 'flex-start', gap: 6, fontSize: 11.5, color: 'var(--muted)', lineHeight: 1.45, marginTop: 6 }}>
+      <ShieldCheck size={12} style={{ color: 'var(--muted)', flexShrink: 0, marginTop: 2 }} />
+      <span>Text and extracted PDF text are scanned for secrets/PII before sending. Images and non-text/scanned PDF layers are not OCR-scanned.</span>
+    </div>
+  );
+}
+
+export function HostedSpendPausedBanner({ globalDailyCapUsd, powerUserMode }: { globalDailyCapUsd?: number; powerUserMode: boolean }) {
+  const capText = typeof globalDailyCapUsd === 'number' && Number.isFinite(globalDailyCapUsd) ? ` ($${globalDailyCapUsd.toFixed(2)}/day)` : '';
+  return (
+    <div role="status" className="card-subtle" style={{ borderColor: 'var(--warn)', background: 'var(--warn-bg)', display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12.5 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600, color: 'var(--warn)' }}>
+        <AlertTriangle size={14} />
+        Hosted cloud models are paused for today
+      </div>
+      <div style={{ color: 'var(--ink-secondary)', lineHeight: 1.45 }}>
+        {powerUserMode
+          ? `Hosted cloud seats reached today’s shared daily spend safety limit${capText}. Switch Panel Fleet to Local Runner CLIs, Local Ollama, or Connected MCP Seats to continue now, or wait for the rolling 24-hour window to reset.`
+          : `Hosted AI models reached today’s shared daily spend safety limit${capText}. New councils will resume automatically once the rolling 24-hour window resets.`}
       </div>
     </div>
   );

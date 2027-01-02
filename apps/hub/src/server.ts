@@ -506,23 +506,46 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
     let runnerStatus: RunnerStatus | undefined;
     let effectiveHostedModels: { anthropic: string; openai: string; google: string } | undefined;
     let googleDocsConnected: boolean | undefined;
+    let hostedSpendLimits: { workspaceDailyCapUsd: number; globalDailyCapUsd: number; globalDailyCapReached: boolean } | undefined;
     if (user) {
       const requestedWs = req.query.workspace ? String(req.query.workspace).trim().toLowerCase() : undefined;
       const allowedRequestedWs = requestedWs && user.allowedWorkspaces.includes(requestedWs as WorkspaceId) ? (requestedWs as WorkspaceId) : null;
+      const targetWs = allowedRequestedWs ?? user.allowedWorkspaces[0] ?? null;
       if (allowedRequestedWs) {
         runnerStatus = runnerBroker.getStatus!(allowedRequestedWs);
       } else if (requestedWs) {
         runnerStatus = offlineRunnerStatus();
       } else {
         const onlineWs = user.allowedWorkspaces.find((ws) => runnerBroker.isOnline(ws));
-        runnerStatus = onlineWs ? runnerBroker.getStatus!(onlineWs) : offlineRunnerStatus();
+        runnerStatus = onlineWs
+          ? runnerBroker.getStatus!(onlineWs)
+          : targetWs
+            ? runnerBroker.getStatus!(targetWs)
+            : offlineRunnerStatus();
+      }
+      if (!runnerStatus.online && !runnerStatus.lastSeenAt && targetWs && (!requestedWs || allowedRequestedWs)) {
+        const tokens = await store.listRunnerTokens(targetWs).catch(() => []);
+        const latestSeen = tokens.map((t) => t.lastSeenAt).filter((ts): ts is string => Boolean(ts)).sort().at(-1);
+        if (latestSeen) runnerStatus = { ...runnerStatus, lastSeenAt: latestSeen };
       }
       runnerOnline = runnerStatus.online;
       if (!requestedWs || allowedRequestedWs) {
-        const targetWs = allowedRequestedWs ?? user.allowedWorkspaces[0] ?? 'personal';
-        effectiveHostedModels = await cloudSeats.getEffectiveModels(targetWs);
-        googleDocsConnected = (await getWorkspaceGoogleDocsStatus(store, targetWs, gdocsOpts).catch(() => ({ connected: false }))).connected;
+        const settingsWs = targetWs ?? 'personal';
+        effectiveHostedModels = await cloudSeats.getEffectiveModels(settingsWs);
+        googleDocsConnected = (await getWorkspaceGoogleDocsStatus(store, settingsWs, gdocsOpts).catch(() => ({ connected: false }))).connected;
       } else googleDocsConnected = false;
+      try {
+        const globalDailyCapUsd = cloudSeats.getDailySpendCapUsd();
+        const workspaceDailyCapUsd = cloudSeats.getWorkspaceDailySpendCapUsd();
+        const globalSpendLast24h = await store.getGlobalHostedSpendLast24h();
+        hostedSpendLimits = {
+          workspaceDailyCapUsd,
+          globalDailyCapUsd,
+          globalDailyCapReached: globalSpendLast24h >= globalDailyCapUsd,
+        };
+      } catch {
+        hostedSpendLimits = undefined;
+      }
     }
     res.json({
       googleSignInEnabled: auth.isGoogleSignInEnabled(),
@@ -532,6 +555,7 @@ export function createHubApp(options: HubOptions = {}): HubInstance {
       ...(runnerStatus ? { runnerStatus } : {}),
       ...(effectiveHostedModels ? { effectiveHostedModels } : {}),
       ...(googleDocsConnected !== undefined ? { googleDocsConnected } : {}),
+      ...(hostedSpendLimits ? { hostedSpendLimits } : {}),
       hostedProviders: cloudSeats.getConfiguredProviders(),
       hostedProviderSources: cloudSeats.getProviderSources(),
       ...(cloudSeats.isVendorConfigured('xai')

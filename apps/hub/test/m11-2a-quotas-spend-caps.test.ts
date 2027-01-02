@@ -65,6 +65,14 @@ describe('M11.2a — Per-User Quotas & Global $50/day Hub Spend Circuit Breaker'
     expect((await hub.store.getUserQuota('beta@example.com'))?.spendUsd).toBe(20);
     expect((await startCouncil('CI-Q5', 2)).status).toBe(402);
 
+    // /api/capabilities exposes non-sensitive hostedSpendLimits only when authenticated (never raw spend totals)
+    const unauthCaps = (await (await fetch(`${base}/api/capabilities`)).json()) as Record<string, unknown>;
+    expect('hostedSpendLimits' in unauthCaps).toBe(false);
+    const beforeCap = (await (await fetch(`${base}/api/capabilities?workspace=u_beta01`, { headers: { Cookie: betaCookie } })).json()) as {
+      hostedSpendLimits?: Record<string, unknown>;
+    };
+    expect(beforeCap.hostedSpendLimits).toEqual({ workspaceDailyCapUsd: 10, globalDailyCapUsd: 50, globalDailyCapReached: false });
+
     // Additional $30 global spend trips $50/day Hub circuit breaker fail-closed (503) even for admin
     await hub.store.recordHostedSpend({ workspaceId: 'personal', councilId: 'CI-ADM', costUsd: 30 });
     expect(await hub.store.getGlobalHostedSpendLast24h()).toBe(50);
@@ -78,5 +86,22 @@ describe('M11.2a — Per-User Quotas & Global $50/day Hub Spend Circuit Breaker'
     });
     expect(dailyBlocked.status).toBe(503);
     expect(((await dailyBlocked.json()) as { error: string }).error).toBe('hub_daily_spend_cap_reached');
+
+    const betaCaps = (await (await fetch(`${base}/api/capabilities?workspace=u_beta01`, { headers: { Cookie: betaCookie } })).json()) as {
+      hostedSpendLimits?: Record<string, unknown>;
+      runnerStatus?: { online: boolean; lastSeenAt?: string | null };
+    };
+    expect(betaCaps.hostedSpendLimits).toEqual({ workspaceDailyCapUsd: 10, globalDailyCapUsd: 50, globalDailyCapReached: true });
+    expect(Object.keys(betaCaps.hostedSpendLimits ?? {}).sort()).toEqual(['globalDailyCapReached', 'globalDailyCapUsd', 'workspaceDailyCapUsd']);
+    expect(betaCaps.runnerStatus).toMatchObject({ online: false, lastSeenAt: null });
+
+    // Paired runner token lastSeenAt surfaces when runner is offline for its workspace
+    const seenAt = '2027-01-02T09:15:00.000Z';
+    await hub.store.saveRunnerToken({
+      id: 'rt_seen_1', tokenHash: 'hash_seen_1', workspaceId: 'u_beta01', label: 'Mac Studio',
+      createdBy: 'beta@example.com', revokedAt: null, lastSeenAt: seenAt, createdAt: now,
+    });
+    const betaCapsWithSeen = (await (await fetch(`${base}/api/capabilities?workspace=u_beta01`, { headers: { Cookie: betaCookie } })).json()) as { runnerStatus?: { online: boolean; lastSeenAt?: string | null } };
+    expect(betaCapsWithSeen.runnerStatus).toMatchObject({ online: false, lastSeenAt: seenAt });
   });
 });

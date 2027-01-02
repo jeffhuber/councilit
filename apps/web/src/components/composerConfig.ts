@@ -16,7 +16,14 @@ export interface CapabilitiesInfo {
     online: boolean;
     version?: string | null;
     hostname?: string | null;
+    connectedAt?: string | null;
+    lastSeenAt?: string | null;
     capabilities?: { claude?: boolean; agy?: boolean; codex?: boolean; ollama?: boolean; ollamaModels?: string[] } | null;
+  };
+  hostedSpendLimits?: {
+    workspaceDailyCapUsd: number;
+    globalDailyCapUsd: number;
+    globalDailyCapReached: boolean;
   };
 }
 

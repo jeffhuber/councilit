@@ -41,7 +41,7 @@ import {
   VISION_MIME_SET,
   type PendingAttachment,
 } from './composerAttachments';
-import { ComposerMemoryPreview, ComposerOllamaPanel, ComposerPiiGuardBanner, type SensitiveMatch } from './ComposerSubPanels';
+import { ComposerMemoryPreview, ComposerOllamaPanel, ComposerPiiGuardBanner, EvidencePiiDisclosure, HostedSpendPausedBanner, type SensitiveMatch } from './ComposerSubPanels';
 
 export { deriveDecisionTitle };
 export type { CapabilitiesInfo, HostedProviderSource };
@@ -144,6 +144,8 @@ export function NewCouncilComposer({
     quota &&
       (remainingCouncils === 0 || (effectivePreset === 'hosted_cloud' && remainingCreditUsd !== null && remainingCreditUsd <= 0)),
   );
+  const hostedSpendLimits = capabilities?.hostedSpendLimits ?? null;
+  const hostedPausedByDailyCap = Boolean(hostedSpendLimits?.globalDailyCapReached && effectivePreset === 'hosted_cloud');
   useEffect(() => {
     if (initialDraft?.trim()) {
       setProblem((prev) => (prev.trim() ? prev : initialDraft.trim()));
@@ -471,6 +473,10 @@ export function NewCouncilComposer({
       setErrorMsg('You have used your introductory beta credits. Contact the Hub owner for more beta access.');
       return;
     }
+    if (hostedPausedByDailyCap) {
+      setErrorMsg('Hosted cloud models reached today’s shared daily spend safety limit. Please try again after the rolling 24-hour window resets.');
+      return;
+    }
     if (effectivePreset === 'hosted_cloud' && !hostedAvailable) {
       setErrorMsg('Hosted AI models are currently unavailable on this Hub. Ask the Hub owner to configure provider keys or enable Power User Mode in Settings.');
       return;
@@ -594,8 +600,8 @@ export function NewCouncilComposer({
           <div style={{ marginTop: 8 }}>
             <span className={`pill ${quotaExhausted ? 'pill-warn' : 'pill-ok'}`} style={{ fontSize: 11.5 }}>
               {quotaExhausted
-                ? 'Introductory beta credits used'
-                : `${remainingCouncils} of ${quota.maxCouncils} free beta councils remaining`}
+                ? `Introductory beta credits used · $${(remainingCreditUsd ?? 0).toFixed(2)} credit left`
+                : `${remainingCouncils} of ${quota.maxCouncils} free beta councils remaining · $${(remainingCreditUsd ?? 0).toFixed(2)} credit left`}
             </span>
           </div>
         )}
@@ -696,6 +702,7 @@ export function NewCouncilComposer({
               </span>
             )}
           </div>
+          <EvidencePiiDisclosure />
           {attachments.length > 0 && (
             <div className="attach-strip" style={{ marginTop: 8 }}>
               {attachments.map((att, idx) => (
@@ -863,12 +870,19 @@ export function NewCouncilComposer({
                 $0 local inference · Zero cloud LLM APIs
               </span>
             )}
-            <button type="submit" className="btn btn-primary" disabled={quotaExhausted || submitting || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle'}>
-              {voiceState !== 'idle' ? (voiceState === 'listening' ? 'Stop voice to convene' : 'Transcribing voice...') : extractingVideo > 0 ? 'Extracting video frames...' : preparingFiles > 0 ? 'Preparing files...' : submitting ? 'Starting Council...' : powerUserMode ? 'Convene Council' : 'Ask the Council'}
+            <button type="submit" className="btn btn-primary" disabled={quotaExhausted || hostedPausedByDailyCap || submitting || preparingFiles > 0 || extractingVideo > 0 || voiceState !== 'idle'}>
+              {voiceState !== 'idle' ? (voiceState === 'listening' ? 'Stop voice to convene' : 'Transcribing voice...') : extractingVideo > 0 ? 'Extracting video frames...' : preparingFiles > 0 ? 'Preparing files...' : submitting ? 'Starting Council...' : hostedPausedByDailyCap ? 'Hosted Models Paused' : powerUserMode ? 'Convene Council' : 'Ask the Council'}
               <ArrowRight size={14} />
             </button>
           </div>
         </div>
+
+        {hostedPausedByDailyCap && (
+          <HostedSpendPausedBanner
+            globalDailyCapUsd={hostedSpendLimits?.globalDailyCapUsd}
+            powerUserMode={powerUserMode}
+          />
+        )}
 
         {includeDecisionMemory && memoryMatches.length > 0 && attachments.length < MAX_ATTACHMENTS_PER_COUNCIL && (
           <ComposerMemoryPreview matches={memoryMatches} />
