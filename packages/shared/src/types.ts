@@ -598,6 +598,7 @@ export interface Council {
   signOffs: Record<string, { draftHash: string; briefRevision: number; at: string }>;
   ownerQueue: OwnerQueueItem[];
   handoffs?: HandoffRecord[];
+  evidenceReconsiderations?: Array<{ id: string; briefRevision: number; evidenceRevision: number; draftVersion: number; mode: 'critiquing' | 'synthesizing'; targetSeatIds: string[]; attachmentIds: string[]; assignmentIndexStart: number }>;
   startIdempotencyKey?: string;
   startPayloadHash?: string;
   initiatingOrchestrator?: string;
