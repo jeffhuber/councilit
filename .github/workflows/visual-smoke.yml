@@ -43,6 +43,10 @@ jobs:
       - name: Run visual smoke checks
         run: npm run smoke:visual -- --out-dir artifacts/visual-smoke
 
+      - name: Run authenticated E2E smoke checks
+        id: e2e
+        run: npm run smoke:e2e -- --out-dir artifacts/e2e-smoke
+
       - name: Upload visual smoke screenshots
         if: always()
         uses: actions/upload-artifact@v7
@@ -50,4 +54,13 @@ jobs:
           name: visual-smoke-screenshots
           path: artifacts/visual-smoke/*.png
           retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload E2E failure screenshots
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: e2e-smoke-screenshots
+          path: artifacts/e2e-smoke/*.png
+          retention-days: 3
           if-no-files-found: ignore
