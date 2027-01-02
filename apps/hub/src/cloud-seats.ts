@@ -27,38 +27,30 @@ import {
 export { resolveModelRate };
 import type { StoredAttachmentFile } from './attachments.js';
 import { loadAttachmentsForSeat, type LoadedSeatAttachments } from './cloud-seats-media.js';
-import { callAnthropicProvider } from './providers/anthropic.js';
+import {
+  CHAIR_MAX_OUTPUT_TOKENS, CRITIC_MAX_OUTPUT_TOKENS, DESIGN_CHAIR_MAX_OUTPUT_TOKENS, DESIGN_PROPOSER_MAX_OUTPUT_TOKENS,
+  THOROUGH_CHAIR_MAX_OUTPUT_TOKENS, THOROUGH_CRITIC_MAX_OUTPUT_TOKENS, THOROUGH_PROPOSER_MAX_OUTPUT_TOKENS,
+  claimHostedSeatCall, executeHostedProviderCall, type HostedCallClaimResult,
+} from './cloud-seats-calls.js';
 import {
   MAX_OUTPUT_TOKENS,
-  VISION_IMAGE_TOKEN_ESTIMATE,
   appendClaimRelease,
-  estimateDocumentsTokens,
   estimateMaxCallCostUsd,
   extractJsonObject,
-  getOutstandingReservedUsd,
-  isClaimBlocked,
   parseCriticJson,
   parseProposerJson,
 } from './cloud-seats-helpers.js';
 import {
-  CHAIR_ANTHROPIC_TOOL,
-  CRITIC_ANTHROPIC_TOOL,
-  PROPOSER_ANTHROPIC_TOOL,
-  RUBRIC_ANTHROPIC_TOOL,
   WEB_GROUNDING_NOTE,
   appendSeatLimitation,
   classifyProviderLimitation,
   formatAttachedImageMeta,
   isWebGroundingAllowed,
   recordSeatEvidenceDelivery,
-  stripWebGroundingNote,
   type SeatEvidenceDeliveryRecord,
 } from './cloud-seats-schemas.js';
 
 export { estimateMaxCallCostUsd };
-import { callGatewayProvider } from './providers/gateway.js';
-import { callGeminiProvider } from './providers/gemini.js';
-import { buildOpenAiResponseFormat, callOpenAiProvider } from './providers/openai.js';
 import type { LlmCallResult, NativeDocumentPart, VisionImagePart } from './providers/types.js';
 import { runHostedProviderSmoke, type ProviderSmokeResult } from './provider-smoke.js';
 import {
@@ -87,15 +79,6 @@ export interface CloudProviderConfig {
 export const DEFAULT_HUB_DAILY_SPEND_CAP_USD = 50.0;
 
 const DEFAULT_LLM_TIMEOUT_MS = 60_000;
-const DESIGN_LLM_TIMEOUT_MS = 120_000;
-const THOROUGH_LLM_TIMEOUT_MS = 300_000;
-const CRITIC_MAX_OUTPUT_TOKENS = 2400;
-const CHAIR_MAX_OUTPUT_TOKENS = 3200;
-const THOROUGH_PROPOSER_MAX_OUTPUT_TOKENS = 8192;
-const THOROUGH_CRITIC_MAX_OUTPUT_TOKENS = 8192;
-const THOROUGH_CHAIR_MAX_OUTPUT_TOKENS = 16384;
-const DESIGN_PROPOSER_MAX_OUTPUT_TOKENS = 6400;
-const DESIGN_CHAIR_MAX_OUTPUT_TOKENS = 7200;
 const HOSTED_MAX_CRITIQUE_ROUNDS = 2; // Round-3 Cliff convergence guard
 
 const GEMINI_RESPONSE_SCHEMAS: Record<'proposer' | 'critic' | 'chair' | 'rubric', Record<string, unknown>> = {
@@ -440,114 +423,21 @@ export class HostedCloudSeatRunner {
     documents: NativeDocumentPart[] = [],
     maxOutputTokensOverride?: number,
   ): Promise<LlmCallResult> {
-    const norm = normalizeVendor(vendor);
-    const modelId = this.getModelForVendor(vendor, effectiveModels);
-    const signal = AbortSignal.timeout(
-      this.hasCustomTimeout
-        ? this.timeoutMs
-        : thorough || (maxOutputTokensOverride !== undefined && maxOutputTokensOverride > CHAIR_MAX_OUTPUT_TOKENS)
-          ? Math.max(this.timeoutMs, THOROUGH_LLM_TIMEOUT_MS)
-          : isDesign
-            ? Math.max(this.timeoutMs, DESIGN_LLM_TIMEOUT_MS)
-            : this.timeoutMs,
+    return executeHostedProviderCall(
+      {
+        timeoutMs: this.timeoutMs,
+        hasCustomTimeout: this.hasCustomTimeout,
+        fetchImpl: this.fetchImpl,
+        resolveProviderRoute: (v) => this.resolveProviderRoute(v),
+        geminiResponseSchemas: GEMINI_RESPONSE_SCHEMAS,
+      },
+      {
+        vendor, modelId: this.getModelForVendor(vendor, effectiveModels), systemPrompt, userPrompt, mode,
+        images, isDesign, useWebSearch, thorough, documents, maxOutputTokensOverride,
+      },
     );
-    const maxOutputTokens =
-      maxOutputTokensOverride ??
-      (mode === 'rubric'
-        ? RUBRIC_MAX_OUTPUT_TOKENS
-        : mode === 'chair'
-          ? (isDesign ? DESIGN_CHAIR_MAX_OUTPUT_TOKENS : thorough ? THOROUGH_CHAIR_MAX_OUTPUT_TOKENS : CHAIR_MAX_OUTPUT_TOKENS)
-          : mode === 'critic'
-            ? (thorough ? THOROUGH_CRITIC_MAX_OUTPUT_TOKENS : CRITIC_MAX_OUTPUT_TOKENS)
-            : (isDesign ? DESIGN_PROPOSER_MAX_OUTPUT_TOKENS : thorough ? THOROUGH_PROPOSER_MAX_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS));
-    const fallbackInputTokens =
-      systemPrompt.length +
-      userPrompt.length +
-      images.length * VISION_IMAGE_TOKEN_ESTIMATE +
-      estimateDocumentsTokens(documents) +
-      512;
-    const baseCtx = {
-      systemPrompt,
-      userPrompt,
-      maxOutputTokens,
-      fallbackInputTokens,
-      images,
-      documents,
-      useWebSearch,
-      thorough,
-      signal,
-      fetchImpl: this.fetchImpl,
-      stripWebGroundingNote,
-    };
-    if (norm === 'anthropic' || norm === 'openai' || norm === 'google' || norm === 'xai') {
-      const route = this.resolveProviderRoute(norm);
-      if (route.source === 'vercel_ai_gateway' || route.source === 'openrouter' || (norm === 'xai' && route.source === 'direct')) {
-        return callGatewayProvider(
-          norm === 'xai' && route.source === 'direct' ? 'xai_direct' : (route.source as 'vercel_ai_gateway' | 'openrouter'),
-          norm,
-          {
-            ...baseCtx,
-            apiKey: route.apiKey,
-            modelId,
-            estimateFallbackCostUsd: (p, usedSearch) =>
-              estimateMaxCallCostUsd(norm, modelId, systemPrompt, p, maxOutputTokens, images.length, usedSearch, thorough, documents),
-          },
-          mode,
-          isDesign,
-        );
-      }
-    }
-    if (norm === 'anthropic') {
-      const baseTool =
-        mode === 'rubric'
-          ? RUBRIC_ANTHROPIC_TOOL
-          : mode === 'chair'
-            ? CHAIR_ANTHROPIC_TOOL
-            : mode === 'critic'
-              ? CRITIC_ANTHROPIC_TOOL
-              : PROPOSER_ANTHROPIC_TOOL;
-      const tool =
-        isDesign && (mode === 'proposer' || mode === 'chair')
-          ? { ...baseTool, input_schema: { ...baseTool.input_schema, required: [...baseTool.input_schema.required, 'artifactHtml'] } }
-          : baseTool;
-      return callAnthropicProvider({
-        ...baseCtx,
-        apiKey: this.anthropicKey,
-        modelId,
-        tool,
-        estimateFallbackCostUsd: (p, usedSearch) =>
-          estimateMaxCallCostUsd('anthropic', modelId, systemPrompt, p, maxOutputTokens, images.length, usedSearch, thorough, documents),
-      });
-    }
-    if (norm === 'openai') {
-      return callOpenAiProvider({
-        ...baseCtx,
-        apiKey: this.openaiKey,
-        modelId,
-        responseFormat: buildOpenAiResponseFormat(mode, isDesign),
-        estimateFallbackCostUsd: (p, usedSearch) =>
-          estimateMaxCallCostUsd('openai', modelId, systemPrompt, p, maxOutputTokens, images.length, usedSearch, thorough, documents),
-      });
-    }
-    if (norm === 'google') {
-      const baseSchema = GEMINI_RESPONSE_SCHEMAS[mode] as { properties: Record<string, unknown>; required: string[] };
-      const responseSchema =
-        isDesign && (mode === 'proposer' || mode === 'chair')
-          ? { ...baseSchema, properties: { ...baseSchema.properties, artifactHtml: { type: 'STRING' } }, required: [...baseSchema.required, 'artifactHtml'] }
-          : baseSchema;
-      return callGeminiProvider({
-        ...baseCtx,
-        apiKey: this.geminiKey,
-        modelId,
-        responseSchema,
-        estimateFallbackCostUsd: (p, usedSearch) =>
-          estimateMaxCallCostUsd('google', modelId, systemPrompt, p, maxOutputTokens, images.length, usedSearch, thorough, documents),
-      });
-    }
-    throw new Error(`Unsupported hosted cloud vendor '${vendor}'.`);
   }
 
-  // Persist a CAS-guarded claim + aggregate reservation across Hub instances so concurrent replicas cannot duplicate or overspend paid calls.
   private async claimHostedCall(
     councilId: string,
     seatId: string,
@@ -555,83 +445,16 @@ export class HostedCloudSeatRunner {
     reserveCostUsd: number,
     validateFresh: (fresh: Council) => boolean,
     allowPaidOverride = false,
-  ): Promise<{ claimed: boolean; error?: string; permanentBudgetBlock?: boolean; transientReservationBlock?: boolean }> {
-    const snap = await this.store.getCouncil(councilId);
-    if (!snap) return { claimed: false };
-    const mapKey = `${councilId}:${claimKey}`;
-    const reservationId = `sp_${randomUUID().slice(0, 12)}`;
-    const reserved = await this.store.claimHostedSpendReservation({
-      reservationId,
-      workspaceId: snap.workspaceId,
-      councilId,
-      reserveUsd: reserveCostUsd,
-      dailyCapUsd: this.dailySpendCapUsd,
-    });
-    if (!reserved.ok) {
-      return {
-        claimed: false,
-        transientReservationBlock: true,
-        error:
-          reserved.code === 'daily_cap'
-            ? `Global Hub daily hosted spend cap ($${reserved.limitUsd.toFixed(2)}) reached.`
-            : `Workspace introductory credit cap ($${reserved.limitUsd.toFixed(2)}) reached.`,
-      };
-    }
-    this.activeSpendReservations.set(mapKey, reservationId);
-    let res: { claimed: boolean; error?: string; permanentBudgetBlock?: boolean; transientReservationBlock?: boolean } | null = null;
-    try {
-      res = await this.mutateCas<{ claimed: boolean; error?: string; permanentBudgetBlock?: boolean; transientReservationBlock?: boolean }>(
-      councilId,
-      'council.hosted_claim',
-      seatId,
-      (fresh) => {
-        if (fresh.paused || (!fresh.allowPaidCloudSeats && !allowPaidOverride)) {
-          return { persist: false, value: { claimed: false, error: 'council paused or paid seats disabled' } };
-        }
-        if (!validateFresh(fresh)) {
-          return { persist: false, value: { claimed: false } };
-        }
-        if (isClaimBlocked(fresh, claimKey)) {
-          return { persist: false, value: { claimed: false } };
-        }
-        const outstandingReservedUsd = getOutstandingReservedUsd(fresh);
-        try {
-          const budgetTarget = allowPaidOverride ? { ...fresh, allowPaidCloudSeats: true } : fresh;
-          assertWithinBudget(budgetTarget, outstandingReservedUsd + reserveCostUsd);
-        } catch (err) {
-          const soloExceedsCap = getCouncilSpentUsd(fresh) + reserveCostUsd > (fresh.budgetCapUsd ?? 0);
-          return {
-            persist: false,
-            value: {
-              claimed: false,
-              error: err instanceof Error ? err.message : String(err),
-              permanentBudgetBlock: soloExceedsCap,
-              transientReservationBlock: !soloExceedsCap && outstandingReservedUsd > 0,
-            },
-          };
-        }
-        fresh.handoffTrace.push({
-          id: `tr_${randomUUID().slice(0, 8)}`,
-          councilId,
-          seatId,
-          round: fresh.round,
-          stage: 'wake_sent',
-          detail: `${claimKey}|reserve=${reserveCostUsd.toFixed(6)}`,
-          createdAt: new Date().toISOString(),
-        });
-        return { persist: true, value: { claimed: true } };
+  ): Promise<HostedCallClaimResult> {
+    return claimHostedSeatCall(
+      {
+        store: this.store,
+        dailySpendCapUsd: this.dailySpendCapUsd,
+        activeSpendReservations: this.activeSpendReservations,
+        mutateCas: (id, eventType, actorSeatId, mutate) => this.mutateCas(id, eventType, actorSeatId, mutate),
       },
+      { councilId, seatId, claimKey, reserveCostUsd, validateFresh, allowPaidOverride },
     );
-    } catch (err) {
-      this.activeSpendReservations.delete(mapKey);
-      await this.store.settleHostedSpendReservation({ reservationId, workspaceId: snap.workspaceId, councilId, actualCostUsd: 0 }).catch(() => undefined);
-      throw err;
-    }
-    if (!res?.claimed) {
-      this.activeSpendReservations.delete(mapKey);
-      await this.store.settleHostedSpendReservation({ reservationId, workspaceId: snap.workspaceId, councilId, actualCostUsd: 0 }).catch(() => undefined);
-    }
-    return res ?? { claimed: false };
   }
 
   private async recordTrace(
