@@ -1,0 +1,53 @@
+name: Visual Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 14 * * 1' # Weekly Monday 14:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visual-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  visual-smoke:
+    name: Playwright Visual Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save --no-audit --no-fund --ignore-scripts playwright@1.66.1
+          npx --no-install playwright install --with-deps chromium
+
+      - name: Run visual smoke checks
+        run: npm run smoke:visual -- --out-dir artifacts/visual-smoke
+
+      - name: Upload visual smoke screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: visual-smoke-screenshots
+          path: artifacts/visual-smoke/*.png
+          retention-days: 14
+          if-no-files-found: ignore
