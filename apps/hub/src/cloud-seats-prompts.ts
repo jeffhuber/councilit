@@ -3,9 +3,13 @@ import {
   type Council,
   type DispositionInput,
 } from '@councilit/shared';
+import { hasZoomableEvidence } from './cloud-seats-evidence-zoom.js';
 import { extractJsonObject } from './cloud-seats-helpers.js';
 import type { LoadedSeatAttachments } from './cloud-seats-media.js';
 import { WEB_GROUNDING_NOTE, formatAttachedImageMeta } from './cloud-seats-schemas.js';
+
+export const EVIDENCE_ZOOM_HINT =
+  'Optional: to inspect specific pages or offsets of long/truncated PDFs or documents before finalizing, include "evidenceZoomRequests":[{"attachmentId":"att_...","pageRange":"2-4"}] or {"attachmentId":"att_...","offset":0,"limit":12000} (up to 2 requests) in your JSON response.';
 
 export interface HostedPromptPair {
   systemPrompt: string;
@@ -63,9 +67,11 @@ export interface ParsedHostedChairOutput {
 function buildEvidencePromptFields(
   attachments: LoadedSeatAttachments,
   useWebSearch: boolean,
+  zoomable = false,
 ): Record<string, unknown> {
   return {
     ...(useWebSearch ? { webGroundingNote: WEB_GROUNDING_NOTE } : {}),
+    ...(zoomable ? { evidenceZoomHint: EVIDENCE_ZOOM_HINT } : {}),
     ...(attachments.manifest.totalFiles > 0 ? { evidenceManifest: attachments.manifest } : {}),
     ...(attachments.images.length > 0 ? { attachedImages: formatAttachedImageMeta(attachments.images) } : {}),
     ...(attachments.documents.length > 0
@@ -101,7 +107,7 @@ export function buildHostedProposerPrompts(params: HostedProposerPromptParams): 
     briefRevision: view.briefRevision,
     pinnedBrief: view.pinnedBrief,
     ...(ownerSteering.length > 0 ? { ownerSteering } : {}),
-    ...buildEvidencePromptFields(attachments, useWebSearch),
+    ...buildEvidencePromptFields(attachments, useWebSearch, hasZoomableEvidence(council, seatId)),
   });
   return { systemPrompt, userPrompt };
 }
@@ -149,7 +155,7 @@ export function buildHostedCriticPrompts(params: HostedCriticPromptParams): Host
     briefRevision: view.briefRevision,
     pinnedBrief: view.pinnedBrief,
     ...(ownerSteering.length > 0 ? { ownerSteering } : {}),
-    ...buildEvidencePromptFields(attachments, useWebSearch),
+    ...buildEvidencePromptFields(attachments, useWebSearch, hasZoomableEvidence(council, seatId)),
     latestDraft: {
       version: latestDraft.version,
       draftHash: latestDraft.draftHash,

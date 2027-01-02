@@ -34,9 +34,16 @@ import {
   MAX_OUTPUT_TOKENS,
   appendClaimRelease,
   estimateMaxCallCostUsd,
+  extractJsonObject,
   parseCriticJson,
   parseProposerJson,
 } from './cloud-seats-helpers.js';
+import {
+  buildEvidenceZoomFollowUpPrompt,
+  hasZoomableEvidence,
+  parseEvidenceZoomRequests,
+  resolveHostedEvidenceZoomRequests,
+} from './cloud-seats-evidence-zoom.js';
 import {
   buildHostedChairPrompts,
   buildHostedChairRepairPrompt,
@@ -85,6 +92,15 @@ export const DEFAULT_HUB_DAILY_SPEND_CAP_USD = 50.0;
 const DEFAULT_LLM_TIMEOUT_MS = 60_000;
 const HOSTED_MAX_CRITIQUE_ROUNDS = 2; // Round-3 Cliff convergence guard
 
+const GEMINI_EVIDENCE_ZOOM_SCHEMA = {
+  type: 'ARRAY',
+  items: {
+    type: 'OBJECT',
+    properties: { attachmentId: { type: 'STRING' }, pageRange: { type: 'STRING' }, offset: { type: 'INTEGER' }, limit: { type: 'INTEGER' } },
+    required: ['attachmentId'],
+  },
+};
+
 const GEMINI_RESPONSE_SCHEMAS: Record<'proposer' | 'critic' | 'chair' | 'rubric', Record<string, unknown>> = {
   rubric: {
     type: 'OBJECT',
@@ -109,10 +125,7 @@ const GEMINI_RESPONSE_SCHEMAS: Record<'proposer' | 'critic' | 'chair' | 'rubric'
   },
   proposer: {
     type: 'OBJECT',
-    properties: {
-      summary: { type: 'STRING' },
-      body: { type: 'STRING' },
-    },
+    properties: { summary: { type: 'STRING' }, body: { type: 'STRING' }, evidenceZoomRequests: GEMINI_EVIDENCE_ZOOM_SCHEMA },
     required: ['summary', 'body'],
   },
   critic: {
@@ -121,6 +134,7 @@ const GEMINI_RESPONSE_SCHEMAS: Record<'proposer' | 'critic' | 'chair' | 'rubric'
       summary: { type: 'STRING' },
       body: { type: 'STRING' },
       signOff: { type: 'BOOLEAN' },
+      evidenceZoomRequests: GEMINI_EVIDENCE_ZOOM_SCHEMA,
       findings: {
         type: 'ARRAY',
         items: {
@@ -461,6 +475,89 @@ export class HostedCloudSeatRunner {
     );
   }
 
+  private async maybeRunEvidenceZoomFollowUp<T extends Record<string, unknown>>(params: {
+    councilId: string; snapshot: Council; seat: SeatConfig; mode: 'proposer' | 'critic';
+    sys: string; usr: string; outTokens: number; isDesign: boolean;
+    effectiveModels: { anthropic: string; openai: string; google: string; xai?: string };
+    cachedFiles: StoredAttachmentFile[]; claimKey: string; activeClaimKey: string | undefined;
+    incurredCostUsd: number; initialLlm: LlmCallResult; initialParsed: T;
+    parseOutput: (rawText: string) => ({ ok: true } & T) | { ok: false; error: string };
+    validateFresh: (fresh: Council) => boolean;
+  }): Promise<{ llm: LlmCallResult; parsed: T; incurredCostUsd: number; activeClaimKey: string | undefined; paused?: boolean; unresolvedZoom?: boolean }> {
+    const {
+      councilId, snapshot, seat, mode, sys, usr, outTokens, isDesign, effectiveModels,
+      cachedFiles, claimKey, activeClaimKey, incurredCostUsd, initialLlm, initialParsed, parseOutput, validateFresh,
+    } = params;
+    const keepInitial = (cost = incurredCostUsd, key = activeClaimKey, opts: { paused?: boolean; unresolvedZoom?: boolean } = {}) => ({
+      llm: initialLlm, parsed: initialParsed, incurredCostUsd: cost, activeClaimKey: key, ...opts,
+    });
+    const stripCites = normalizeVendor(seat.vendor) === 'anthropic';
+    const hasRawZoomField = (obj: Record<string, unknown> | null) =>
+      obj !== null && obj.evidenceZoomRequests !== undefined && obj.evidenceZoomRequests !== null &&
+      (!Array.isArray(obj.evidenceZoomRequests) || obj.evidenceZoomRequests.length > 0);
+    const rawInitial = extractJsonObject(initialLlm.text, stripCites);
+    if (!hasRawZoomField(rawInitial)) return keepInitial();
+    const requests = parseEvidenceZoomRequests(rawInitial);
+    if (!hasZoomableEvidence(snapshot, seat.seatId) || requests.length === 0) {
+      return keepInitial(incurredCostUsd, activeClaimKey, { unresolvedZoom: true });
+    }
+    const rawReqCount = Array.isArray(rawInitial?.evidenceZoomRequests) ? rawInitial.evidenceZoomRequests.length : 0;
+    const resolved = await resolveHostedEvidenceZoomRequests({
+      store: this.store, council: snapshot, seatId: seat.seatId, requests, cachedFiles,
+    });
+    if (!resolved.excerpts.some((e) => e.ok)) return keepInitial(incurredCostUsd, activeClaimKey, { unresolvedZoom: true });
+    const hasIncompleteExcerpts =
+      rawReqCount > requests.length ||
+      resolved.excerpts.some((e) => !e.ok || e.truncated || e.hasMore || (e.missingPages?.length ?? 0) > 0);
+
+    // Terminally release Call 1's claim before claiming :zoom1 (matching retry1) so concurrent replicas cannot launch duplicate paid calls.
+    await this.recordTrace(
+      councilId, seat.seatId, 'council.hosted_evidence_zoom',
+      `Fulfilling ${resolved.excerpts.length} evidence zoom request(s) (${resolved.deliveredAttachmentIds.join(', ')}).`,
+      incurredCostUsd, activeClaimKey,
+    );
+    const { ok: _ok, ...previousResponse } = initialParsed;
+    const zoomUsr = buildEvidenceZoomFollowUpPrompt(usr, resolved.excerpts, previousResponse);
+    const zoomMaxCost = estimateMaxCallCostUsd(
+      seat.vendor, this.getModelForVendor(seat.vendor, effectiveModels), sys, zoomUsr, outTokens, 0, false, false, [],
+    );
+    const zoomClaimKey = `${claimKey}:zoom1`;
+    let zoomClaim: HostedCallClaimResult;
+    try {
+      zoomClaim = await this.claimHostedCall(councilId, seat.seatId, zoomClaimKey, zoomMaxCost, validateFresh);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_skipped', `Skipped evidence zoom follow-up after reservation error (keeping initial response): ${msg}`).catch(() => undefined);
+      return keepInitial(0, undefined, { unresolvedZoom: true });
+    }
+    if (!zoomClaim.claimed) {
+      if (zoomClaim.error && /paused/i.test(zoomClaim.error)) return keepInitial(0, undefined, { paused: true });
+      if (zoomClaim.error) {
+        await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_skipped', `Skipped evidence zoom follow-up (keeping initial response): ${zoomClaim.error}`).catch(() => undefined);
+      }
+      return keepInitial(0, undefined, { unresolvedZoom: true });
+    }
+    try {
+      const zoomLlm = await this.callProvider(seat.vendor, sys, zoomUsr, mode, [], isDesign, false, effectiveModels, false, [], outTokens);
+      const zoomParsed = parseOutput(zoomLlm.text);
+      if (!zoomParsed.ok) {
+        const settled = await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_fallback', `Evidence zoom follow-up returned invalid JSON (keeping initial response): ${zoomParsed.error}`, zoomLlm.costUsd, zoomClaimKey)
+          .then(() => true)
+          .catch(() => false);
+        return settled
+          ? keepInitial(0, undefined, { unresolvedZoom: true })
+          : keepInitial(zoomLlm.costUsd, zoomClaimKey, { unresolvedZoom: true });
+      }
+      const unresolvedZoom = hasIncompleteExcerpts || hasRawZoomField(extractJsonObject(zoomLlm.text, stripCites));
+      return { llm: zoomLlm, parsed: zoomParsed, incurredCostUsd: zoomLlm.costUsd, activeClaimKey: zoomClaimKey, ...(unresolvedZoom ? { unresolvedZoom: true } : {}) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isDefinitePreBillError = /not configured|HTTP 4(0[0134]|13|15|22)/i.test(msg);
+      await this.recordTrace(councilId, seat.seatId, 'council.hosted_evidence_zoom_fallback', `Evidence zoom follow-up failed (keeping initial response): ${msg}`, 0, isDefinitePreBillError ? zoomClaimKey : undefined).catch(() => undefined);
+      return keepInitial(0, undefined, { unresolvedZoom: true });
+    }
+  }
+
   private async recordTrace(
     councilId: string,
     seatId: string,
@@ -705,25 +802,26 @@ export class HostedCloudSeatRunner {
             }
 
             if (!parsedRes.ok) {
-              await this.recordTrace(
-                councilId,
-                seat.seatId,
-                'council.hosted_seat_error',
-                parsedRes.error,
-                incurredCostUsd,
-                activeClaimKey,
-              );
+              await this.recordTrace(councilId, seat.seatId, 'council.hosted_seat_error', parsedRes.error, incurredCostUsd, activeClaimKey);
               return 'failed';
             }
+            const zoomOut = await this.maybeRunEvidenceZoomFollowUp({
+              councilId, snapshot, seat, mode: 'proposer', sys, usr, outTokens: proposerOutTokens, isDesign,
+              effectiveModels, cachedFiles, claimKey, activeClaimKey, incurredCostUsd, initialLlm: llm, initialParsed: parsedRes,
+              parseOutput: (rawText) => parseProposerJson(rawText, isDesign, normalizeVendor(seat.vendor) === 'anthropic'),
+              validateFresh: (fresh) => fresh.status === 'round1_blind' && fresh.briefRevision === snapshot.briefRevision &&
+                Boolean(fresh.assignments.find((a) => a.id === assignment.id && a.phase === 'round1_blind' && isAssignmentCurrentlyActive(fresh, a))),
+            });
+            if (zoomOut.paused) return 'skipped_state';
+            ({ llm, parsed: parsedRes, incurredCostUsd, activeClaimKey } = zoomOut);
             const { summary, body, artifactHtml } = parsedRes;
             const latencyMs = Date.now() - started;
-            const releaseKey = activeClaimKey ?? claimKey;
 
             let submitErr: unknown = null;
             const outcome = await this.mutateCas<'posted' | 'skipped_state'>(councilId, 'council.hosted_proposal', seat.seatId, (fresh) => {
               if (fresh.paused || fresh.briefRevision !== snapshot.briefRevision || fresh.status !== 'round1_blind') {
                 recordSeatCost(fresh, seat.seatId, incurredCostUsd);
-                appendClaimRelease(fresh, councilId, seat.seatId, releaseKey, fresh.paused);
+                if (activeClaimKey) appendClaimRelease(fresh, councilId, seat.seatId, activeClaimKey, fresh.paused);
                 return { persist: true, value: 'skipped_state' };
               }
               const prevStatus = fresh.status;
@@ -748,7 +846,7 @@ export class HostedCloudSeatRunner {
                   vendorVerified: true,
                 });
                 recordSeatEvidenceDelivery(fresh, seat.seatId, delivery);
-                appendClaimRelease(fresh, councilId, seat.seatId, releaseKey);
+                if (activeClaimKey) appendClaimRelease(fresh, councilId, seat.seatId, activeClaimKey);
                 if (prevStatus === 'round1_blind' && (fresh.status as Council['status']) === 'synthesizing') {
                   autoUnsealedCouncil = structuredClone(fresh);
                 }
@@ -1031,11 +1129,20 @@ export class HostedCloudSeatRunner {
             await this.recordTrace(councilId, seat.seatId, 'council.hosted_seat_error', parsedCrit.error, incurredCostUsd, activeClaimKey);
             return 'failed';
           }
+          const zoomCrit = await this.maybeRunEvidenceZoomFollowUp({
+            councilId, snapshot, seat, mode: 'critic', sys, usr, outTokens: criticOutTokens, isDesign,
+            effectiveModels, cachedFiles, claimKey, activeClaimKey, incurredCostUsd, initialLlm: llm, initialParsed: parsedCrit,
+            parseOutput: (rawText) => parseCriticJson(rawText, normalizeVendor(seat.vendor) === 'anthropic'),
+            validateFresh: (fresh) => fresh.status === 'critiquing' && fresh.briefRevision === snapshot.briefRevision &&
+              fresh.round <= HOSTED_MAX_CRITIQUE_ROUNDS && fresh.drafts[fresh.drafts.length - 1]?.draftHash === latestDraft.draftHash &&
+              Boolean(fresh.assignments.find((a) => a.id === assignment.id && a.phase === 'critiquing' && isAssignmentCurrentlyActive(fresh, a))),
+          });
+          if (zoomCrit.paused) return 'skipped_state';
+          ({ llm, parsed: parsedCrit, incurredCostUsd, activeClaimKey } = zoomCrit);
           const { summary, body, signOff, findings } = parsedCrit;
           const hasBlocking = findings.some((f) => f.severity === 'P0' || f.severity === 'P1');
-          const kind: 'critique' | 'sign_off' = signOff && !hasBlocking && findings.length === 0 ? 'sign_off' : 'critique';
+          const kind: 'critique' | 'sign_off' = signOff && !zoomCrit.unresolvedZoom && !hasBlocking && findings.length === 0 ? 'sign_off' : 'critique';
           const latencyMs = Date.now() - started;
-          const releaseKey = activeClaimKey ?? claimKey;
 
           let submitErr: unknown = null;
           let transitionedChair: Council | null = null;
@@ -1050,7 +1157,7 @@ export class HostedCloudSeatRunner {
               curDraft?.draftHash !== latestDraft.draftHash
             ) {
               recordSeatCost(fresh, seat.seatId, incurredCostUsd);
-              appendClaimRelease(fresh, councilId, seat.seatId, releaseKey, fresh.paused);
+              if (activeClaimKey) appendClaimRelease(fresh, councilId, seat.seatId, activeClaimKey, fresh.paused);
               return { persist: true, value: 'skipped_state' };
             }
             const seatRef = fresh.seats.find((s) => s.seatId === seat.seatId);
@@ -1076,7 +1183,7 @@ export class HostedCloudSeatRunner {
                 costUsd: incurredCostUsd,
                 vendorVerified: true,
               });
-              appendClaimRelease(fresh, councilId, seat.seatId, releaseKey);
+              if (activeClaimKey) appendClaimRelease(fresh, councilId, seat.seatId, activeClaimKey);
               if ((fresh.status as Council['status']) === 'revising' || (fresh.status as Council['status']) === 'degraded') {
                 transitionedChair = structuredClone(fresh);
               }
