@@ -196,11 +196,23 @@ export class PostgresQuotasAndOpsStore {
     await this.pool.query('UPDATE user_quotas SET councils_used = GREATEST(0, councils_used - 1), updated_at = NOW() WHERE email = $1', [email.trim().toLowerCase()]);
   }
   async claimHostedSpendReservation(input: {
-    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number;
-  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number; workspaceDailyCapUsd?: number;
+  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'workspace_daily_cap' | 'credit_cap'; limitUsd: number }> {
     const safeReserve = Number.isFinite(input.reserveUsd) && input.reserveUsd > 0 ? input.reserveUsd : 0;
+    const wsCap = input.workspaceDailyCapUsd;
     return runPgTransaction(this.pool, async (c) => {
       await c.query("SELECT pg_advisory_xact_lock(hashtext('hosted_spend_global'))");
+      const dupRes = await c.query('SELECT 1 FROM hosted_spend_events WHERE id = $1', [input.reservationId]);
+      if (dupRes.rowCount) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
+      if (wsCap !== undefined && Number.isFinite(wsCap) && wsCap > 0) {
+        const wsDailyRes = await c.query(
+          `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total FROM hosted_spend_events WHERE workspace_id = $1 AND created_at >= NOW() - INTERVAL '24 hours'`,
+          [input.workspaceId],
+        );
+        if (Number(wsDailyRes.rows[0]?.total ?? 0) + safeReserve > wsCap) {
+          return { ok: false, code: 'workspace_daily_cap', limitUsd: wsCap };
+        }
+      }
       const gRes = await c.query(
         `SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total FROM hosted_spend_events WHERE created_at >= NOW() - INTERVAL '24 hours'`,
       );

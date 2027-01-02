@@ -180,16 +180,26 @@ export class MemoryExtrasStore {
   }
   async refundUserCouncilQuota(email: string): Promise<void> { const q = this.userQuotas.get(email.trim().toLowerCase()); if (q && q.councilsUsed > 0) { q.councilsUsed -= 1; q.updatedAt = new Date().toISOString(); } }
 
-  async claimHostedSpendReservation(input: { reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }> {
+  async claimHostedSpendReservation(input: {
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number; workspaceDailyCapUsd?: number;
+  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'workspace_daily_cap' | 'credit_cap'; limitUsd: number }> {
     const now = Date.now(), cutoff = now - 24 * 60 * 60 * 1000;
     if (this.hostedSpendEvents.has(input.reservationId)) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
-    let globalTotal = 0, wsReserved = 0;
+    let globalTotal = 0, wsTotal = 0, wsReserved = 0;
     for (const e of this.hostedSpendEvents.values()) {
       if (e.atMs < cutoff) continue;
       globalTotal += e.costUsd;
-      if (e.status === 'reserved' && e.workspaceId === input.workspaceId) wsReserved += e.costUsd;
+      if (e.workspaceId === input.workspaceId) {
+        wsTotal += e.costUsd;
+        if (e.status === 'reserved') wsReserved += e.costUsd;
+      }
     }
     const safeReserve = Number.isFinite(input.reserveUsd) && input.reserveUsd > 0 ? input.reserveUsd : 0;
+    if (input.workspaceDailyCapUsd !== undefined && Number.isFinite(input.workspaceDailyCapUsd) && input.workspaceDailyCapUsd > 0) {
+      if (wsTotal + safeReserve > input.workspaceDailyCapUsd) {
+        return { ok: false, code: 'workspace_daily_cap', limitUsd: input.workspaceDailyCapUsd };
+      }
+    }
     if (globalTotal + safeReserve > input.dailyCapUsd) return { ok: false, code: 'daily_cap', limitUsd: input.dailyCapUsd };
     const q = [...this.userQuotas.values()].find((item) => item.workspaceId === input.workspaceId);
     if (q && q.spendUsd + wsReserved + safeReserve > q.creditCapUsd) return { ok: false, code: 'credit_cap', limitUsd: q.creditCapUsd };

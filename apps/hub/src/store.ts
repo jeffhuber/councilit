@@ -134,8 +134,8 @@ export interface CouncilStore {
   }): Promise<QuotaReserveOutcome>;
   refundUserCouncilQuota(email: string): Promise<void>;
   claimHostedSpendReservation(input: {
-    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number;
-  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'credit_cap'; limitUsd: number }>;
+    reservationId: string; workspaceId: WorkspaceId; councilId: string; reserveUsd: number; dailyCapUsd: number; workspaceDailyCapUsd?: number;
+  }): Promise<{ ok: true } | { ok: false; code: 'daily_cap' | 'workspace_daily_cap' | 'credit_cap'; limitUsd: number }>;
   settleHostedSpendReservation(input: {
     reservationId: string; workspaceId: WorkspaceId; councilId: string; actualCostUsd: number;
   }): Promise<void>;
