@@ -2,10 +2,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
-import { formatWorkspaceLabel, ProtocolError, type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
+import { type Council, type Project, type ProjectColor, type WorkspaceId } from '@councilit/shared';
 import type { StoredAttachmentFile } from './attachments.js';
-import { hydrateCouncil } from './store-memory-councils.js';
 import { PostgresAuthStore } from './store-pg-auth.js';
+import { PostgresCouncilsStore } from './store-pg-councils.js';
 import { PostgresIntegrationsStore } from './store-pg-integrations.js';
 import { PostgresQuotasAndOpsStore } from './store-pg-quotas.js';
 import { PostgresSessionsStore } from './store-pg-sessions.js';
@@ -153,6 +153,7 @@ export interface CouncilStore {
 
 export class PostgresCouncilStore implements CouncilStore {
   private pool: Pool;
+  private readonly councils: PostgresCouncilsStore;
   private readonly auth: PostgresAuthStore;
   private readonly sessions: PostgresSessionsStore;
   private readonly integrations: PostgresIntegrationsStore;
@@ -160,6 +161,7 @@ export class PostgresCouncilStore implements CouncilStore {
 
   constructor(databaseUrl: string) {
     this.pool = new Pool({ connectionString: databaseUrl });
+    this.councils = new PostgresCouncilsStore(this.pool);
     this.auth = new PostgresAuthStore(this.pool);
     this.sessions = new PostgresSessionsStore(this.pool, (workspaces) => this.ensureWorkspaces(workspaces));
     this.integrations = new PostgresIntegrationsStore(this.pool, (workspaces) => this.ensureWorkspaces(workspaces));
@@ -179,316 +181,13 @@ export class PostgresCouncilStore implements CouncilStore {
     return res.rowCount && res.rows[0]?.version ? String(res.rows[0].version) : 'unknown';
   }
 
-  private async upsertSeatRuns(client: { query: Pool['query'] }, council: Council): Promise<void> {
-    for (const m of Object.values(council.seatMetrics)) {
-      await client.query(
-        `INSERT INTO seat_runs (
-          id, council_id, workspace_id, category, seat_id, vendor, model_id, wake_mode,
-          latency_ms, cost_usd, cost_acus, timed_out, citations_checked, citations_passed,
-          p0_raised, p0_accepted, p1_raised, p1_accepted, solo_catches, blind_winner, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NOW())
-        ON CONFLICT (id) DO UPDATE SET
-          vendor = EXCLUDED.vendor, model_id = EXCLUDED.model_id,
-          latency_ms = EXCLUDED.latency_ms, cost_usd = EXCLUDED.cost_usd, cost_acus = EXCLUDED.cost_acus,
-          timed_out = EXCLUDED.timed_out, citations_checked = EXCLUDED.citations_checked,
-          citations_passed = EXCLUDED.citations_passed, p0_raised = EXCLUDED.p0_raised,
-          p0_accepted = EXCLUDED.p0_accepted, p1_raised = EXCLUDED.p1_raised, p1_accepted = EXCLUDED.p1_accepted,
-          solo_catches = EXCLUDED.solo_catches, blind_winner = EXCLUDED.blind_winner, updated_at = NOW()`,
-        [
-          `${council.id}:${m.seatId}`, council.id, council.workspaceId, m.category, m.seatId, m.vendor, m.modelId, m.wakeMode,
-          m.latencyMs, m.costUsd, m.costAcus, m.timedOut, m.citationsChecked, m.citationsPassed,
-          m.p0Raised, m.p0Accepted, m.p1Raised, m.p1Accepted, m.soloCatches, m.blindWinner,
-        ],
-      );
-    }
-  }
-
-  async createCouncilIfAbsent(
-    council: Council,
-    eventType = 'council.created',
-    actorSeatId = 'owner',
-    attachmentFiles: StoredAttachmentFile[] = [],
-  ): Promise<boolean> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        'INSERT INTO workspaces (id, display_name) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING',
-        [council.workspaceId, formatWorkspaceLabel(council.workspaceId)],
-      );
-      const ins = await client.query(
-        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, archived, brief_revision, chair_seat_id, state_json, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-         ON CONFLICT (id) DO NOTHING RETURNING id`,
-        [
-          council.id, council.workspaceId, council.projectId ?? null, council.title, council.category, council.dataClass, council.mode,
-          council.status, Boolean(council.archived), council.briefRevision, council.chairSeatId, JSON.stringify(council), council.createdAt, council.updatedAt,
-        ],
-      );
-      if (ins.rowCount === 0) {
-        await client.query('ROLLBACK');
-        return false;
-      }
-      for (const file of attachmentFiles) {
-        await client.query(
-          `INSERT INTO council_files (id, council_id, workspace_id, filename, mime_type, size_bytes, sha256, data_bytes, extracted_text, exif_stripped, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-          [file.id, file.councilId, file.workspaceId, file.filename, file.mimeType, file.sizeBytes, file.sha256, file.dataBytes, file.extractedText ?? null, file.exifStripped, file.createdAt],
-        );
-      }
-      await client.query(
-        'INSERT INTO event_log (council_id, event_type, actor_seat_id, payload_json) VALUES ($1,$2,$3,$4)',
-        [council.id, eventType, actorSeatId, JSON.stringify({ status: council.status, round: council.round, briefRevision: council.briefRevision })],
-      );
-      await this.upsertSeatRuns(client, council);
-      await this.upsertSeatEvaluations(client, council);
-      await client.query('COMMIT');
-      return true;
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  private async upsertSeatEvaluations(client: { query: Pool['query'] }, council: Council): Promise<void> {
-    const evals = Array.isArray(council.evaluations) ? council.evaluations : [];
-    const keepIds = evals.map((e) => e.id);
-    if (keepIds.length === 0) {
-      await client.query('DELETE FROM seat_evaluations WHERE council_id = $1', [council.id]);
-      return;
-    }
-    await client.query('DELETE FROM seat_evaluations WHERE council_id = $1 AND NOT (id = ANY($2::text[]))', [
-      council.id,
-      keepIds,
-    ]);
-    for (const ev of evals) {
-      await client.query(
-        `INSERT INTO seat_evaluations (
-          id, council_id, seat_id, vendor, model_id, category, evaluator_type,
-          judge_model_id, blind_winner, scores_json, notes, created_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-        ON CONFLICT (id) DO UPDATE SET
-          judge_model_id = EXCLUDED.judge_model_id,
-          blind_winner = EXCLUDED.blind_winner,
-          scores_json = EXCLUDED.scores_json,
-          notes = EXCLUDED.notes
-        WHERE seat_evaluations.council_id = EXCLUDED.council_id`,
-        [
-          ev.id,
-          council.id,
-          ev.seatId,
-          ev.vendor,
-          ev.modelId,
-          ev.category,
-          ev.evaluatorType,
-          ev.judgeModelId ?? null,
-          ev.blindWinner,
-          ev.scores ? JSON.stringify(ev.scores) : null,
-          ev.notes ?? null,
-          ev.createdAt,
-        ],
-      );
-    }
-  }
-
-  async saveCouncil(council: Council, eventType = 'council.updated', actorSeatId = 'system'): Promise<void> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      await client.query(
-        `INSERT INTO councils (id, workspace_id, project_id, title, category, data_class, mode, status, archived, brief_revision, chair_seat_id, state_json, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-         ON CONFLICT (id) DO UPDATE SET
-           project_id = EXCLUDED.project_id,
-           title = EXCLUDED.title,
-           status = EXCLUDED.status,
-           archived = EXCLUDED.archived,
-           brief_revision = EXCLUDED.brief_revision,
-           chair_seat_id = EXCLUDED.chair_seat_id,
-           state_json = EXCLUDED.state_json,
-           updated_at = EXCLUDED.updated_at`,
-        [
-          council.id,
-          council.workspaceId,
-          council.projectId ?? null,
-          council.title,
-          council.category,
-          council.dataClass,
-          council.mode,
-          council.status,
-          Boolean(council.archived),
-          council.briefRevision,
-          council.chairSeatId,
-          JSON.stringify(council),
-          council.createdAt,
-          council.updatedAt,
-        ],
-      );
-
-      await client.query(
-        `INSERT INTO event_log (council_id, event_type, actor_seat_id, payload_json)
-         VALUES ($1, $2, $3, $4)`,
-        [
-          council.id,
-          eventType,
-          actorSeatId,
-          JSON.stringify({ status: council.status, round: council.round, briefRevision: council.briefRevision }),
-        ],
-      );
-
-      await this.upsertSeatRuns(client, council);
-      await this.upsertSeatEvaluations(client, council);
-
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  async saveCouncilIfUnchanged(
-    council: Council,
-    expectedUpdatedAt: string,
-    expectedNextCursor: number,
-    eventType = 'council.updated',
-    actorSeatId = 'system',
-    consumeTokenId?: string,
-    fileOps?: CouncilFileOps,
-  ): Promise<boolean> {
-    const client = await this.pool.connect();
-    try {
-      await client.query('BEGIN');
-      if (consumeTokenId) {
-        const tok = await client.query(
-          'UPDATE seat_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > NOW()) RETURNING id',
-          [consumeTokenId],
-        );
-        if ((tok.rowCount ?? 0) === 0) {
-          await client.query('ROLLBACK');
-          throw new ProtocolError('TOKEN_ALREADY_USED', 'Ephemeral turn token has already been consumed or expired.');
-        }
-      }
-      const upd = await client.query(
-        `UPDATE councils
-         SET project_id = $2, title = $3, status = $4, archived = $5, brief_revision = $6, chair_seat_id = $7, state_json = $8, updated_at = $9
-         WHERE id = $1 AND state_json->>'updatedAt' = $10 AND (state_json->>'nextCursor')::int = $11`,
-        [
-          council.id,
-          council.projectId ?? null,
-          council.title,
-          council.status,
-          Boolean(council.archived),
-          council.briefRevision,
-          council.chairSeatId,
-          JSON.stringify(council),
-          council.updatedAt,
-          expectedUpdatedAt,
-          expectedNextCursor,
-        ],
-      );
-      if ((upd.rowCount ?? 0) === 0) {
-        await client.query('ROLLBACK');
-        return false;
-      }
-      await client.query(
-        'INSERT INTO event_log (council_id, event_type, actor_seat_id, payload_json) VALUES ($1, $2, $3, $4)',
-        [
-          council.id,
-          eventType,
-          actorSeatId,
-          JSON.stringify({ status: council.status, round: council.round, briefRevision: council.briefRevision }),
-        ],
-      );
-      await this.upsertSeatRuns(client, council);
-      await this.upsertSeatEvaluations(client, council);
-      if (fileOps?.deletedIds?.length) {
-        await client.query('DELETE FROM council_files WHERE council_id = $1 AND id = ANY($2::text[])', [
-          council.id,
-          fileOps.deletedIds,
-        ]);
-      }
-      for (const file of fileOps?.added ?? []) {
-        if (file.councilId !== council.id || file.workspaceId !== council.workspaceId) {
-          throw new ProtocolError('INVALID_ATTACHMENT', `Attachment '${file.id}' does not match council ${council.id}/${council.workspaceId}.`);
-        }
-        await client.query(
-          `INSERT INTO council_files (id, council_id, workspace_id, filename, mime_type, size_bytes, sha256, data_bytes, extracted_text, exif_stripped, created_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-          [
-            file.id, file.councilId, file.workspaceId, file.filename, file.mimeType, file.sizeBytes,
-            file.sha256, file.dataBytes, file.extractedText ?? null, file.exifStripped, file.createdAt,
-          ],
-        );
-      }
-      await client.query('COMMIT');
-      return true;
-    } catch (err) {
-      await client.query('ROLLBACK');
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
-
-  async getCouncil(id: string): Promise<Council | null> {
-    const res = await this.pool.query('SELECT project_id, archived, state_json FROM councils WHERE id = $1', [id]);
-    if (res.rowCount === 0) return null;
-    const council = hydrateCouncil(res.rows[0].state_json as Council);
-    council.projectId = (res.rows[0].project_id as string | null) ?? null;
-    council.archived = Boolean(res.rows[0].archived);
-    council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
-    return council;
-  }
-
-  async listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> {
-    const res = workspaceId
-      ? await this.pool.query('SELECT project_id, archived, state_json FROM councils WHERE workspace_id = $1 ORDER BY updated_at DESC', [
-          workspaceId,
-        ])
-      : await this.pool.query('SELECT project_id, archived, state_json FROM councils ORDER BY updated_at DESC');
-    return res.rows.map((r) => {
-      const council = hydrateCouncil(r.state_json as Council);
-      council.projectId = (r.project_id as string | null) ?? null;
-      council.archived = Boolean(r.archived);
-      council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
-      return council;
-    });
-  }
-
-  async countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number> {
-    const res = await this.pool.query(
-      "SELECT COUNT(*)::int AS n FROM event_log WHERE event_type = 'council.created' AND actor_seat_id = $1 AND created_at >= $2",
-      [actorSeatId, sinceIso],
-    );
-    return Number(res.rows[0]?.n ?? 0);
-  }
-
-  async listActiveCouncils(): Promise<Council[]> {
-    const res = await this.pool.query(
-      `SELECT project_id, archived, state_json FROM councils
-       WHERE status NOT IN ('accepted', 'killed')
-         AND COALESCE((state_json->>'paused')::boolean, false) = false
-         AND (
-           status IN ('round1_blind', 'synthesizing', 'critiquing', 'revising')
-           OR EXISTS (
-             SELECT 1
-             FROM jsonb_array_elements(COALESCE(state_json->'assignments', '[]'::jsonb)) AS a
-             WHERE a->>'status' = 'active'
-           )
-         )`,
-    );
-    return res.rows.map((r) => {
-      const council = hydrateCouncil(r.state_json as Council);
-      council.projectId = (r.project_id as string | null) ?? null;
-      council.archived = Boolean(r.archived);
-      council.archivedAt = council.archived ? (council.archivedAt ?? council.updatedAt) : null;
-      return council;
-    });
-  }
+  createCouncilIfAbsent(council: Council, eventType?: string, actorSeatId?: string, attachmentFiles?: StoredAttachmentFile[]): Promise<boolean> { return this.councils.createCouncilIfAbsent(council, eventType, actorSeatId, attachmentFiles); }
+  saveCouncil(council: Council, eventType?: string, actorSeatId?: string): Promise<void> { return this.councils.saveCouncil(council, eventType, actorSeatId); }
+  saveCouncilIfUnchanged(council: Council, expectedUpdatedAt: string, expectedNextCursor: number, eventType?: string, actorSeatId?: string, consumeTokenId?: string, fileOps?: CouncilFileOps): Promise<boolean> { return this.councils.saveCouncilIfUnchanged(council, expectedUpdatedAt, expectedNextCursor, eventType, actorSeatId, consumeTokenId, fileOps); }
+  getCouncil(id: string): Promise<Council | null> { return this.councils.getCouncil(id); }
+  listCouncils(workspaceId?: WorkspaceId): Promise<Council[]> { return this.councils.listCouncils(workspaceId); }
+  countCouncilsCreatedBySince(actorSeatId: string, sinceIso: string): Promise<number> { return this.councils.countCouncilsCreatedBySince(actorSeatId, sinceIso); }
+  listActiveCouncils(): Promise<Council[]> { return this.councils.listActiveCouncils(); }
 
   private mapProjectRow(r: Record<string, unknown>): Project {
     return {
