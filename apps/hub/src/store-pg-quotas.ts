@@ -157,6 +157,10 @@ export class PostgresQuotasAndOpsStore {
     const res = await this.pool.query('SELECT * FROM user_quotas WHERE workspace_id = $1 LIMIT 1', [workspaceId]);
     return res.rowCount ? this.mapQuotaRow(res.rows[0] as Record<string, unknown>) : null;
   }
+  async listUserQuotas(): Promise<UserQuotaRecord[]> {
+    const res = await this.pool.query('SELECT * FROM user_quotas ORDER BY created_at DESC');
+    return res.rows.map((r) => this.mapQuotaRow(r as Record<string, unknown>));
+  }
   async upsertUserQuota(r: UserQuotaRecord): Promise<void> {
     const norm = r.email.trim().toLowerCase();
     if (r.workspaceId) await this.ensureWorkspaces([r.workspaceId]);

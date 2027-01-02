@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Express, Request, Response } from 'express';
 import { hashToken, type HubAuthService, type WarRoomUser } from '../auth.js';
+import { computeBetaFunnel } from '../funnel.js';
 import type { BetaInviteRecord, CouncilStore } from '../store.js';
 
 export const DEFAULT_INVITE_MAX_COUNCILS = 20;
@@ -75,6 +76,25 @@ export function mountInviteRoutes(app: Express, { auth, store, requireWarRoomUse
   app.get('/api/admin/invites', async (req: Request, res: Response) => {
     if (!(await requireAdminUser(req, res))) return;
     res.json({ signupMode: auth.getSignupMode(), invites: (await store.listBetaInvites()).map(toPublicInvite) });
+  });
+
+  app.get('/api/admin/funnel', async (req: Request, res: Response) => {
+    if (!(await requireAdminUser(req, res))) return;
+    res.setHeader('Cache-Control', 'no-store');
+    const [invites, quotas, councils, globalHostedSpendLast24hUsd, bootState] = await Promise.all([
+      store.listBetaInvites(), store.listUserQuotas(), store.listCouncils(),
+      store.getGlobalHostedSpendLast24h(), store.getBootstrapState(),
+    ]);
+    const adminEmails = new Set<string>(
+      Object.keys(auth.getEnvUserWorkspaces()).filter((e) => auth.isEnvSeededOwner(e)).map((e) => e.trim().toLowerCase()),
+    );
+    if (bootState?.ownerEmail) adminEmails.add(bootState.ownerEmail.trim().toLowerCase());
+    const nowMs = Date.now();
+    res.json({
+      ok: true,
+      generatedAt: new Date(nowMs).toISOString(),
+      funnel: computeBetaFunnel({ invites, quotas, councils, globalHostedSpendLast24hUsd, adminEmails, nowMs }),
+    });
   });
 
   app.post('/api/admin/invites', async (req: Request, res: Response) => {

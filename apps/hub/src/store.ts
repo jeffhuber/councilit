@@ -128,6 +128,7 @@ export interface CouncilStore {
   listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]>;
   getUserQuota(email: string): Promise<UserQuotaRecord | null>;
   getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null>;
+  listUserQuotas(): Promise<UserQuotaRecord[]>;
   upsertUserQuota(record: UserQuotaRecord): Promise<void>;
   reserveUserCouncilQuota(input: {
     email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number;

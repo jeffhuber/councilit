@@ -152,6 +152,7 @@ export class MemoryCouncilStore implements CouncilStore {
   listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> { return this.extras.listPushSubscriptionsForWorkspace(workspaceId); }
   getUserQuota(email: string): Promise<UserQuotaRecord | null> { return this.extras.getUserQuota(email); }
   getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> { return this.extras.getUserQuotaByWorkspace(workspaceId); }
+  listUserQuotas(): Promise<UserQuotaRecord[]> { return this.extras.listUserQuotas(); }
   upsertUserQuota(record: UserQuotaRecord): Promise<void> { return this.extras.upsertUserQuota(record); }
   reserveUserCouncilQuota(input: { email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number }): Promise<QuotaReserveOutcome> { return this.extras.reserveUserCouncilQuota(input); }
   refundUserCouncilQuota(email: string): Promise<void> { return this.extras.refundUserCouncilQuota(email); }

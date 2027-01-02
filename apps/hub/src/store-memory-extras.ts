@@ -166,6 +166,9 @@ export class MemoryExtrasStore {
 
   async getUserQuota(email: string): Promise<UserQuotaRecord | null> { const q = this.userQuotas.get(email.trim().toLowerCase()); return q ? { ...q } : null; }
   async getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> { for (const q of this.userQuotas.values()) if (q.workspaceId === workspaceId) return { ...q }; return null; }
+  async listUserQuotas(): Promise<UserQuotaRecord[]> {
+    return Array.from(this.userQuotas.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((q) => ({ ...q }));
+  }
   async upsertUserQuota(record: UserQuotaRecord): Promise<void> { this.setUserQuota(record); }
   async reserveUserCouncilQuota(input: { email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number }): Promise<QuotaReserveOutcome> {
     const norm = input.email.trim().toLowerCase(), q = this.userQuotas.get(norm);
