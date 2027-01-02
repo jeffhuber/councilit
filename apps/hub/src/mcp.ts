@@ -12,32 +12,15 @@ export const HUB_VERSION = (() => {
   return '0.5.0';
 })();
 import {
-  createCouncil,
-  formatDecisionMemoryContext,
-  MAX_ATTACHMENTS_PER_COUNCIL,
-  MAX_COUNCIL_ATTACHMENTS_BYTES,
-  normalizeVendor,
   ProtocolError,
-  recallDecisionMemory,
-  scanSensitiveData,
   sha256,
   type Council,
-  type CouncilAttachment,
-  type CreateCouncilInput,
   type HostedProviderSource,
   type ModelVendor,
   type WorkspaceId,
 } from '@councilit/shared';
-import { isTruncatedPdfText, isVisionImageMime, prepareAttachmentUpload, type StoredAttachmentFile } from './attachments.js';
-import { cloneUnrestrictedEvidenceFromParent } from './routes/evidence.js';
 import type { AuthContext, HubAuthService } from './auth.js';
-import {
-  assessChairReadiness,
-  resolveAutonomousPanelAndChair,
-  type AutonomousPanelPreset,
-  type ResolvedPanelPreset,
-} from './byoo.js';
-import { applyProjectDefaults, type CouncilStore } from './store.js';
+import type { CouncilStore } from './store.js';
 import type { RunnerStatus, WakeDispatcher } from './wakes.js';
 import { checkRoomScope, resolveReadSeat } from './mcp-scope.js';
 import { MCP_SEAT_TOOLS } from './mcp-tools-seat.js';
@@ -48,6 +31,7 @@ import { handlePostMcpTool } from './mcp-handlers-post.js';
 import { handleLifecycleMcpTool } from './mcp-handlers-lifecycle.js';
 import { handleOwnerControlMcpTool } from './mcp-handlers-owner.js';
 import { handleEvidenceMcpTool } from './mcp-handlers-evidence.js';
+import { computeStartChairReadiness, prepareMcpCouncilStart } from './mcp-handlers-start.js';
 
 export { resolveReadSeat, checkRoomScope } from './mcp-scope.js';
 
@@ -536,14 +520,7 @@ export function mountMcpEndpoint(
             if (wsExisting.startPayloadHash && wsExisting.startPayloadHash !== startPayloadHash) {
               throw new ProtocolError('IDEMPOTENCY_CONFLICT', `idempotency_key '${startIdempKey}' was already used for a different council request.`);
             }
-            const exChairSeat = wsExisting.seats.find((s) => s.seatId === wsExisting.chairSeatId)!;
-            const exTokenStatus =
-              exChairSeat.wakeMode === 'byok_api' || exChairSeat.wakeMode === 'push_runner'
-                ? undefined
-                : await deps.store.getChairTokenReadiness(wsExisting.workspaceId, wsExisting.chairSeatId, {
-                    councilId: wsExisting.id,
-                    requiredVendor: exChairSeat.vendorVerified && exChairSeat.vendor !== 'custom' ? exChairSeat.vendor : null,
-                  });
+            const exChairReadiness = await computeStartChairReadiness(deps.store, wsExisting, runtimeCaps);
             return {
               kind: 'ok' as const,
               payload: {
@@ -552,7 +529,7 @@ export function mountMcpEndpoint(
                 warRoomUrl: `${warRoomOrigin}/?council=${encodeURIComponent(wsExisting.id)}`,
                 deduplicated: true,
                 chairSeatId: wsExisting.chairSeatId,
-                chairReadiness: assessChairReadiness({ chairSeat: exChairSeat, allowPaidCloudSeats: Boolean(wsExisting.allowPaidCloudSeats), capabilities: runtimeCaps, tokenStatus: exTokenStatus }),
+                chairReadiness: exChairReadiness,
                 enableWebGrounding: Boolean(wsExisting.enableWebGrounding),
                 attachmentsCount: wsExisting.attachments?.length ?? 0,
                 decisionMemoryAttached: raw.includeDecisionMemory === true && Boolean(wsExisting.attachments?.some((a) => a.filename === 'decision-memory.txt')),
@@ -562,225 +539,18 @@ export function mountMcpEndpoint(
             };
           }
         }
-        const hasCustomSeats = raw.seats !== undefined;
-        if (hasCustomSeats && (!Array.isArray(raw.seats) || !raw.seats.every((s) => s && typeof s === 'object' && !Array.isArray(s)))) {
-          throw new ProtocolError('INVALID_SEATS', 'seats must be an array of seat objects.');
-        }
-        const validPanels = new Set<AutonomousPanelPreset>(['auto', 'runner_cli', 'hosted_cloud', 'offline_ollama', 'manual']);
-        if (raw.panel !== undefined && (typeof raw.panel !== 'string' || !validPanels.has(raw.panel as AutonomousPanelPreset))) {
-          throw new ProtocolError('INVALID_INPUT', 'panel must be one of auto, runner_cli, hosted_cloud, offline_ollama, manual.');
-        }
-        if (raw.chair !== undefined && (typeof raw.chair !== 'string' || !raw.chair.trim())) {
-          throw new ProtocolError('INVALID_INPUT', 'chair must be a non-empty string.');
-        }
-        let panelResolved: ResolvedPanelPreset | 'custom' = 'custom';
-        let rawSeats: CreateCouncilInput['seats'];
-        let resolvedChairSeatId: string;
-        if (hasCustomSeats) {
-          rawSeats = raw.seats as CreateCouncilInput['seats'];
-          const explicitChair = rawSeats.find((s) => s.role === 'chair')?.seatId;
-          resolvedChairSeatId = typeof raw.chairSeatId === 'string' ? raw.chairSeatId : typeof raw.chair === 'string' ? raw.chair.trim() : explicitChair ?? 'devin-council-bot';
-        } else {
-          const plan = resolveAutonomousPanelAndChair({
-            panel: (raw.panel as AutonomousPanelPreset | undefined) ?? 'auto',
-            chair: typeof raw.chair === 'string' ? raw.chair : typeof raw.chairSeatId === 'string' ? raw.chairSeatId : 'auto',
-            allowPaidCloudSeats: raw.allowPaidCloudSeats === true,
-            capabilities: runtimeCaps,
-          });
-          panelResolved = plan.panelResolved;
-          rawSeats = plan.seats;
-          resolvedChairSeatId = plan.chairSeatId;
-        }
-        const authVendor = normalizeVendor(authCtx.vendor);
-        const authVerified = authCtx.scopes.includes('council:vendor_verified') && authVendor !== 'custom';
-        const normalizedAuthSeat = authCtx.seatId.trim();
-        const sanitizedSeats = authCtx.isGlobalAdmin
-          ? rawSeats
-          : rawSeats.map((s) => {
-              if (!hasCustomSeats && (s.wakeMode === 'byok_api' || s.wakeMode === 'push_runner')) return s;
-              return String(s.seatId ?? '').trim() === normalizedAuthSeat
-                ? { ...s, seatId: normalizedAuthSeat, vendor: authVendor, vendorVerified: authVerified }
-                : { ...s, vendorVerified: false };
-            });
-        if (raw.enableWebGrounding !== undefined && typeof raw.enableWebGrounding !== 'boolean') {
-          throw new ProtocolError('INVALID_INPUT', 'enableWebGrounding must be a boolean.');
-        }
-        if (raw.defer_start !== undefined && typeof raw.defer_start !== 'boolean') {
-          throw new ProtocolError('INVALID_INPUT', 'defer_start must be a boolean.');
-        }
-        if (raw.deferStart !== undefined && typeof raw.deferStart !== 'boolean') {
-          throw new ProtocolError('INVALID_INPUT', 'deferStart must be a boolean.');
-        }
-        if (raw.includeDecisionMemory !== undefined && typeof raw.includeDecisionMemory !== 'boolean') {
-          throw new ProtocolError('INVALID_INPUT', 'includeDecisionMemory must be a boolean.');
-        }
-        const seeded = await applyProjectDefaults(deps.store, targetWorkspace, raw.projectId, raw.problem, raw.constraints);
-        const { attachments: rawAttachments, ...restRaw } = raw;
-        if (rawAttachments !== undefined && !Array.isArray(rawAttachments)) {
-          throw new ProtocolError('INVALID_ATTACHMENT', 'attachments must be an array.');
-        }
-        if (Array.isArray(rawAttachments) && rawAttachments.length > MAX_ATTACHMENTS_PER_COUNCIL) {
-          throw new ProtocolError('TOO_MANY_ATTACHMENTS', `A council can hold at most ${MAX_ATTACHMENTS_PER_COUNCIL} attachments.`);
-        }
-        const input: CreateCouncilInput = {
-          ...(restRaw as unknown as CreateCouncilInput),
-          workspaceId: targetWorkspace,
-          projectId: seeded.projectId,
-          ...(raw.defer_start === true || raw.deferStart === true ? { deferStart: true } : {}),
-          ...(seeded.problem !== undefined ? { problem: seeded.problem } : {}),
-          ...(seeded.constraints !== undefined ? { constraints: seeded.constraints } : {}),
-          chairSeatId: resolvedChairSeatId,
-          seats: sanitizedSeats,
-        };
-        const council = createCouncil(input);
-        const allowedSeatIds = council.seats.map((s) => s.seatId);
-        const preparedAttachments: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> = [];
-        let totalAttachmentBytes = 0;
-        for (const rawAtt of (rawAttachments as unknown[]) ?? []) {
-          const prepared = await prepareAttachmentUpload({
-            rawInput: rawAtt,
-            councilId: council.id,
-            workspaceId: council.workspaceId,
-            dataClass: council.dataClass,
-            allowedSeatIds,
-            existingCount: preparedAttachments.length,
-            existingTotalBytes: totalAttachmentBytes,
-            existingAttachments: preparedAttachments.map((p) => p.meta),
-            pdfExtractImpl: deps.pdfExtractImpl,
-            pdfRenderPagesImpl: deps.pdfRenderPagesImpl,
-          });
-          if (prepared.duplicate) continue;
-          totalAttachmentBytes += prepared.file.sizeBytes;
-          preparedAttachments.push({ meta: prepared.meta, file: prepared.file });
-          for (const derived of prepared.derivedAttachments ?? []) {
-            totalAttachmentBytes += derived.file.sizeBytes;
-            preparedAttachments.push(derived);
-          }
-        }
-        let memoryContextText = '';
-        if (raw.includeDecisionMemory === true && preparedAttachments.length < MAX_ATTACHMENTS_PER_COUNCIL) {
-          const wsCouncils = await deps.store.listCouncils(council.workspaceId);
-          const recallPool = council.dataClass === 'public' ? wsCouncils.filter((c) => c.dataClass === 'public') : wsCouncils;
-          const memoryMatches = recallDecisionMemory(recallPool, {
-            workspaceId: council.workspaceId,
-            projectId: council.projectId ?? undefined,
-            text: [council.title, council.problem, ...council.constraints].join('\n'),
-            includeConfidential: council.dataClass === 'confidential',
-          });
-          const memoryContext = formatDecisionMemoryContext(memoryMatches);
-          if (memoryContext && totalAttachmentBytes + Buffer.byteLength(memoryContext, 'utf8') <= MAX_COUNCIL_ATTACHMENTS_BYTES) {
-            const preparedMemory = await prepareAttachmentUpload({
-              rawInput: {
-                filename: 'decision-memory.txt',
-                mimeType: 'text/plain',
-                contentBase64: Buffer.from(memoryContext, 'utf8').toString('base64'),
-              },
-              councilId: council.id,
-              workspaceId: council.workspaceId,
-              dataClass: council.dataClass,
-              allowedSeatIds,
-              existingCount: preparedAttachments.length,
-              existingTotalBytes: totalAttachmentBytes,
-            });
-            totalAttachmentBytes += preparedMemory.file.sizeBytes;
-            preparedAttachments.push({ meta: preparedMemory.meta, file: preparedMemory.file });
-            memoryContextText = memoryContext;
-          }
-        }
-        const parentCouncilId = typeof raw.parent_council_id === 'string' && raw.parent_council_id.trim() ? raw.parent_council_id.trim() : undefined;
-        let inheritedItems: Array<{ meta: CouncilAttachment; file: StoredAttachmentFile }> = [];
-        if (parentCouncilId) {
-          const inherited = await cloneUnrestrictedEvidenceFromParent({
-            store: deps.store,
-            parentCouncilId,
-            targetCouncilId: council.id,
-            workspaceId: council.workspaceId,
-            targetDataClass: council.dataClass,
-            existingCount: preparedAttachments.length,
-            existingTotalBytes: totalAttachmentBytes,
-          });
-          totalAttachmentBytes = inherited.totalBytes;
-          council.parentCouncilId = inherited.parent.id;
-          inheritedItems = inherited.attachments.map((meta, idx) => ({ meta, file: inherited.files[idx]! }));
-        }
-        const allAttachments = [...inheritedItems, ...preparedAttachments];
-        council.attachments = allAttachments.map((item) => item.meta);
-        council.evidenceRevision = council.attachments.length > 0 ? 1 : 0;
-        const attachmentFiles: StoredAttachmentFile[] = allAttachments.map((item) => item.file);
-        const scanTargets: Array<{ field: string; text: string }> = [
-          { field: 'Title', text: council.title },
-          { field: 'Problem', text: council.problem },
-          { field: 'Constraints', text: council.constraints.join('\n') },
-          { field: 'Evaluation Criteria', text: council.evaluationCriteria.join('\n') },
-          ...allAttachments.map((item) => ({ field: 'Attachment Filename', text: item.file.filename })),
-          ...allAttachments.flatMap((item, idx) => {
-            const ref = item.meta.sourceRef;
-            const parts = [ref?.repo, ref?.path, ref?.url].filter((s): s is string => Boolean(s));
-            return parts.length > 0 ? [{ field: `Attachment #${idx + 1} Source`, text: parts.join(' ') }] : [];
-          }),
-          ...allAttachments
-            .map((item, idx) => {
-              const rawText =
-                !isVisionImageMime(item.file.mimeType) && item.file.mimeType !== 'application/pdf'
-                  ? item.file.dataBytes.toString('utf8').replace(/\u0000/g, '')
-                  : item.file.extractedText;
-              return rawText ? { field: `Attachment #${idx + 1}`, text: rawText } : null;
-            })
-            .filter((x): x is { field: string; text: string } => x !== null),
-          ...(startIdempKey ? [{ field: 'Idempotency Key', text: startIdempKey }] : []),
-          ...(initiatingOrchestrator ? [{ field: 'Orchestrator', text: initiatingOrchestrator }] : []),
-        ];
-        const matches = scanTargets.flatMap((t) =>
-          scanSensitiveData(t.text).map((m) => `${m.label} in ${t.field} (${m.preview})`),
+        const prep = await prepareMcpCouncilStart(
+          { raw, authCtx, targetWorkspace, runtimeCaps, startIdempKey, initiatingOrchestrator },
+          { store: deps.store, pdfExtractImpl: deps.pdfExtractImpl, pdfRenderPagesImpl: deps.pdfRenderPagesImpl },
         );
-        for (let idx = 0; idx < allAttachments.length; idx += 1) {
-          const f = allAttachments[idx]!.file;
-          if (f.mimeType === 'application/pdf' && isTruncatedPdfText(f.extractedText)) {
-            matches.push(`Truncated PDF (Unscanned Tail) in Attachment #${idx + 1}`);
-          }
-        }
-        if (matches.length > 0) {
-          const expectedAckHash = `sha256:${sha256(
-            JSON.stringify({
-              targets: scanTargets,
-              attachmentHashes: attachmentFiles.map((f) => f.sha256),
-            }),
-          )}`;
-          const providedAckHash = typeof raw.acknowledgment_hash === 'string' ? raw.acknowledgment_hash.trim() : '';
-          const directNoSideEffectsAck =
-            raw.acknowledge_sensitive_data === true && !council.projectId && attachmentFiles.length === 0;
-          if (providedAckHash !== expectedAckHash && !directNoSideEffectsAck) {
-            const hint =
-              council.projectId || attachmentFiles.length > 0
-                ? `Redact or resend with acknowledgment_hash="${expectedAckHash}".`
-                : `Redact or pass acknowledge_sensitive_data=true (or acknowledgment_hash="${expectedAckHash}").`;
-            return {
-              kind: 'pii' as const,
-              message: `Sensitive credentials or PII detected (${matches.join(', ')}). ${hint}`,
-              acknowledgmentHash: expectedAckHash,
-            };
-          }
-        }
-        for (const item of preparedAttachments) item.meta.piiScreened = true;
+        if (prep.kind === 'pii') return prep;
+        const { council, attachmentFiles, panelResolved, decisionMemoryAttached } = prep;
         if (startIdempKey) {
           council.startIdempotencyKey = startIdempKey;
           council.startPayloadHash = startPayloadHash;
         }
         if (initiatingOrchestrator) council.initiatingOrchestrator = initiatingOrchestrator;
-        const chairSeatObj = council.seats.find((s) => s.seatId === council.chairSeatId)!;
-        const chairTokenStatus =
-          chairSeatObj.wakeMode === 'byok_api' || chairSeatObj.wakeMode === 'push_runner'
-            ? undefined
-            : await deps.store.getChairTokenReadiness(council.workspaceId, council.chairSeatId, {
-                councilId: council.id,
-                requiredVendor: chairSeatObj.vendorVerified && chairSeatObj.vendor !== 'custom' ? chairSeatObj.vendor : null,
-              });
-        const chairReadiness = assessChairReadiness({
-          chairSeat: chairSeatObj,
-          allowPaidCloudSeats: Boolean(council.allowPaidCloudSeats),
-          capabilities: runtimeCaps,
-          tokenStatus: chairTokenStatus,
-        });
+        const chairReadiness = await computeStartChairReadiness(deps.store, council, runtimeCaps);
         const created = await deps.store.createCouncilIfAbsent(council, 'council.created', authCtx.seatId, attachmentFiles);
         if (!created) {
           throw new ProtocolError('COUNCIL_EXISTS', `Council '${council.id}' already exists.`);
@@ -791,7 +561,7 @@ export function mountMcpEndpoint(
           panelResolved,
           chairReadiness,
           attachmentsCount: council.attachments.length,
-          decisionMemoryAttached: Boolean(memoryContextText),
+          decisionMemoryAttached,
         };
         };
         const startOutcome = startIdempKey
