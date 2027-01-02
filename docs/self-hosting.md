@@ -128,14 +128,15 @@ Use `COUNCIL_MASTER_SECRET_PREVIOUS` for planned key rotation without logging us
 Railway native volume backups and schedules require a Railway **Pro** workspace. On Railway **Hobby** or self-hosted Postgres deployments, take periodic logical backups with `pg_dump` (custom compressed format preserves binary `council_files` attachments and schema migrations losslessly):
 
 ```bash
-# 1. Create a timestamped compressed logical backup outside your git repo (keep encrypted / mode 0600)
-mkdir -p ~/councilit-backups
-pg_dump -Fc --no-owner --no-privileges "$DATABASE_PUBLIC_URL" \
-  -f "$HOME/councilit-backups/councilit-$(date -u +%Y%m%dT%H%M%SZ).dump"
+# 1. Create a timestamped compressed logical backup outside your git repo with 0700/0600 permissions
+(umask 077 && mkdir -p "$HOME/councilit-backups" && chmod 700 "$HOME/councilit-backups" && \
+  pg_dump -Fc --no-owner --no-privileges "${DATABASE_PUBLIC_URL:?Set DATABASE_PUBLIC_URL}" \
+    -f "$HOME/councilit-backups/councilit-$(date -u +%Y%m%dT%H%M%SZ).dump")
 
-# 2. Restore into a fresh target Postgres database
-pg_restore --no-owner --no-privileges --clean --if-exists \
-  --dbname="$TARGET_DATABASE_URL" ~/councilit-backups/councilit-YYYYMMDDTHHMMSSZ.dump
+# 2. Restore into a fresh, empty target Postgres database (never point at a live production DB)
+pg_restore --no-owner --no-privileges --single-transaction --exit-on-error \
+  --dbname="${TARGET_DATABASE_URL:?Set TARGET_DATABASE_URL to a fresh empty Postgres database}" \
+  "$HOME/councilit-backups/councilit-YYYYMMDDTHHMMSSZ.dump"
 ```
 
 `PostgresCouncilStore.init()` is idempotent on restored databases (`schema_migrations` tracks applied versions through `017_m13_global_leaderboard_opt_in`). Keep `COUNCIL_MASTER_SECRET` (and `COUNCIL_MASTER_SECRET_PREVIOUS` if a key rotation was in progress when the dump was taken) alongside backups so encrypted `workspace_google_docs_auth` tokens remain decryptable after restore.
