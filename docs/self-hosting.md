@@ -128,15 +128,18 @@ Use `COUNCIL_MASTER_SECRET_PREVIOUS` for planned key rotation without logging us
 Railway native volume backups and schedules require a Railway **Pro** workspace. On Railway **Hobby** or self-hosted Postgres deployments, take periodic logical backups with `pg_dump` (custom compressed format preserves binary `council_files` attachments and schema migrations losslessly):
 
 ```bash
-# 1. Create a timestamped compressed logical backup outside your git repo with 0700/0600 permissions
+# 1. Create a timestamped compressed logical backup outside your git repo with 0700/0600 permissions.
+# Supply credentials via libpq env vars (PGHOST, PGPORT, PGUSER, PGDATABASE, PGPASSWORD) or a 0600 ~/.pgpass
+# so database passwords never appear in process arguments.
 (umask 077 && mkdir -p "$HOME/councilit-backups" && chmod 700 "$HOME/councilit-backups" && \
-  pg_dump -Fc --no-owner --no-privileges "${DATABASE_PUBLIC_URL:?Set DATABASE_PUBLIC_URL}" \
+  pg_dump -Fc --no-owner --no-privileges \
     -f "$HOME/councilit-backups/councilit-$(date -u +%Y%m%dT%H%M%SZ).dump")
 
-# 2. Restore into a fresh, empty target Postgres database (never point at a live production DB)
+# 2. Restore into a fresh, empty target Postgres database (set target PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD;
+# never point at a live production DB)
 pg_restore --no-owner --no-privileges --single-transaction --exit-on-error \
-  --dbname="${TARGET_DATABASE_URL:?Set TARGET_DATABASE_URL to a fresh empty Postgres database}" \
+  --dbname="${PGDATABASE:?Set PGDATABASE (and PGHOST/PGPORT/PGUSER/PGPASSWORD) to a fresh empty Postgres database}" \
   "$HOME/councilit-backups/councilit-YYYYMMDDTHHMMSSZ.dump"
 ```
 
-`PostgresCouncilStore.init()` is idempotent on restored databases (`schema_migrations` tracks applied versions through `017_m13_global_leaderboard_opt_in`). Keep `COUNCIL_MASTER_SECRET` (and `COUNCIL_MASTER_SECRET_PREVIOUS` if a key rotation was in progress when the dump was taken) alongside backups so encrypted `workspace_google_docs_auth` tokens remain decryptable after restore.
+`PostgresCouncilStore.init()` is idempotent on restored databases (`schema_migrations` tracks applied versions through `017_m13_global_leaderboard_opt_in`). Keep `COUNCIL_MASTER_SECRET` (and `COUNCIL_MASTER_SECRET_PREVIOUS` if a key rotation was in progress when the dump was taken) backed up **separately** in your password or secrets manager — never stored next to the `.dump` files — so encrypted `workspace_google_docs_auth` tokens remain decryptable after restore.
