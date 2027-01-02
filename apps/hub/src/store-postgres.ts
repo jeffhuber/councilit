@@ -208,6 +208,7 @@ export class PostgresCouncilStore implements CouncilStore {
   listPushSubscriptionsForWorkspace(workspaceId: WorkspaceId): Promise<PushSubscriptionRecord[]> { return this.quotas.listPushSubscriptionsForWorkspace(workspaceId); }
   getUserQuota(email: string): Promise<UserQuotaRecord | null> { return this.quotas.getUserQuota(email); }
   getUserQuotaByWorkspace(workspaceId: WorkspaceId): Promise<UserQuotaRecord | null> { return this.quotas.getUserQuotaByWorkspace(workspaceId); }
+  listUserQuotas(): Promise<UserQuotaRecord[]> { return this.quotas.listUserQuotas(); }
   upsertUserQuota(r: UserQuotaRecord): Promise<void> { return this.quotas.upsertUserQuota(r); }
   reserveUserCouncilQuota(input: { email: string; workspaceId: WorkspaceId; isPaidCloud: boolean; maxActiveCouncils: number; maxPerHour: number }): Promise<QuotaReserveOutcome> { return this.quotas.reserveUserCouncilQuota(input); }
   refundUserCouncilQuota(email: string): Promise<void> { return this.quotas.refundUserCouncilQuota(email); }

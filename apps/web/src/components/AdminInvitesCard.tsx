@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Copy, Link2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { BarChart3, Check, Copy, Link2, Plus, RefreshCw, Trash2 } from 'lucide-react';
 
 export interface AdminBetaInvite {
   id: string;
@@ -15,6 +15,23 @@ export interface AdminBetaInvite {
   createdAt: string;
 }
 
+interface FunnelRepeatWindow {
+  windowDays: number; eligibleUsers: number; immatureUsers: number;
+  startedSecond: number; completedSecond: number; completionRatePct: number | null;
+}
+export interface AdminBetaFunnel {
+  external: {
+    invitesCreated: number; activeInvites: number; inviteRedemptions: number;
+    signedInUsers: number; startedFirstCouncil: number; deliveredFirstDraft: number; acceptedFirstCouncil: number;
+    activationRatePct: number | null;
+    outcomes: { totalCouncils: number; accepted: number; needsPreference: number; needsEvidence: number; degraded: number; inProgress: number };
+    repeat7d: FunnelRepeatWindow;
+    repeat14d: FunnelRepeatWindow & { windowDays: 14; targetPct: 30; status: 'inconclusive' | 'on_track' | 'below_target' };
+    spend: { totalExternalSpendUsd: number; totalExternalCreditCapUsd: number; avgSpendPerActivatedUserUsd: number | null; globalHostedSpendLast24hUsd: number };
+  };
+  internal: { workspaces: number; totalCouncils: number; acceptedCouncils: number };
+}
+
 interface Props {
   authHeaders: Record<string, string>;
 }
@@ -22,9 +39,13 @@ interface Props {
 const fmtDate = (iso: string | null) =>
   !iso ? 'No expiry' : Number.isNaN(Date.parse(iso)) ? iso : new Date(iso).toLocaleDateString();
 
+const fmtPct = (v: number | null) => (v === null ? '—' : `${v.toFixed(1)}%`);
+
 export function AdminInvitesCard({ authHeaders }: Props) {
   const [signupMode, setSignupMode] = useState<string>('invite_only');
   const [invites, setInvites] = useState<AdminBetaInvite[]>([]);
+  const [funnel, setFunnel] = useState<AdminBetaFunnel | null>(null);
+  const [funnelErr, setFunnelErr] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [label, setLabel] = useState('');
@@ -42,21 +63,26 @@ export function AdminInvitesCard({ authHeaders }: Props) {
   const loadInvites = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setErr(null);
-    try {
-      const res = await fetch('/api/admin/invites', { headers: headersRef.current, credentials: 'include', signal });
-      if (!res.ok) {
-        const body = (await res.json().catch(() => ({}))) as { error?: string };
-        setErr(body.error ?? `Failed to load invites (HTTP ${res.status}).`);
-        return;
-      }
-      const data = (await res.json()) as { signupMode?: string; invites?: AdminBetaInvite[] };
-      setSignupMode(data.signupMode ?? 'invite_only');
-      setInvites(Array.isArray(data.invites) ? data.invites : []);
-    } catch (e) {
-      if ((e as { name?: string })?.name !== 'AbortError') setErr('Unable to reach invites API.');
-    } finally {
-      setLoading(false);
-    }
+    setFunnelErr(null);
+    const loadList = async () => {
+      try {
+        const res = await fetch('/api/admin/invites', { headers: headersRef.current, credentials: 'include', signal });
+        const data = (await res.json().catch(() => ({}))) as { signupMode?: string; invites?: AdminBetaInvite[]; error?: string };
+        if (!res.ok) { setErr(data.error ?? `Failed to load invites (HTTP ${res.status}).`); return; }
+        setSignupMode(data.signupMode ?? 'invite_only');
+        setInvites(Array.isArray(data.invites) ? data.invites : []);
+      } catch (e) { if ((e as { name?: string })?.name !== 'AbortError') setErr('Unable to reach invites API.'); }
+    };
+    const loadFunnel = async () => {
+      try {
+        const res = await fetch('/api/admin/funnel', { headers: headersRef.current, credentials: 'include', signal });
+        const data = (await res.json().catch(() => ({}))) as { funnel?: AdminBetaFunnel; error?: string };
+        if (!res.ok) { setFunnelErr(data.error ?? `Failed to load funnel (HTTP ${res.status}).`); return; }
+        if (data.funnel) setFunnel(data.funnel);
+      } catch (e) { if ((e as { name?: string })?.name !== 'AbortError') setFunnelErr('Unable to reach funnel API.'); }
+    };
+    await Promise.all([loadList(), loadFunnel()]);
+    setLoading(false);
   }, [authToken]);
 
   useEffect(() => {
@@ -129,6 +155,60 @@ export function AdminInvitesCard({ authHeaders }: Props) {
       </div>
       <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
         Create single-use or multi-use invite links. Each invited user automatically receives an isolated private workspace with starter free councils — no setup or API keys required.
+      </div>
+
+      <div className="card-subtle" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <BarChart3 size={14} style={{ color: 'var(--muted)' }} />
+            <strong style={{ fontSize: 13 }}>Beta Funnel &amp; Spend Scorecard</strong>
+          </div>
+          {funnel && (
+            <span className={`pill ${funnel.external.repeat14d.status === 'on_track' ? 'pill-ok' : funnel.external.repeat14d.status === 'below_target' ? 'pill-warn' : ''}`}>
+              {funnel.external.repeat14d.status === 'inconclusive'
+                ? 'Inconclusive (<5 eligible)'
+                : funnel.external.repeat14d.status === 'on_track'
+                  ? `14d Repeat On Track (${fmtPct(funnel.external.repeat14d.completionRatePct)})`
+                  : `14d Repeat Below 30% (${fmtPct(funnel.external.repeat14d.completionRatePct)})`}
+            </span>
+          )}
+        </div>
+        {funnelErr && <div style={{ fontSize: 12, color: 'var(--warn)' }}>{funnelErr}</div>}
+        {!funnel ? (
+          !funnelErr && <div style={{ fontSize: 12, color: 'var(--muted)' }}>{loading ? 'Loading funnel metrics...' : 'No funnel data yet.'}</div>
+        ) : (
+          <>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(105px, 1fr))', gap: 8 }}>
+              {[
+                { label: 'Invited', val: `${funnel.external.inviteRedemptions} used`, sub: `${funnel.external.activeInvites}/${funnel.external.invitesCreated} active` },
+                { label: 'Signed In', val: String(funnel.external.signedInUsers), sub: 'external users' },
+                { label: 'Started', val: String(funnel.external.startedFirstCouncil), sub: `${funnel.external.outcomes.totalCouncils} councils` },
+                { label: 'Draft Delivered', val: String(funnel.external.deliveredFirstDraft), sub: `${fmtPct(funnel.external.activationRatePct)} activation` },
+                { label: 'Accepted', val: String(funnel.external.acceptedFirstCouncil), sub: `${funnel.external.outcomes.accepted} accepted` },
+              ].map((step) => (
+                <div key={step.label} style={{ padding: '7px 9px', borderRadius: 8, background: 'var(--surface)', border: '1px solid var(--border)' }}>
+                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>{step.label}</div>
+                  <div style={{ fontSize: 15, fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{step.val}</div>
+                  <div style={{ fontSize: 11, color: 'var(--muted)' }}>{step.sub}</div>
+                </div>
+              ))}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 12, color: 'var(--ink-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+              {[funnel.external.repeat7d, funnel.external.repeat14d].map((r) => (
+                <span key={r.windowDays}>
+                  <strong>{r.windowDays}d repeat:</strong> {r.completedSecond}/{r.eligibleUsers} completed ({fmtPct(r.completionRatePct)}) · {r.startedSecond} started · {r.immatureUsers} immature
+                </span>
+              ))}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, fontSize: 12, color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
+              <span>
+                External spend: <strong style={{ color: 'var(--ink)' }}>${funnel.external.spend.totalExternalSpendUsd.toFixed(2)}</strong> / ${funnel.external.spend.totalExternalCreditCapUsd.toFixed(2)} cap
+                {funnel.external.spend.avgSpendPerActivatedUserUsd !== null ? ` ($${funnel.external.spend.avgSpendPerActivatedUserUsd.toFixed(2)}/activated)` : ''} · Global 24h: <strong style={{ color: 'var(--ink)' }}>${funnel.external.spend.globalHostedSpendLast24hUsd.toFixed(2)}</strong>
+              </span>
+              <span>Internal (excluded): {funnel.internal.workspaces} ws · {funnel.internal.totalCouncils} councils ({funnel.internal.acceptedCouncils} accepted)</span>
+            </div>
+          </>
+        )}
       </div>
 
       <form onSubmit={handleCreate} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 8, alignItems: 'end' }}>
