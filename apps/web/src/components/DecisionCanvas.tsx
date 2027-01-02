@@ -11,8 +11,9 @@ import type {
   OutcomeRetroRating,
   ProblemCategory,
 } from '@councilit/shared';
-import { ArrowLeft, CheckCircle2, Columns2, Compass, GitCompareArrows, Globe, List, ShieldAlert } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Columns2, Compass, GitCompareArrows, Globe, List, ShieldAlert, Wifi, WifiOff } from 'lucide-react';
 import { BlindChoreography, BlindProposalsView, isParticipantSeatLocal } from './BlindChoreography';
+import type { CapabilitiesInfo } from './composerConfig';
 import { AttachmentsStrip, DesignArtifactFrame, useCouncilImageBindings } from './DesignArtifactFrame';
 import { DecisionLedger } from './DecisionLedger';
 import { DraftDiffView } from './DraftDiffView';
@@ -49,6 +50,8 @@ interface CanvasProps {
   diagnostics?: CouncilDiagnostics | null;
   councilDelta?: CouncilDeltaSummary | null;
   canSwitchToHubChair?: boolean;
+  runnerOnline?: boolean;
+  runnerStatus?: CapabilitiesInfo['runnerStatus'] | null;
   subTab: CouncilSubTab;
   selectedDraftIdx: number | null;
   onSelectDraftIdx: (idx: number | null) => void;
@@ -67,7 +70,49 @@ const RETRO_LABELS: Record<OutcomeRetroRating, string> = {
   reversed: 'Reversed',
 };
 
-export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, councilDelta, canSwitchToHubChair, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onFollowUp, onRecoverChair }: CanvasProps) {
+function formatRunnerTimestamp(iso?: string | null): string | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? `${new Date(ms).toISOString().replace('T', ' ').slice(0, 16)} UTC` : null;
+}
+
+function detectSpendCapGuidance(council: Council, diagnostics?: CouncilDiagnostics | null) {
+  if (council.status === 'accepted' || council.status === 'killed' || council.status === 'ready_to_accept') return null;
+  const candidates: string[] = diagnostics ? [diagnostics.blockerCode, diagnostics.blockerDetail, diagnostics.blockerRemediation ?? ''] : [];
+  for (const list of Object.values(council.seatLimitations ?? {})) {
+    for (const lim of list) {
+      if (lim.briefRevision === undefined || lim.briefRevision === council.briefRevision) candidates.push(lim.code, lim.message);
+    }
+  }
+  const latestDraftAt = council.drafts.filter((d) => d.briefRevision === council.briefRevision).at(-1)?.createdAt ?? '';
+  if (council.status === 'round1_blind' || council.status === 'synthesizing' || council.status === 'critiquing' || council.status === 'revising' || council.status === 'degraded') {
+    for (let i = council.handoffTrace.length - 1; i >= 0; i -= 1) {
+      const t = council.handoffTrace[i]!;
+      if (t.stage === 'skipped' && t.round >= council.round && (!latestDraftAt || t.createdAt >= latestDraftAt)) candidates.push(t.detail);
+    }
+  }
+  for (const text of candidates) {
+    if (/\bworkspace_daily_cap\b|workspace 24-hour hosted spend/i.test(text)) {
+      return {
+        kind: 'workspace_daily_cap' as const,
+        title: 'Workspace 24h Hosted Spend Cap Reached',
+        detail: 'This workspace reached its isolated 24-hour hosted cloud spend limit. Other workspaces are unaffected.',
+        remediation: 'Wait for the rolling 24-hour spend window to reset, or continue using local runner or manual seats.',
+      };
+    }
+    if (/\bdaily_cap\b|\bhub_daily_spend_cap_reached\b|global hub daily hosted spend/i.test(text)) {
+      return {
+        kind: 'daily_cap' as const,
+        title: 'Shared Hub Daily Spend Cap Reached',
+        detail: 'Hosted cloud seats are temporarily paused because this Hub reached today’s shared 24-hour spend safety limit.',
+        remediation: 'Wait for the rolling 24-hour window to reset, or switch to local runner or manual seats if configured.',
+      };
+    }
+  }
+  return null;
+}
+
+export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diagnostics, councilDelta, canSwitchToHubChair, runnerOnline, runnerStatus, subTab, selectedDraftIdx, onSelectDraftIdx, onChangeSubTab, onUnseal, onBlindVote, onVerifyCrux, onRecordRetro, onFollowUp, onRecoverChair }: CanvasProps) {
   const [verifyingCrux, setVerifyingCrux] = useState(false);
   const [recovering, setRecovering] = useState(false);
   const [retroRating, setRetroRating] = useState<OutcomeRetroRating | null>(council.outcomeRetro?.rating ?? null);
@@ -149,6 +194,27 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
       !council.assignments.some((a) => a.phase === 'critiquing' && a.briefRevision === council.briefRevision && a.draftHash === latestDraftObj.draftHash),
   );
   const hasBlockerBanner = Boolean((diagnostics && diagnostics.blockerCode !== 'NONE') || council.status === 'degraded');
+  const usesRunnerSeats = council.seats.some((s) => s.wakeMode === 'push_runner');
+  const chairUsesRunner = council.seats.some((s) => s.seatId === council.chairSeatId && s.wakeMode === 'push_runner');
+  const isTerminalCouncil = council.status === 'accepted' || council.status === 'killed';
+  const hasPendingRunnerWork =
+    council.assignments.some(
+      (a) =>
+        a.status === 'active' &&
+        a.briefRevision === council.briefRevision &&
+        council.seats.some((s) => s.seatId === a.seatId && s.wakeMode === 'push_runner'),
+    ) ||
+    (usesRunnerSeats && isInFlight);
+  const runnerOfflineFlag =
+    diagnostics?.blockerCode === 'RUNNER_OFFLINE' ||
+    (hasPendingRunnerWork &&
+      !isTerminalCouncil &&
+      (runnerStatus != null ? !runnerStatus.online : runnerOnline === false));
+  const runnerLastHeartbeat = formatRunnerTimestamp(runnerStatus?.lastSeenAt ?? runnerStatus?.connectedAt ?? null);
+  const showStandaloneRunnerOffline = runnerOfflineFlag && diagnostics?.blockerCode !== 'RUNNER_OFFLINE';
+  const showRunnerOnlineStrip =
+    usesRunnerSeats && !isTerminalCouncil && !runnerOfflineFlag && (runnerStatus?.online === true || runnerOnline === true);
+  const spendCapGuidance = useMemo(() => detectSpendCapGuidance(council, diagnostics), [council, diagnostics]);
 
   return (
     <div className="editorial-measure">
@@ -240,6 +306,21 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                   Next action: {diagnostics.blockerRemediation}
                 </div>
               )}
+              {diagnostics?.blockerCode === 'RUNNER_OFFLINE' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginTop: 6, fontSize: 12, color: 'var(--ink-secondary)' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="pill pill-warn" style={{ fontSize: 11 }}>
+                      <WifiOff size={11} /> Local Runner Offline
+                    </span>
+                    <span style={{ color: 'var(--muted)' }}>
+                      Last heartbeat: {runnerLastHeartbeat ?? 'not yet seen'}
+                    </span>
+                  </div>
+                  <div>
+                    Run <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>councilit-runner doctor</code> on your machine to verify pairing &amp; CLIs, restart the runner, or switch Chair / retry below.
+                  </div>
+                </div>
+              )}
               {diagnostics && (diagnostics.relayedContributionCount > 0 || diagnostics.handoffCount > 0) && (
                 <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
                   External material recorded: {diagnostics.relayedContributionCount} relayed contribution(s), {diagnostics.handoffCount} Chair handoff(s).
@@ -298,6 +379,59 @@ export function DecisionCanvas({ council, ownerKey, currentUserId, isAdmin, diag
                     </button>
                   )}
                 </div>
+              )}
+            </div>
+          )}
+          {spendCapGuidance && (
+            <div role="status" className="card" style={{ borderLeft: '4px solid var(--warn)', background: 'var(--warn-bg)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                <ShieldAlert size={15} style={{ color: 'var(--warn)' }} />
+                <strong>{spendCapGuidance.title}</strong>
+                <span className="pill" style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{spendCapGuidance.kind}</span>
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--ink)' }}>{spendCapGuidance.detail}</div>
+              <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                Recovery: {spendCapGuidance.remediation}
+              </div>
+            </div>
+          )}
+          {showStandaloneRunnerOffline && (
+            <div role="status" className="card" style={{ borderLeft: '4px solid var(--warn)', background: 'var(--warn-bg)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <WifiOff size={15} style={{ color: 'var(--warn)' }} />
+                  <strong>Local Runner Offline</strong>
+                  {runnerStatus?.hostname && <span className="pill" style={{ fontSize: 11, fontFamily: 'var(--font-mono)' }}>{runnerStatus.hostname}</span>}
+                </div>
+                <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Last heartbeat: {runnerLastHeartbeat ?? 'not yet seen'}</span>
+              </div>
+              <div style={{ fontSize: 13, color: 'var(--ink)' }}>This council uses local runner seat(s) and is waiting for your machine’s Local Runner to reconnect.</div>
+              <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4 }}>
+                Run <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11.5 }}>councilit-runner doctor</code> to check pairing and CLI health, restart the runner to resume automatically, or switch Chair / retry.
+              </div>
+              {canRecoverChair && chairUsesRunner && !hasBlockerBanner && (
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                  <button type="button" className="btn btn-sm btn-primary" disabled={recovering} onClick={async () => { setRecovering(true); try { await onRecoverChair!('retry_assignment'); } finally { setRecovering(false); } }}>
+                    Retry Chair Assignment
+                  </button>
+                  {canSwitchToHubChair && council.chairSeatId !== 'hub-chair' && (
+                    <button type="button" className="btn btn-sm" disabled={recovering} onClick={async () => { setRecovering(true); try { await onRecoverChair!('reassign_chair', 'hub-chair'); } finally { setRecovering(false); } }}>
+                      Switch to Built-in Hub Chair
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+          {showRunnerOnlineStrip && (
+            <div className="card-subtle" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, padding: '8px 12px', fontSize: 12 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--ink)' }}>
+                <Wifi size={13} style={{ color: 'var(--ok)' }} />
+                <strong>Local Runner Online</strong>
+                {runnerStatus?.hostname && <code style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--muted)' }}>{runnerStatus.hostname}</code>}
+              </span>
+              {runnerLastHeartbeat && (
+                <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>Last heartbeat: {runnerLastHeartbeat}</span>
               )}
             </div>
           )}

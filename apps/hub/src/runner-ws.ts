@@ -13,7 +13,7 @@ export interface RunnerWsHubOptions {
 
 export interface RunnerWsHub {
   broker: RunnerBroker;
-  offlineStatus: () => RunnerStatus;
+  offlineStatus: (workspaceId?: string) => RunnerStatus;
   onRunnerTokenRevoked: (tokenId: string) => void;
   attachServer: (
     server: Server,
@@ -24,7 +24,23 @@ export interface RunnerWsHub {
 export function createRunnerWsHub({ store, getRunnerSecrets }: RunnerWsHubOptions): RunnerWsHub {
   const runnerSockets = new Map<string, WebSocket>();
   const runnerMeta = new Map<string, Omit<RunnerStatus, 'online'>>();
-  const offlineStatus = (): RunnerStatus => ({ online: false, version: null, hostname: null, connectedAt: null, capabilities: null });
+  const runnerLastSeen = new Map<string, string>();
+  const recordLastSeen = (wsKey: string): string => {
+    const now = new Date().toISOString();
+    if (!runnerLastSeen.has(wsKey) && runnerLastSeen.size >= 500) {
+      runnerLastSeen.delete(runnerLastSeen.keys().next().value!);
+    }
+    runnerLastSeen.set(wsKey, now);
+    return now;
+  };
+  const offlineStatus = (workspaceId?: string): RunnerStatus => ({
+    online: false,
+    version: null,
+    hostname: null,
+    connectedAt: null,
+    lastSeenAt: workspaceId ? (runnerLastSeen.get(workspaceId.trim().toLowerCase()) ?? null) : null,
+    capabilities: null,
+  });
   const runnerSocketTokenId = new WeakMap<WebSocket, string>();
   const runnerSocketTokenHash = new WeakMap<WebSocket, string>();
   const revokedRunnerTokenIds = new Set<string>();
@@ -60,13 +76,14 @@ export function createRunnerWsHub({ store, getRunnerSecrets }: RunnerWsHubOption
         ? workspaceId.trim().toLowerCase()
         : Array.from(runnerSockets.entries()).find(([, s]) => s.readyState === 1)?.[0];
       const sock = wsKey ? runnerSockets.get(wsKey) : undefined;
-      if (!wsKey || !sock || sock.readyState !== 1) return offlineStatus();
+      if (!wsKey || !sock || sock.readyState !== 1) return offlineStatus(workspaceId);
       const meta = runnerMeta.get(wsKey);
       return {
         online: true,
         version: meta?.version ?? null,
         hostname: meta?.hostname ?? null,
         connectedAt: meta?.connectedAt ?? null,
+        lastSeenAt: runnerLastSeen.get(wsKey) ?? meta?.connectedAt ?? null,
         capabilities: meta?.capabilities ? { ...meta.capabilities, ollamaModels: [...meta.capabilities.ollamaModels] } : null,
       };
     },
@@ -135,11 +152,13 @@ export function createRunnerWsHub({ store, getRunnerSecrets }: RunnerWsHubOption
         runnerSocketTokenHash.set(ws, pairedTokenHash);
         void store.touchRunnerTokenLastSeen(pairedTokenId).catch(() => undefined);
       }
+      const connectedAt = recordLastSeen(workspaceId);
       ws.on('pong', () => {
         runnerAlive.set(ws, true);
+        recordLastSeen(workspaceId);
       });
       runnerSockets.set(workspaceId, ws);
-      runnerMeta.set(workspaceId, { version: null, hostname: null, connectedAt: new Date().toISOString(), capabilities: null });
+      runnerMeta.set(workspaceId, { version: null, hostname: null, connectedAt, capabilities: null });
       ws.on('message', (raw) => {
         const buf = Buffer.isBuffer(raw) ? raw : Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw as ArrayBuffer);
         if (buf.length > 16_384 || runnerSockets.get(workspaceId) !== ws) return;
@@ -150,6 +169,7 @@ export function createRunnerWsHub({ store, getRunnerSecrets }: RunnerWsHubOption
           rec = parsed as Record<string, unknown>;
         } catch { return; }
         if (rec.type !== 'runner_hello') return;
+        recordLastSeen(workspaceId);
         const version = typeof rec.version === 'string' && rec.version.trim() ? rec.version.trim().slice(0, 40) : null;
         const hostname = typeof rec.hostname === 'string' && rec.hostname.trim() ? rec.hostname.trim().slice(0, 80) : null;
         const c = rec.capabilities && typeof rec.capabilities === 'object' && !Array.isArray(rec.capabilities) ? (rec.capabilities as Record<string, unknown>) : null;

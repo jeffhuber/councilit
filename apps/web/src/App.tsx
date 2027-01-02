@@ -610,6 +610,8 @@ function StudioApp() {
                   diagnostics={activeDiagnostics}
                   councilDelta={activeCouncilDelta}
                   canSwitchToHubChair={Boolean((capabilities?.hostedProviders && (capabilities.hostedProviders.anthropic || capabilities.hostedProviders.openai || capabilities.hostedProviders.google)) || capabilities?.xaiAutoEnabled)}
+                  runnerOnline={runnerOnline}
+                  runnerStatus={capabilities?.runnerStatus ?? null}
                   subTab={subTab}
                   selectedDraftIdx={selectedDraftIdx}
                   onSelectDraftIdx={setSelectedDraftIdx}
