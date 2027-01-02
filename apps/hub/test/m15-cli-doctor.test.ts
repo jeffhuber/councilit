@@ -26,7 +26,8 @@ function makeMockFetch(overrides: FetchOverrides = {}) {
       return overrides.oauth ? overrides.oauth(init) : jsonRes({
         issuer: 'https://councilit.ai', authorization_endpoint: 'https://councilit.ai/oauth/authorize',
         token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register',
-        code_challenge_methods_supported: ['S256'],
+        response_types_supported: ['code'], grant_types_supported: ['authorization_code'],
+        code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'],
       });
     }
     if (url.endsWith('/auth/me')) return overrides.authMe ? overrides.authMe(init) : jsonRes({ authenticated: true, user: { isAdmin: true, authMethod: 'owner_key' } });
@@ -35,6 +36,7 @@ function makeMockFetch(overrides: FetchOverrides = {}) {
         runnerOnline: true, runnerStatus: { online: true }, needsBootstrap: false,
         effectiveHostedModels: { anthropic: 'claude-sonnet-4-6', openai: 'gpt-4.1-mini', google: 'gemini-2.5-flash' },
         hostedProviders: { anthropic: true, openai: true, google: false },
+        hostedProviderSources: { anthropic: 'direct', openai: 'direct', google: 'none' },
       });
     }
     if (url.endsWith('/api/tags')) return overrides.ollama ? overrides.ollama(init) : jsonRes({ models: [{ name: 'qwen2.5:14b' }, { name: 'llama3.2:latest' }] });
@@ -114,7 +116,7 @@ describe('CLI Doctor (councilit doctor)', () => {
     expect((await runDoc({ capabilities: () => jsonRes({ runnerOnline: false, hostedProviders: { anthropic: true } }) })).code).toBe(1);
     const forbid = await runDoc({ capabilities: () => jsonRes({ runnerOnline: false, runnerStatus: { online: false }, hostedProviders: { anthropic: true } }) }, { workspaceId: 'team' });
     expect([forbid.code, checkOf(forbid.report, 'auth_capabilities')?.summary]).toEqual([1, expect.stringContaining('not authorized')]);
-    const badShape = await runDoc({ capabilities: () => jsonRes({ needsBootstrap: false, runnerOnline: true, runnerStatus: { online: true }, effectiveHostedModels: { anthropic: '', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: false } }) });
+    const badShape = await runDoc({ capabilities: () => jsonRes({ needsBootstrap: false, runnerOnline: true, runnerStatus: { online: true }, effectiveHostedModels: { anthropic: '', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: false }, hostedProviderSources: { anthropic: 'direct', openai: 'direct', google: 'none' } }) });
     expect([badShape.code, checkOf(badShape.report, 'auth_capabilities')?.summary]).toEqual([1, expect.stringContaining('Malformed')]);
     const reflect = await runDoc({ capabilities: () => jsonRes({ error: SECRET_TOKEN }, 401) });
     expect(reflect.code).toBe(1);
@@ -151,16 +153,24 @@ describe('CLI Doctor (councilit doctor)', () => {
   });
 
   it('validates OAuth 2.1 DCR metadata and opt-in --smoke provider probes fail-closed', async () => {
-    const badOAuth = await runDoc({ oauth: () => jsonRes({ issuer: 'https://councilit.ai', authorization_endpoint: 'https://evil.example/oauth/authorize', token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register', code_challenge_methods_supported: ['S256'] }) });
-    expect([badOAuth.code, checkOf(badOAuth.report, 'oauth_discovery')?.status]).toEqual([1, 'fail']);
+    for (const badOAuth of [
+      () => jsonRes({ issuer: 'https://councilit.ai', authorization_endpoint: 'https://evil.example/oauth/authorize', token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register', response_types_supported: ['code'], grant_types_supported: ['authorization_code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }),
+      () => jsonRes({ issuer: 'https://councilit.ai', authorization_endpoint: 'https://councilit.ai/oauth/authorize', token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register', response_types_supported: ['token'], grant_types_supported: ['authorization_code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }),
+    ]) {
+      const res = await runDoc({ oauth: badOAuth });
+      expect([res.code, checkOf(res.report, 'oauth_discovery')?.status]).toEqual([1, 'fail']);
+    }
 
     const noTok = await runDoc({}, { smoke: true }, { env: {} });
     expect([noTok.code, noTok.calls.some((c) => c.url.includes('smoke-providers'))]).toEqual([1, false]);
     expect((await runDoc({}, { smoke: true })).code).toBe(0);
+    // Reject incomplete gateway coverage (xaiAutoEnabled=false with google='none') and wrong smoke route
+    expect((await runDoc({ capabilities: () => jsonRes({ needsBootstrap: false, runnerOnline: true, runnerStatus: { online: true }, effectiveHostedModels: { anthropic: 'c1', openai: 'o1', google: 'g1' }, hostedProviders: { anthropic: true, openai: true, google: false }, hostedProviderSources: { anthropic: 'direct', openai: 'direct', google: 'none' }, xaiConfigured: true, xaiAutoEnabled: false, xaiModel: 'grok-4' }) }, { smoke: true })).code).toBe(1);
 
     for (const badSmoke of [
       () => jsonRes({ workspaceId: 'personal', results: [] }),
       () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6')] }),
+      () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6', 'openrouter'), smokeRow('openai', 'gpt-4.1-mini')] }),
       () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'claude-sonnet-4-6'), smokeRow('openai', 'gpt-4.1-mini'), smokeRow('google', 'gemini-2.5-flash')] }),
       () => jsonRes({ workspaceId: 'personal', results: [smokeRow('anthropic', 'wrong-model'), smokeRow('openai', 'gpt-4.1-mini')] }),
       () => jsonRes({ workspaceId: 'other', results: [smokeRow('anthropic', 'claude-sonnet-4-6'), smokeRow('openai', 'gpt-4.1-mini')] }),

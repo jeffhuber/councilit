@@ -22,6 +22,7 @@ const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]{1,20})?$/;
 const SCHEMA_RE = /^\d{3}_[a-z0-9_]{1,64}$/;
 const LOCAL_CLI_BINS = ['claude', 'agy', 'codex'] as const;
 const CORE_PROVIDERS = ['anthropic', 'openai', 'google'] as const;
+const ProviderSourceSchema = z.enum(['direct', 'vercel_ai_gateway', 'openrouter', 'none']);
 const NonEmptyStr = z.string().trim().min(1);
 const AuthMeSchema = z.object({
   authenticated: z.literal(true),
@@ -33,20 +34,32 @@ const CapabilitiesSchema = z.object({
   runnerStatus: z.object({ online: z.boolean() }),
   effectiveHostedModels: z.object({ anthropic: NonEmptyStr, openai: NonEmptyStr, google: NonEmptyStr }),
   hostedProviders: z.object({ anthropic: z.boolean(), openai: z.boolean(), google: z.boolean() }).strict(),
+  hostedProviderSources: z.object({ anthropic: ProviderSourceSchema, openai: ProviderSourceSchema, google: ProviderSourceSchema }).strict(),
   xaiConfigured: z.boolean().optional(),
+  xaiAutoEnabled: z.boolean().optional(),
   xaiModel: NonEmptyStr.optional(),
-}).refine((d) => d.runnerOnline === d.runnerStatus.online && (!d.xaiConfigured || Boolean(d.xaiModel)));
+}).refine((d) => {
+  const gw = new Set(CORE_PROVIDERS.map((p) => d.hostedProviderSources[p]).filter((s) => s === 'vercel_ai_gateway' || s === 'openrouter'));
+  const xaiOk = d.xaiConfigured ? (Boolean(d.xaiModel) && typeof d.xaiAutoEnabled === 'boolean') : (d.xaiModel === undefined && d.xaiAutoEnabled === undefined);
+  const hasGw = gw.size > 0 || (d.xaiConfigured === true && d.xaiAutoEnabled === false);
+  const gwOk = !hasGw || (gw.size <= 1 && CORE_PROVIDERS.every((p) => d.hostedProviderSources[p] !== 'none') && d.xaiConfigured === true);
+  return d.runnerOnline === d.runnerStatus.online && CORE_PROVIDERS.every((p) => d.hostedProviders[p] === (d.hostedProviderSources[p] !== 'none')) && xaiOk && gwOk;
+});
 const OAuthMetaSchema = z.object({
   issuer: NonEmptyStr,
   authorization_endpoint: NonEmptyStr,
   token_endpoint: NonEmptyStr,
   registration_endpoint: NonEmptyStr,
+  response_types_supported: z.array(z.string()).refine((a) => a.includes('code')),
+  grant_types_supported: z.array(z.string()).refine((a) => a.includes('authorization_code')),
   code_challenge_methods_supported: z.array(z.string()).refine((a) => a.includes('S256')),
+  token_endpoint_auth_methods_supported: z.array(z.string()).refine((a) => a.includes('none')),
 }).refine((d) => {
   try {
     const iss = new URL(d.issuer);
-    if (iss.protocol !== 'https:' && iss.protocol !== 'http:') return false;
-    return [d.authorization_endpoint, d.token_endpoint, d.registration_endpoint].every((ep) => new URL(ep).origin === iss.origin);
+    if ((iss.protocol !== 'https:' && iss.protocol !== 'http:') || iss.username || iss.password || iss.search || iss.hash) return false;
+    const base = d.issuer.replace(/\/+$/, '');
+    return d.authorization_endpoint === `${base}/oauth/authorize` && d.token_endpoint === `${base}/oauth/token` && d.registration_endpoint === `${base}/oauth/register`;
   } catch { return false; }
 });
 const OllamaTagsSchema = z.object({ models: z.array(z.object({ name: NonEmptyStr })) });
@@ -190,7 +203,7 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     hubReachable = true;
     const rawSchema = typeof healthRes.json.schemaVersion === 'string' ? healthRes.json.schemaVersion.trim() : '';
     const schema = SCHEMA_RE.test(rawSchema) ? rawSchema : 'unknown';
-    const rawVer = healthRes.headers.get('x-council-it-version')?.trim() || (typeof healthRes.json.version === 'string' ? healthRes.json.version.trim() : '');
+    const rawVer = healthRes.headers.get('x-council-it-version')?.trim() ?? '';
     hubVersion = SEMVER_RE.test(rawVer) ? rawVer : undefined;
     add('hub_health', 'Hub health', 'pass', `Reachable (schema ${schema}${hubVersion ? `, hub v${hubVersion}` : ''})`);
   }
@@ -288,10 +301,15 @@ export async function runDoctorCommand(opts: DoctorOptions, deps: DoctorDeps = {
     if (byProvider.size !== rows.length) return addSmoke('fail', 'Provider smoke returned duplicate provider entries.');
     if (rows.length === 0) return addSmoke('fail', 'No hosted providers configured or returned by smoke check.');
     const caps = authResult.caps;
+    const activeGw = CORE_PROVIDERS.map((p) => caps.hostedProviderSources[p]).find((s) => s === 'vercel_ai_gateway' || s === 'openrouter');
+    const xaiRow = byProvider.get('xai');
+    const xaiMismatch = caps.xaiConfigured
+      ? (!xaiRow || xaiRow.model !== caps.xaiModel || (caps.xaiAutoEnabled ? xaiRow.source !== 'direct' : (activeGw ? xaiRow.source !== activeGw : xaiRow.source === 'direct')))
+      : Boolean(xaiRow);
     const mismatch = CORE_PROVIDERS.some((p) => {
-      const row = byProvider.get(p);
-      return caps.hostedProviders[p] ? (!row || row.model !== caps.effectiveHostedModels[p]) : Boolean(row);
-    }) || (caps.xaiConfigured ? (!byProvider.has('xai') || byProvider.get('xai')?.model !== caps.xaiModel) : byProvider.has('xai'));
+      const src = caps.hostedProviderSources[p], row = byProvider.get(p);
+      return src === 'none' ? Boolean(row) : (!row || row.source !== src || row.model !== caps.effectiveHostedModels[p]);
+    }) || xaiMismatch;
     if (mismatch) return addSmoke('fail', 'Provider smoke results did not match configured workspace providers.');
     const passed = rows.filter((r) => r.ok).length;
     addSmoke(passed === rows.length ? 'pass' : 'fail', `${passed}/${rows.length} hosted provider(s) passed smoke check`,
