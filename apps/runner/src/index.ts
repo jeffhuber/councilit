@@ -13,6 +13,7 @@ import {
 } from '@councilit/shared';
 import WebSocket from 'ws';
 import { SAFE_MODEL_SLUG_RE, probeLocalCapabilities, runOllamaTurn } from './ollama.js';
+import { runRunnerDoctor } from './doctor.js';
 import {
   isCodexSubscriptionAuthJson,
   loadPairedRunnerConfig,
@@ -21,6 +22,8 @@ import {
   runPairCommand,
   toWorkspaceEnvSegment as toEnvSegment,
 } from './pair.js';
+
+export { runRunnerDoctor, type RunnerDoctorCheck, type RunnerDoctorReport } from './doctor.js';
 
 export {
   isExecutableInPath,
@@ -1803,6 +1806,10 @@ if (isMain) {
     runPairCommand(process.argv.slice(3))
       .then(() => process.exit(0))
       .catch((err) => { console.error('[councilit-runner] pair failed:', err instanceof Error ? err.message : String(err)); process.exit(1); });
+  } else if (process.argv[2] === 'doctor') {
+    runRunnerDoctor(process.argv.slice(3), { runnerVersion: RUNNER_VERSION })
+      .then((report) => { process.exitCode = report.exitCode; })
+      .catch((err) => { console.error('[councilit-runner] doctor failed:', err instanceof Error ? err.message : String(err)); process.exitCode = 1; });
   } else {
     connect();
   }
