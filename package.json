@@ -18,7 +18,8 @@
     "dev:runner": "npm run dev -w @councilit/runner",
     "cli": "tsx apps/hub/src/cli.ts",
     "smoke:providers": "tsx scripts/smoke-providers.ts",
-    "smoke:visual": "tsx scripts/visual-smoke.ts"
+    "smoke:visual": "tsx scripts/visual-smoke.ts",
+    "smoke:e2e": "node --experimental-strip-types scripts/e2e-smoke.ts"
   },
   "devDependencies": {
     "tsx": "^4.19.3",
