@@ -14,7 +14,14 @@ import {
 import WebSocket from 'ws';
 import { SAFE_MODEL_SLUG_RE, probeLocalCapabilities, runOllamaTurn } from './ollama.js';
 import { runRunnerDoctor } from './doctor.js';
-import { loadPairedRunnerConfig, runPairCommand } from './pair.js';
+import {
+  isCodexSubscriptionAuthJson,
+  loadPairedRunnerConfig,
+  resolveCodexSourceHome,
+  resolveRunnerRuntimeConfig,
+  runPairCommand,
+  toWorkspaceEnvSegment as toEnvSegment,
+} from './pair.js';
 
 export { runRunnerDoctor, type RunnerDoctorCheck, type RunnerDoctorReport } from './doctor.js';
 
@@ -80,22 +87,13 @@ interface DeltaItemView {
   [key: string]: unknown;
 }
 
-const safeOrigin = (raw?: string): string | null => { try { return raw ? new URL(raw).origin : null; } catch { return null; } };
-const RAW_PAIRED = !process.env.COUNCIL_RUNNER_SECRET ? loadPairedRunnerConfig() : null;
-const PAIRED_CONFIG =
-  RAW_PAIRED &&
-  (!process.env.COUNCIL_HUB_WS_URL || safeOrigin(process.env.COUNCIL_HUB_WS_URL) === safeOrigin(RAW_PAIRED.hubWsUrl)) &&
-  (!process.env.COUNCIL_HUB_HTTP_URL || safeOrigin(process.env.COUNCIL_HUB_HTTP_URL) === safeOrigin(RAW_PAIRED.hubHttpUrl))
-    ? RAW_PAIRED
-    : null;
-const HUB_WS_URL = process.env.COUNCIL_HUB_WS_URL ?? PAIRED_CONFIG?.hubWsUrl ?? 'ws://localhost:8787/ws/runner';
-const HUB_HTTP_URL =
-  process.env.COUNCIL_HUB_HTTP_URL ??
-  PAIRED_CONFIG?.hubHttpUrl ??
-  HUB_WS_URL.replace(/^wss:\/\//, 'https://')
-    .replace(/^ws:\/\//, 'http://')
-    .replace(/\/ws\/runner\/?$/, '');
-const RUNNER_SECRET = process.env.COUNCIL_RUNNER_SECRET ?? PAIRED_CONFIG?.runnerToken ?? 'dev-runner-secret';
+const RUNTIME_CONFIG = resolveRunnerRuntimeConfig(
+  process.env,
+  process.env.COUNCIL_RUNNER_SECRET === undefined ? loadPairedRunnerConfig() : null,
+);
+const HUB_WS_URL = RUNTIME_CONFIG.hubWsUrl;
+const HUB_HTTP_URL = RUNTIME_CONFIG.hubHttpUrl;
+const RUNNER_SECRET = RUNTIME_CONFIG.runnerSecret;
 const RAW_TIMEOUT_ENV = process.env.COUNCIL_RUNNER_TIMEOUT_MS?.trim() ?? '';
 const HAS_EXPLICIT_TIMEOUT_ENV = RAW_TIMEOUT_ENV.length > 0;
 const RAW_TIMEOUT_MS = Number(RAW_TIMEOUT_ENV || 300_000);
@@ -103,7 +101,7 @@ const JOB_TIMEOUT_MS = Number.isFinite(RAW_TIMEOUT_MS) && RAW_TIMEOUT_MS > 0 ? R
 const MCP_HTTP_TIMEOUT_MS = 30_000;
 const CODEX_MODEL = process.env.COUNCIL_CODEX_MODEL ?? 'gpt-6.2-sol';
 const OLLAMA_MODEL = process.env.COUNCIL_OLLAMA_MODEL ?? 'qwen2.5:14b';
-const RUNNER_WORKSPACE = (process.env.COUNCIL_RUNNER_WORKSPACE ?? PAIRED_CONFIG?.workspaceId ?? 'personal').trim().toLowerCase();
+const RUNNER_WORKSPACE = RUNTIME_CONFIG.workspaceId;
 const HEARTBEAT_MS = 30_000;
 const PENDING_TOKEN_POLL_MS = 5_000;
 const PENDING_TOKEN_TTL_MS = Math.max(JOB_TIMEOUT_MS, 300_000);
@@ -172,10 +170,6 @@ const SAFE_CHILD_ENV_KEYS = [
   'TERM',
   'NODE_EXTRA_CA_CERTS',
 ] as const;
-
-function toEnvSegment(value: string): string {
-  return value.trim().replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase();
-}
 
 function readSeatTokensFromEnvFile(envFilePath?: string): Record<string, string> {
   if (!envFilePath || !existsSync(envFilePath)) return {};
@@ -327,18 +321,6 @@ export function syncRefreshedCodexAuth(sync: { srcAuth: string; dstAuth: string;
   return true;
 }
 
-function isCodexSubscriptionAuthJson(raw: string): boolean {
-  try {
-    const parsed = JSON.parse(raw) as { auth_mode?: unknown; OPENAI_API_KEY?: unknown; tokens?: unknown };
-    if (!parsed || typeof parsed !== 'object') return false;
-    if (typeof parsed.auth_mode === 'string' && parsed.auth_mode.toLowerCase().includes('api')) return false;
-    if (typeof parsed.OPENAI_API_KEY === 'string' && parsed.OPENAI_API_KEY.trim().length > 0) return false;
-    return Boolean(parsed.tokens && typeof parsed.tokens === 'object');
-  } catch {
-    return false;
-  }
-}
-
 interface BuiltChildEnv {
   env: NodeJS.ProcessEnv;
   codexAuthSync?: { srcAuth: string; dstAuth: string; originalContent: string };
@@ -386,9 +368,7 @@ export function buildChildEnv(
       throw new Error(`Missing workspace-scoped Claude OAuth token (CLAUDE_CODE_OAUTH_TOKEN_${wsSeg}).`);
     }
   } else if (seatKind === 'codex') {
-    const sourceCodexHome =
-      env[`CODEX_HOME_${wsSeg}`] ??
-      (wsHome ? join(wsHome, '.codex') : isPersonal && env.HOME ? join(env.HOME, '.codex') : undefined);
+    const sourceCodexHome = resolveCodexSourceHome(workspaceId, env);
     if (!sourceCodexHome) {
       throw new Error(`Missing workspace-scoped Codex credentials (CODEX_HOME_${wsSeg} or COUNCIL_CLI_HOME_${wsSeg}).`);
     }
@@ -1828,8 +1808,8 @@ if (isMain) {
       .catch((err) => { console.error('[councilit-runner] pair failed:', err instanceof Error ? err.message : String(err)); process.exit(1); });
   } else if (process.argv[2] === 'doctor') {
     runRunnerDoctor(process.argv.slice(3), { runnerVersion: RUNNER_VERSION })
-      .then((report) => process.exit(report.exitCode))
-      .catch((err) => { console.error('[councilit-runner] doctor failed:', err instanceof Error ? err.message : String(err)); process.exit(1); });
+      .then((report) => { process.exitCode = report.exitCode; })
+      .catch((err) => { console.error('[councilit-runner] doctor failed:', err instanceof Error ? err.message : String(err)); process.exitCode = 1; });
   } else {
     connect();
   }

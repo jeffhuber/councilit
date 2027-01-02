@@ -1,10 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import type { AddressInfo } from 'node:net';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createHubApp, type HubInstance } from '../src/server.js';
+import { MemoryCouncilStore } from '../src/store.js';
 import { runRunnerDoctor, type RunnerDoctorDeps } from '../../runner/src/doctor.js';
 import type { PairedRunnerConfig } from '../../runner/src/pair.js';
 
 const FAKE_RUNNER_TOKEN = 'ci_runner_super_secret_token_do_not_leak';
 const FAKE_CLAUDE_TOKEN = 'sk-ant-oat01-super-secret-claude-token';
-
+const FAKE_OPENAI_KEY = 'sk-live-secret-api-key-do-not-leak';
+const VALID_CODEX_AUTH = JSON.stringify({ auth_mode: 'chatgpt', tokens: { access_token: 'codex_secret_tok' } });
+const API_KEY_CODEX_AUTH = JSON.stringify({ auth_mode: 'api_key', OPENAI_API_KEY: FAKE_OPENAI_KEY });
 const SAMPLE_PAIRED: PairedRunnerConfig = {
   hubWsUrl: 'wss://mcp.councilit.ai/ws/runner', hubHttpUrl: 'https://mcp.councilit.ai', workspaceId: 'personal',
   runnerToken: FAKE_RUNNER_TOKEN, tokenId: 'tok_abc123', label: 'Studio Mac', pairedAt: '2026-01-01T00:00:00.000Z',
@@ -12,161 +17,140 @@ const SAMPLE_PAIRED: PairedRunnerConfig = {
 
 function makeDeps(overrides: Partial<RunnerDoctorDeps> = {}): { deps: RunnerDoctorDeps; output: string[] } {
   const output: string[] = [];
-  const deps: RunnerDoctorDeps = {
-    env: { PATH: '/usr/bin' }, nodeVersion: '22.14.0', runnerVersion: '0.5.0', platform: 'darwin',
-    configPath: '/tmp/fake-councilit/runner.json', fileExists: () => true, statMode: () => 0o600,
-    loadPairedConfig: () => SAMPLE_PAIRED,
-    fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15' }), {
-      status: 200, headers: { 'Content-Type': 'application/json', 'X-Council-It-Version': '0.5.0' },
-    }),
-    probeCapabilities: async () => ({ claude: true, agy: true, codex: false, ollama: true, ollamaModels: ['qwen2.5:14b', 'llama3.2:latest'] }),
-    writeStdout: (line) => output.push(line),
-    ...overrides,
+  return {
+    output,
+    deps: {
+      env: { PATH: '/usr/bin' }, nodeVersion: '22.14.0', runnerVersion: '0.5.0', platform: 'darwin',
+      configPath: '/tmp/fake-councilit/runner.json', fileExists: () => true, statMode: () => 0o600,
+      readTextFile: () => null, loadPairedConfig: () => SAMPLE_PAIRED,
+      fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15' }), {
+        status: 200, headers: { 'Content-Type': 'application/json', 'X-Council-It-Version': '0.5.0' },
+      }),
+      probeCapabilities: async () => ({ claude: true, agy: true, codex: false, ollama: true, ollamaModels: ['qwen2.5:14b', 'llama3.2:latest'] }),
+      writeStdout: (line) => output.push(line),
+      ...overrides,
+    },
   };
-  return { deps, output };
 }
 
 describe('Milestone 15.2 councilit-runner doctor', () => {
-  it('passes all checks on a healthy paired runner and never leaks tokens', async () => {
-    const { deps, output } = makeDeps();
-    const report = await runRunnerDoctor([], deps);
-    expect(report.ok).toBe(true);
-    expect(report.exitCode).toBe(0);
-    expect(report.checks.every((c) => c.status === 'pass')).toBe(true);
-    const rendered = output.join('\n');
-    expect(rendered).toContain('Result: OK');
-    expect(rendered).toContain('qwen2.5:14b');
-    expect(rendered).not.toContain(FAKE_RUNNER_TOKEN);
-  });
+  let hub: HubInstance | null = null;
+  afterEach(async () => { if (hub) { await hub.close(); hub = null; } });
+  const chk = (r: Awaited<ReturnType<typeof runRunnerDoctor>>, id: string) => r.checks.find((c) => c.id === id);
 
-  it('emits machine-readable JSON when --json is passed without leaking secrets', async () => {
-    const { deps, output } = makeDeps({
-      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN },
+  it('passes healthy paired runner, emits JSON without secret leaks, and rejects removed --hub override', async () => {
+    const healthy = makeDeps();
+    const rOk = await runRunnerDoctor([], healthy.deps);
+    expect(rOk.ok && rOk.exitCode === 0 && rOk.checks.every((c) => c.status === 'pass')).toBe(true);
+    expect(healthy.output.join('\n')).toContain('Result: OK');
+    expect(healthy.output.join('\n')).toContain('qwen2.5:14b');
+    expect(healthy.output.join('\n')).not.toContain(FAKE_RUNNER_TOKEN);
+
+    const jsonRun = makeDeps({
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/ws/runner' },
       fileExists: () => false, loadPairedConfig: () => null,
     });
-    const report = await runRunnerDoctor(['--json', '--hub', 'https://mcp.councilit.ai'], deps);
-    expect(report.ok).toBe(true);
-    expect(report.exitCode).toBe(0);
-    expect(JSON.parse(output[0]!)).toEqual(report);
-    expect(output[0]).not.toContain(FAKE_RUNNER_TOKEN);
+    const rJson = await runRunnerDoctor(['--json'], jsonRun.deps);
+    expect(rJson.ok && rJson.hubHttpUrl === 'https://mcp.councilit.ai').toBe(true);
+    expect(JSON.parse(jsonRun.output[0]!)).toEqual(rJson);
+    expect(jsonRun.output[0]).not.toContain(FAKE_RUNNER_TOKEN);
+    await expect(runRunnerDoctor(['--hub', 'https://other.example.com'], jsonRun.deps)).rejects.toThrow(/Unknown option: --hub/);
+    await expect(runRunnerDoctor(['--config', '/tmp/other.json'], jsonRun.deps)).rejects.toThrow(/Unknown option: --config/);
   });
 
-  it('warns on Hub/runner version drift while keeping exitCode 0', async () => {
-    const { deps } = makeDeps({
-      fetchImpl: async () => new Response(JSON.stringify({ ok: true, service: 'councilit-hub', schemaVersion: '15', hubVersion: '0.6.0' }), { status: 200 }),
-    });
-    const report = await runRunnerDoctor([], deps);
-    expect(report.ok).toBe(true);
-    expect(report.exitCode).toBe(0);
-    const hubCheck = report.checks.find((c) => c.id === 'hub_health');
-    expect(hubCheck?.status).toBe('warn');
-    expect(hubCheck?.summary).toContain('version drift');
+  it('detects Hub/runner version drift against the real Hub /health endpoint', async () => {
+    hub = createHubApp({ store: new MemoryCouncilStore(), publicBaseUrl: 'http://127.0.0.1:0', ownerAdminKey: 'owner-secret' });
+    await new Promise<void>((resolve) => hub!.server.listen(0, '127.0.0.1', resolve));
+    const port = (hub.server.address() as AddressInfo).port;
+    const report = await runRunnerDoctor([], makeDeps({
+      runnerVersion: '0.4.0',
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_WS_URL: `ws://127.0.0.1:${port}/ws/runner` },
+      fileExists: () => false, loadPairedConfig: () => null, fetchImpl: fetch,
+    }).deps);
+    expect(report.ok && report.exitCode === 0).toBe(true);
+    expect(chk(report, 'hub_health')?.status).toBe('warn');
+    expect(chk(report, 'hub_health')?.summary).toContain('version drift');
   });
 
-  it('fails closed on malformed Hub /health payloads and mismatched Hub/workspace overrides', async () => {
-    const rBad = await runRunnerDoctor([], makeDeps({ fetchImpl: async () => new Response(JSON.stringify({ status: 'ok' }), { status: 200 }) }).deps);
-    expect(rBad.exitCode).toBe(1);
-    expect(rBad.checks.find((c) => c.id === 'hub_health')?.status).toBe('fail');
+  it('fails closed on malformed Hub /health, mismatched overrides, invalid WS/workspace, and Ollama errors', async () => {
+    expect(chk(await runRunnerDoctor([], makeDeps({ fetchImpl: async () => new Response('{"status":"ok"}', { status: 200 }) }).deps), 'hub_health')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_HUB_WS_URL: 'wss://other.example.com/ws/runner' } }).deps), 'credentials')?.status).toBe('fail');
 
-    const rMismatch = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_HUB_WS_URL: 'wss://other.example.com/ws/runner' } }).deps);
-    expect(rMismatch.exitCode).toBe(1);
-    expect(rMismatch.checks.find((c) => c.id === 'credentials')?.status).toBe('fail');
-
-    // When COUNCIL_RUNNER_SECRET is set, runner ignores paired config Hub/workspace (matches index.ts)
     const rEnvPrecedence = await runRunnerDoctor([], makeDeps({
       env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN },
       loadPairedConfig: () => ({ ...SAMPLE_PAIRED, workspaceId: 'work', hubHttpUrl: 'https://paired.example.com' }),
     }).deps);
-    expect(rEnvPrecedence.workspaceId).toBe('personal');
-    expect(rEnvPrecedence.hubHttpUrl).toBe('http://localhost:8787');
+    expect([rEnvPrecedence.workspaceId, rEnvPrecedence.hubHttpUrl]).toEqual(['personal', 'http://localhost:8787']);
 
-    // Empty/whitespace COUNCIL_RUNNER_SECRET must fail instead of falling back to paired config
-    const rEmptySecret = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: '   ' } }).deps);
-    expect(rEmptySecret.exitCode).toBe(1);
-    expect(rEmptySecret.checks.find((c) => c.id === 'credentials')?.status).toBe('fail');
-
-    // Trailing-slash or wrong-path COUNCIL_HUB_WS_URL fails even when COUNCIL_HUB_HTTP_URL is valid
-    const rBadWs = await runRunnerDoctor([], makeDeps({
+    expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: '   ' } }).deps), 'credentials')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({
       env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_HTTP_URL: 'https://mcp.councilit.ai', COUNCIL_HUB_WS_URL: 'wss://mcp.councilit.ai/ws/runner/' },
-    }).deps);
-    expect(rBadWs.exitCode).toBe(1);
-    expect(rBadWs.checks.find((c) => c.id === 'hub_health')?.status).toBe('fail');
+    }).deps), 'hub_health')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_RUNNER_WORKSPACE: 'bad-slug' } }).deps), 'workspace_isolation')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: '' }, isExecutable: () => true }).deps), 'ollama')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({ probeCapabilities: async () => ({ claude: true, agy: false, codex: false, ollama: false, ollamaModels: [] }) }).deps), 'ollama')?.status).toBe('warn');
 
-    // Invalid workspace ID in env (e.g. hyphenated) fails closed to match Hub WorkspaceIdSchema
-    const rBadWsId = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_RUNNER_WORKSPACE: 'bad-slug' } }).deps);
-    expect(rBadWsId.exitCode).toBe(1);
-    expect(rBadWsId.checks.find((c) => c.id === 'workspace_isolation')?.status).toBe('fail');
-
-    // Empty COUNCIL_OLLAMA_HOST fails closed; unreachable/malformed Ollama warns instead of false pass
-    const rEmptyOllama = await runRunnerDoctor([], makeDeps({ env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: '' }, isExecutable: () => true }).deps);
-    expect(rEmptyOllama.checks.find((c) => c.id === 'ollama')?.status).toBe('fail');
-    const rUnhealthyOllama = await runRunnerDoctor([], makeDeps({ probeCapabilities: async () => ({ claude: true, agy: false, codex: false, ollama: false, ollamaModels: [] }) }).deps);
-    expect(rUnhealthyOllama.checks.find((c) => c.id === 'ollama')?.status).toBe('warn');
-  });
-
-  it('fails when COUNCIL_OLLAMA_HOST is non-loopback without probing it', async () => {
     let probed = false;
-    const { deps } = makeDeps({
-      env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: 'http://192.168.1.50:11434' },
-      isExecutable: (bin) => bin === 'claude',
+    const rRemoteOllama = await runRunnerDoctor([], makeDeps({
+      env: { PATH: '/usr/bin', COUNCIL_OLLAMA_HOST: 'http://192.168.1.50:11434' }, isExecutable: (b) => b === 'claude',
       probeCapabilities: async () => { probed = true; return { claude: true, agy: false, codex: false, ollama: true, ollamaModels: [] }; },
-    });
-    const report = await runRunnerDoctor([], deps);
+    }).deps);
     expect(probed).toBe(false);
-    expect(report.exitCode).toBe(1);
-    expect(report.checks.find((c) => c.id === 'ollama')?.status).toBe('fail');
+    expect(chk(rRemoteOllama, 'ollama')?.status).toBe('fail');
   });
 
-  it('warns when paired config has group/world-readable POSIX permissions', async () => {
-    const { deps, output } = makeDeps({ statMode: () => 0o644 });
-    const report = await runRunnerDoctor([], deps);
-    expect(report.exitCode).toBe(0);
-    const credCheck = report.checks.find((c) => c.id === 'credentials');
-    expect(credCheck?.status).toBe('warn');
-    expect(credCheck?.summary).toContain('0644');
-    expect(credCheck?.detail).toContain('chmod 600');
-    expect(output.join('\n')).not.toContain(FAKE_RUNNER_TOKEN);
+  it('warns on insecure permissions and fails on missing creds, unreachable Hub, and plaintext remote http://', async () => {
+    const perm = makeDeps({ statMode: () => 0o644 });
+    const rPerm = await runRunnerDoctor([], perm.deps);
+    expect(rPerm.exitCode).toBe(0);
+    expect(chk(rPerm, 'credentials')?.status).toBe('warn');
+    expect(chk(rPerm, 'credentials')?.detail).toContain('chmod 600');
+    expect(perm.output.join('\n')).not.toContain(FAKE_RUNNER_TOKEN);
+
+    expect(chk(await runRunnerDoctor([], makeDeps({ fileExists: () => false, loadPairedConfig: () => null }).deps), 'credentials')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({ fetchImpl: async () => { throw new Error('ECONNREFUSED'); } }).deps), 'hub_health')?.status).toBe('fail');
+    expect(chk(await runRunnerDoctor([], makeDeps({
+      env: { PATH: '/usr/bin', COUNCIL_RUNNER_SECRET: FAKE_RUNNER_TOKEN, COUNCIL_HUB_WS_URL: 'ws://mcp.councilit.ai/ws/runner' },
+    }).deps), 'hub_health')?.summary).toMatch(/plaintext http:\/\//i);
   });
 
-  it('fails on missing credentials, unreachable Hub, and plaintext remote http://', async () => {
-    const rMissing = await runRunnerDoctor([], makeDeps({ fileExists: () => false, loadPairedConfig: () => null }).deps);
-    expect(rMissing.exitCode).toBe(1);
-    expect(rMissing.checks.find((c) => c.id === 'credentials')?.status).toBe('fail');
+  it('validates per-CLI workspace isolation and Codex subscription auth.json without leaking secrets', async () => {
+    const workPaired = () => ({ ...SAMPLE_PAIRED, workspaceId: 'work' });
+    const withCodex = async () => ({ claude: true, agy: true, codex: true, ollama: true, ollamaModels: ['qwen2.5:14b'] });
 
-    const rDown = await runRunnerDoctor([], makeDeps({ fetchImpl: async () => { throw new Error('connect ECONNREFUSED'); } }).deps);
-    expect(rDown.exitCode).toBe(1);
-    expect(rDown.checks.find((c) => c.id === 'hub_health')?.status).toBe('fail');
-
-    const rHttp = await runRunnerDoctor(['--hub', 'http://mcp.councilit.ai'], makeDeps().deps);
-    expect(rHttp.exitCode).toBe(1);
-    expect(rHttp.checks.find((c) => c.id === 'hub_health')?.summary).toMatch(/plaintext http:\/\//i);
-  });
-
-  it('checks per-CLI non-personal workspace isolation without leaking tokens and flags Node < 22', async () => {
-    const r1 = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
-      loadPairedConfig: () => ({ ...SAMPLE_PAIRED, workspaceId: 'work' }),
-      nodeVersion: '20.18.0',
+    const rNode = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
+      loadPairedConfig: workPaired, nodeVersion: '20.18.0',
       probeCapabilities: async () => ({ claude: false, agy: false, codex: false, ollama: false, ollamaModels: [] }),
     }).deps);
-    expect(r1.exitCode).toBe(1);
-    expect(r1.checks.find((c) => c.id === 'node_runtime')?.status).toBe('fail');
-    expect(r1.checks.find((c) => c.id === 'local_clis')?.status).toBe('warn');
-    expect(r1.checks.find((c) => c.id === 'workspace_isolation')?.status).toBe('warn');
+    expect([rNode.exitCode, chk(rNode, 'node_runtime')?.status, chk(rNode, 'workspace_isolation')?.status]).toEqual([1, 'fail', 'warn']);
 
-    const rPartial = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
-      env: { PATH: '/usr/bin', CLAUDE_CODE_OAUTH_TOKEN_WORK: FAKE_CLAUDE_TOKEN },
-      loadPairedConfig: () => ({ ...SAMPLE_PAIRED, workspaceId: 'work' }),
+    const workEnv = { PATH: '/usr/bin', CLAUDE_CODE_OAUTH_TOKEN_WORK: FAKE_CLAUDE_TOKEN, COUNCIL_CLI_HOME_WORK: '/tmp/work-home' };
+    const rMissingAuth = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
+      env: { ...workEnv, CODEX_HOME_WORK: '/tmp/work-codex' }, loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: () => null,
     }).deps);
-    expect(rPartial.checks.find((c) => c.id === 'workspace_isolation')?.status).toBe('warn');
-    expect(rPartial.checks.find((c) => c.id === 'workspace_isolation')?.summary).toContain('agy');
+    expect([chk(rMissingAuth, 'workspace_isolation')?.status, chk(rMissingAuth, 'workspace_isolation')?.summary]).toEqual(['warn', expect.stringContaining('codex')]);
 
-    const configured = makeDeps({
-      env: { PATH: '/usr/bin', CLAUDE_CODE_OAUTH_TOKEN_WORK: FAKE_CLAUDE_TOKEN, COUNCIL_CLI_HOME_WORK: '/tmp/work-home' },
-      loadPairedConfig: () => ({ ...SAMPLE_PAIRED, workspaceId: 'work' }),
-    });
-    const r2 = await runRunnerDoctor(['--workspace', 'work', '--json'], configured.deps);
-    expect(r2.ok).toBe(true);
-    expect(r2.checks.find((c) => c.id === 'workspace_isolation')?.status).toBe('pass');
-    expect(configured.output.join('\n')).not.toContain(FAKE_CLAUDE_TOKEN);
+    for (const badAuth of [API_KEY_CODEX_AUTH, '{"tokens":{}}', '{"tokens":[]}']) {
+      const badRun = makeDeps({ env: workEnv, loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: (p) => (p === '/tmp/work-home/.codex/auth.json' ? badAuth : null) });
+      expect(chk(await runRunnerDoctor(['--workspace', 'work'], badRun.deps), 'workspace_isolation')?.status).toBe('warn');
+      expect(badRun.output.join('\n')).not.toContain(FAKE_OPENAI_KEY);
+    }
+    const rSharedHome = await runRunnerDoctor(['--workspace', 'work'], makeDeps({
+      env: { ...workEnv, HOME: '/tmp/personal-home', COUNCIL_CLI_HOME_FAMILY: '/tmp/work-home/' },
+      loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: (p) => (p === '/tmp/work-home/.codex/auth.json' ? VALID_CODEX_AUTH : null),
+    }).deps);
+    expect(chk(rSharedHome, 'workspace_isolation')?.status).toBe('warn');
+    expect(chk(rSharedHome, 'workspace_isolation')?.summary).toContain('shared with another workspace');
+
+    const validRun = makeDeps({ env: workEnv, loadPairedConfig: workPaired, probeCapabilities: withCodex, readTextFile: (p) => (p === '/tmp/work-home/.codex/auth.json' ? VALID_CODEX_AUTH : null) });
+    const rValid = await runRunnerDoctor(['--workspace', 'work', '--json'], validRun.deps);
+    expect(rValid.ok && chk(rValid, 'workspace_isolation')?.status === 'pass').toBe(true);
+    expect(validRun.output.join('\n')).not.toContain(FAKE_CLAUDE_TOKEN);
+    expect(validRun.output.join('\n')).not.toContain('codex_secret_tok');
+
+    const rPersonalCodex = await runRunnerDoctor([], makeDeps({
+      env: { PATH: '/usr/bin', HOME: '/tmp/personal-home' }, probeCapabilities: withCodex, readTextFile: () => null,
+    }).deps);
+    expect(chk(rPersonalCodex, 'workspace_isolation')?.status).toBe('warn');
   });
 });
