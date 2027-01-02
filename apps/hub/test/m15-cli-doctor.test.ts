@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { runCli } from '../src/cli.js';
-import { runDoctorCommand, type DoctorDeps, type DoctorOptions, type DoctorReport } from '../src/cli-doctor.js';
+import { isAllowedOAuthIssuer, runDoctorCommand, type DoctorDeps, type DoctorOptions, type DoctorReport } from '../src/cli-doctor.js';
 import { HUB_VERSION } from '../src/mcp.js';
 
 const SECRET_TOKEN = 'ci_tok_super_secret_doctor_test_value_998877';
@@ -153,7 +153,39 @@ describe('CLI Doctor (councilit doctor)', () => {
   });
 
   it('validates OAuth 2.1 DCR metadata and opt-in --smoke provider probes fail-closed', async () => {
+    const mcpIssuerRun = await runDoc({
+      oauth: () => jsonRes({
+        issuer: 'https://mcp.councilit.ai', authorization_endpoint: 'https://mcp.councilit.ai/oauth/authorize',
+        token_endpoint: 'https://mcp.councilit.ai/oauth/token', registration_endpoint: 'https://mcp.councilit.ai/oauth/register',
+        response_types_supported: ['code'], grant_types_supported: ['authorization_code'],
+        code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'],
+      }),
+    });
+    expect([mcpIssuerRun.code, checkOf(mcpIssuerRun.report, 'oauth_discovery')?.status]).toEqual([0, 'pass']);
+    expect(checkOf(mcpIssuerRun.report, 'oauth_discovery')?.summary).toContain('https://mcp.councilit.ai');
+
+    expect(isAllowedOAuthIssuer('https://councilit.ai', 'https://councilit.ai/')).toBe(true);
+    expect(isAllowedOAuthIssuer('https://councilit.ai', 'https://mcp.councilit.ai')).toBe(true);
+    expect(isAllowedOAuthIssuer('https://councilit.ai', 'https://mcp.councilit.ai/')).toBe(true);
+    expect(isAllowedOAuthIssuer('https://mcp.councilit.ai', 'https://mcp.councilit.ai')).toBe(true);
+    for (const [hub, iss] of [
+      ['https://councilit.ai', 'https://evil.example.com'],
+      ['https://councilit.ai', 'http://mcp.councilit.ai'],
+      ['https://councilit.ai:8443', 'https://mcp.councilit.ai'],
+      ['https://councilit.ai:8443', 'https://mcp.councilit.ai:8443'],
+      ['https://councilit.ai', 'https://mcp.councilit.ai:8443'],
+      ['https://mcp.councilit.ai', 'https://mcp.mcp.councilit.ai'],
+      ['http://councilit.ai', 'https://mcp.councilit.ai'],
+      ['https://localhost', 'https://mcp.localhost'],
+      ['https://127.0.0.1', 'https://mcp.127.0.0.1'],
+      ['https://councilit.ai/subpath', 'https://mcp.councilit.ai'],
+    ] as const) {
+      expect(isAllowedOAuthIssuer(hub, iss)).toBe(false);
+    }
+
     for (const badOAuth of [
+      () => jsonRes({ issuer: 'https://evil.example.com', authorization_endpoint: 'https://evil.example.com/oauth/authorize', token_endpoint: 'https://evil.example.com/oauth/token', registration_endpoint: 'https://evil.example.com/oauth/register', response_types_supported: ['code'], grant_types_supported: ['authorization_code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }),
+      () => jsonRes({ issuer: 'http://mcp.councilit.ai', authorization_endpoint: 'http://mcp.councilit.ai/oauth/authorize', token_endpoint: 'http://mcp.councilit.ai/oauth/token', registration_endpoint: 'http://mcp.councilit.ai/oauth/register', response_types_supported: ['code'], grant_types_supported: ['authorization_code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }),
       () => jsonRes({ issuer: 'https://councilit.ai', authorization_endpoint: 'https://evil.example/oauth/authorize', token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register', response_types_supported: ['code'], grant_types_supported: ['authorization_code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }),
       () => jsonRes({ issuer: 'https://councilit.ai', authorization_endpoint: 'https://councilit.ai/oauth/authorize', token_endpoint: 'https://councilit.ai/oauth/token', registration_endpoint: 'https://councilit.ai/oauth/register', response_types_supported: ['token'], grant_types_supported: ['authorization_code'], code_challenge_methods_supported: ['S256'], token_endpoint_auth_methods_supported: ['none'] }),
     ]) {
