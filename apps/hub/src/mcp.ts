@@ -9,7 +9,7 @@ export const HUB_VERSION = (() => {
     const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'package.json'), 'utf8')) as { version?: unknown };
     if (typeof pkg.version === 'string' && pkg.version.trim()) return pkg.version.trim();
   } catch { /* fallback below */ }
-  return '0.5.0';
+  return '0.6.0';
 })();
 import {
   ProtocolError,
